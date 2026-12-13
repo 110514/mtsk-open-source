@@ -241,7 +241,7 @@ private struct PanelDismissProbe: UIViewRepresentable {
             }
         }
 
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard isActive,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let host = pan.view else { return false }
