@@ -62,6 +62,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let speechFollowMode: ReaderSpeechFollowMode
 
     let onPageSelectionChange: (ReaderVisiblePageSelection) -> Void
+    let onPageRangesChange: (String, [ReaderPageRange]) -> Void
     let onPaginationComplete: (Int) -> Void
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
@@ -125,6 +126,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         speechPosition: ReadAloudSpeechPosition? = nil,
         speechFollowMode: ReaderSpeechFollowMode = .following,
         onPageSelectionChange: @escaping (ReaderVisiblePageSelection) -> Void,
+        onPageRangesChange: @escaping (String, [ReaderPageRange]) -> Void,
         onPaginationComplete: @escaping (Int) -> Void,
         onCenterTap: @escaping () -> Void,
         onReachLeadingEdge: @escaping () -> Void,
@@ -200,6 +202,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.speechPosition = speechPosition
         self.speechFollowMode = speechFollowMode
         self.onPageSelectionChange = onPageSelectionChange
+        self.onPageRangesChange = onPageRangesChange
         self.onPaginationComplete = onPaginationComplete
         self.onCenterTap = onCenterTap
         self.onReachLeadingEdge = onReachLeadingEdge
@@ -480,6 +483,18 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         /// 否则 binding 里的旧页码会把刚落定的页抢回去。上报到达即清；
         /// 滚动模式没有单页上报，改由 didCompletePagination 清。
         var awaitingInitialPageReport = false
+        private var lastLayoutChapter: Int?
+        private var lastLayoutRevision: UInt64?
+
+        private func reportRanges(_ host: MTSKReaderEngineHostViewController, force: Bool = false) {
+            guard force || lastLayoutChapter != host.currentChapterIndex || lastLayoutRevision != host.layoutRevision else { return }
+            let ranges = host.bookmarkPageRanges
+            guard !ranges.isEmpty else { return }
+            lastLayoutChapter = host.currentChapterIndex
+            lastLayoutRevision = host.layoutRevision
+            parent.onPageRangesChange(host.currentChapterURL.isEmpty ? parent.chapterURL : host.currentChapterURL, ranges)
+        }
+
         var pendingReportedPage: Int?
         var requestedPage: Int
 
@@ -544,6 +559,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                     totalPages: max(totalPages, 1),
                     location: location
                 )
+                self.reportRanges(host)
                 self.parent.onPageSelectionChange(selection)
                 if host.currentChapterIndex == chapterIndex {
                     host.autoReadNavigation?.session.didPresentChapter(chapterIndex, in: host)
@@ -585,6 +601,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                 if self.parent.totalPages != totalPages {
                     self.parent.totalPages = totalPages
                 }
+                self.reportRanges(host, force: true)
                 self.parent.onPaginationComplete(totalPages)
             }
         }

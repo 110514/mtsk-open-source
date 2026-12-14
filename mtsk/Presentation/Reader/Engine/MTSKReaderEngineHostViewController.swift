@@ -426,6 +426,19 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     public private(set) var currentPageIndex: Int = 0
     public private(set) var totalPagesCount: Int = 1
 
+    // 书签使用落版后的正文范围。双栏的左右两栏对应一个翻页位置。
+    var bookmarkPageRanges: [ReaderPageRange] {
+        if let scrollContainer {
+            guard let chapter = scrollContainer.chapters.first(where: { $0.chapterIndex == currentChapterIndex }) else { return [] }
+            return chapter.slices.map { ReaderPageRange(location: $0.sourceUTF16Range.location, length: $0.sourceUTF16Range.length) }
+        }
+        return (pageContainer?.currentChapterPageModels ?? []).map { model in
+            let left = model.sourceUTF16Range
+            let range = model.secondarySourceUTF16Range.map { NSUnionRange(left, $0) } ?? left
+            return ReaderPageRange(location: range.location, length: range.length)
+        }
+    }
+
     public var currentVisibleSourceUTF16Range: NSRange? {
         if let offset = scrollContainer?.visibleTextOffset { return NSRange(location: offset, length: 0) }
         return pageContainer?.currentVisiblePageVC?.pageModel?.sourceUTF16Range

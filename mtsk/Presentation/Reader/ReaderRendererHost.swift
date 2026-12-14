@@ -61,6 +61,7 @@ struct ReaderRendererHost: View {
     @Binding var totalPages: Int
     let onConsumeJumpToLast: () -> Void
     let onPageSelectionChange: (ReaderVisiblePageSelection) -> Void
+    var onPageRangesChange: (String, [ReaderPageRange]) -> Void = { _, _ in }
     let onPaginationComplete: (Int) -> Void
     var isChromeVisible: Bool = false
     let onCenterTap: () -> Void
@@ -142,6 +143,7 @@ struct ReaderRendererHost: View {
             speechPosition: speechPosition,
             speechFollowMode: speechFollowMode,
             onPageSelectionChange: onPageSelectionChange,
+            onPageRangesChange: onPageRangesChange,
             onPaginationComplete: onPaginationComplete,
             onCenterTap: onCenterTap,
             onReachLeadingEdge: onReachLeadingEdge,

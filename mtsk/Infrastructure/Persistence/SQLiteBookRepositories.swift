@@ -220,8 +220,8 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
 
     func exists(bookID: String, chapterURL: String) async throws -> Bool {
         let rows = try await database.query(
-            "SELECT 1 AS exists_flag FROM bookmarks WHERE id = ? LIMIT 1;",
-            bindings: [.text(BookmarkEntry.id(bookID: bookID, chapterURL: chapterURL))]
+            "SELECT 1 AS exists_flag FROM bookmarks WHERE book_id = ? AND chapter_url = ? LIMIT 1;",
+            bindings: [.text(bookID), .text(chapterURL)]
         )
         return rows.isEmpty == false
     }
@@ -231,13 +231,18 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
             """
             INSERT INTO bookmarks (
                 id, book_id, book_title, chapter_url, chapter_title,
-                page_index, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                page_index, created_at, updated_at,
+                utf16_offset, anchor_quote, anchor_prefix, anchor_suffix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 book_title = excluded.book_title,
                 chapter_title = excluded.chapter_title,
                 page_index = excluded.page_index,
-                updated_at = excluded.updated_at;
+                updated_at = excluded.updated_at,
+                utf16_offset = excluded.utf16_offset,
+                anchor_quote = excluded.anchor_quote,
+                anchor_prefix = excluded.anchor_prefix,
+                anchor_suffix = excluded.anchor_suffix;
             """,
             bindings: [
                 .text(entry.id),
@@ -247,15 +252,54 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
                 .text(entry.chapterTitle),
                 .integer(Int64(max(entry.pageIndex, 0))),
                 .double(entry.createdAt.timeIntervalSince1970),
-                .double(entry.updatedAt.timeIntervalSince1970)
+                .double(entry.updatedAt.timeIntervalSince1970),
+                .integer(Int64(entry.anchor.utf16Offset)),
+                .text(entry.anchor.quote),
+                .text(entry.anchor.prefix),
+                .text(entry.anchor.suffix)
             ]
         )
     }
 
     func remove(bookID: String, chapterURL: String) async throws {
         try await database.execute(
+            "DELETE FROM bookmarks WHERE book_id = ? AND chapter_url = ?;",
+            bindings: [.text(bookID), .text(chapterURL)]
+        )
+    }
+
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool {
+        let rows = try await database.query(
+            "SELECT 1 AS exists_flag FROM bookmarks WHERE book_id = ? AND chapter_url = ? AND page_index = ? LIMIT 1;",
+            bindings: [
+                .text(bookID), .text(chapterURL),
+                .integer(Int64(max(pageIndex, 0)))
+            ]
+        )
+        return rows.isEmpty == false
+    }
+
+    /// 只删除这一页上的书签。同一章其他页（偏移落在别的页）的书签保留。
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws {
+        if utf16Offset >= 0 {
+            try await remove(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset)
+            return
+        }
+        try await database.execute(
+            "DELETE FROM bookmarks WHERE book_id = ? AND chapter_url = ? AND page_index = ? AND utf16_offset = ?;",
+            bindings: [
+                .text(bookID),
+                .text(chapterURL),
+                .integer(Int64(max(pageIndex, 0))),
+                .integer(Int64(utf16Offset))
+            ]
+        )
+    }
+
+    func remove(bookID: String, chapterURL: String, utf16Offset: Int) async throws {
+        try await database.execute(
             "DELETE FROM bookmarks WHERE id = ?;",
-            bindings: [.text(BookmarkEntry.id(bookID: bookID, chapterURL: chapterURL))]
+            bindings: [.text(BookmarkEntry.id(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset))]
         )
     }
 
@@ -268,7 +312,13 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
             chapterTitle: row.optionalString("chapter_title") ?? "",
             pageIndex: Int(row.optionalInteger("page_index") ?? 0),
             createdAt: row.optionalDouble("created_at").map(Date.init(timeIntervalSince1970:)) ?? updatedAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            anchor: BookmarkContentAnchor(
+                utf16Offset: Int(row.optionalInteger("utf16_offset") ?? Int64(BookmarkContentAnchor.unresolved)),
+                quote: row.optionalString("anchor_quote") ?? "",
+                prefix: row.optionalString("anchor_prefix") ?? "",
+                suffix: row.optionalString("anchor_suffix") ?? ""
+            )
         )
     }
 }

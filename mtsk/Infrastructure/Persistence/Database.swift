@@ -48,6 +48,7 @@ actor Database {
     private static let readAloudAnchorMigrationID = "009_read_aloud_anchor_text"
     private static let bookshelfCatalogSummaryMigrationID = "010_bookshelf_catalog_summary"
     private static let bookAnnotationsMigrationID = "015_book_annotations"
+    private static let bookmarkAnchorMigrationID = "017_bookmark_content_anchor"
     /// 阅读统计 PR2：只加新表，记每天每本书每种媒介的阅读秒数。
     private static let readingDailyStatsMigrationID = "016_reading_daily_stats"
 
@@ -607,6 +608,54 @@ actor Database {
                     INSERT INTO schema_migrations (id, applied_at)
                     VALUES ('\(readingDailyStatsMigrationID)', \(Date().timeIntervalSince1970));
                     """,
+                    dbPointer: dbPointer
+                )
+            }
+
+            // 新装和升级共用外层事务。旧书签保留 -1，首次打开时回填内容坐标。
+            if try migrationApplied(bookmarkAnchorMigrationID, dbPointer: dbPointer) == false {
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "utf16_offset",
+                    definition: "INTEGER NOT NULL DEFAULT -1"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_quote",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_prefix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_suffix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                // 已锚定的书签按 (book, chapter, offset) 唯一；未锚定的旧记录不参与该约束。
+                try execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_anchor
+                    ON bookmarks(book_id, chapter_url, utf16_offset)
+                    WHERE utf16_offset >= 0;
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_bookmarks_chapter_page
+                    ON bookmarks(book_id, chapter_url, page_index);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookmarkAnchorMigrationID)', \(Date().timeIntervalSince1970));",
                     dbPointer: dbPointer
                 )
             }
