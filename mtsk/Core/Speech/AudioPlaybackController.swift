@@ -45,7 +45,7 @@ struct QueueUnexpectedPauseRecoveryPolicy: Equatable {
 /// `playImmediately` 没有成功改变状态时，队列可能一直停在 `.paused`
 /// 且不再发 `timeControlStatus` 通知，耗尽分支也就没有机会执行。
 /// 确认检查只认同一世代、同一 queue/item、仍有播放意图的实时状态：
-/// 正常等待缓冲（`.waiting`）和已经实际推进的都不清理；持续 paused
+/// 正常等待缓冲（`.waitingToPlayAtSpecifiedRate`）和已经实际推进的都不清理；持续 paused
 /// 且无推进的才结算为暂停。期间用户暂停、seek、换章或停止会让旧
 /// 检查失效（世代变化或播放意图已取消），不重复通知。
 enum QueueRecoveryConfirmationOutcome: Equatable {
@@ -679,7 +679,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             isSameQueueItem: isSameQueueItem,
             wantsPlayback: isPlaying,
             isPaused: queuePlayer?.timeControlStatus == .paused,
-            isWaiting: queuePlayer?.timeControlStatus == .waiting,
+            isWaiting: queuePlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
             startPlaybackTime: startPlaybackTime,
             currentPlaybackTime: currentTime
         )
