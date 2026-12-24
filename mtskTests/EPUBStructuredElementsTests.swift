@@ -260,8 +260,11 @@ final class EPUBStructuredElementsTests: XCTestCase {
             preservesPublisherStyles: true
         )
         XCTAssertTrue(publisherLightCSS.contains(":where(html){color-scheme:light;}"))
-        XCTAssertTrue(publisherLightCSS.contains("html,body{background-color:transparent!important;background-image:none!important;}"))
+        XCTAssertTrue(publisherLightCSS.contains(":where(body){color:rgba(32,32,32,1.0);}"))
+        XCTAssertFalse(publisherLightCSS.contains("background-color:transparent!important"))
+        XCTAssertFalse(publisherLightCSS.contains("background-image:none!important"))
         XCTAssertFalse(publisherLightCSS.contains("color:inherit!important"))
+        XCTAssertTrue(publisherLightCSS.contains("img,svg,video,canvas{max-width:100%;}img{height:auto;}"))
 
         let typography = LocalPublicationStyle.TypographyParameters(
             fontFace: "",
@@ -316,5 +319,68 @@ final class EPUBStructuredElementsTests: XCTestCase {
         XCTAssertEqual(resolved?.body, "独立文件里的注释")
         XCTAssertEqual(resolved?.canNavigate, false)
         XCTAssertEqual(resolved?.targetPath, "notes.xhtml#fn")
+    }
+
+    @MainActor
+    func testDelayedActiveTimeControlCallbackDoesNotStealYieldedPlaybackOwnership() {
+        let center = NotificationCenter()
+        let ownership = PlaybackOwnership(notificationCenter: center)
+        let controller = LocalEPUBPlaybackController(playbackOwnership: ownership)
+        defer { controller.stop() }
+
+        let dummyURL = URL(fileURLWithPath: "/tmp/mtsk-ownership-race-test.mp4")
+        controller.play(url: dummyURL, kind: .video, host: nil)
+        XCTAssertEqual(ownership.current, controller.playbackClaim)
+
+        // 1. 模拟播放中排队了一条 active KVO 通知。
+        let staleEvent = controller.captureTimeControlEvent()
+
+        // 2. 在该回调执行前，听书/有声书声明新的播放所有权，同步暂停 EPUB 播放。
+        let readAloudClaim = PlaybackOwnership.Claim(kind: .readAloud, id: UUID())
+        var readAloudWasPaused = false
+        let readAloudObserver = ownership.observeOtherClaims(excluding: { readAloudClaim }) {
+            readAloudWasPaused = true
+        }
+        defer { center.removeObserver(readAloudObserver) }
+        ownership.claim(readAloudClaim)
+        XCTAssertEqual(ownership.current, readAloudClaim)
+        XCTAssertEqual(controller.player?.rate, 0)
+
+        // 3. 延迟的旧 active 回调到达：无论按实时暂停态还是极端模拟活跃态，都不得抢回所有权。
+        controller.handleTimeControlStatusChange(token: staleEvent.token, observedEpoch: staleEvent.epoch)
+        XCTAssertEqual(ownership.current, readAloudClaim)
+        XCTAssertFalse(readAloudWasPaused)
+
+        controller.handleTimeControlStatusChange(
+            token: staleEvent.token,
+            observedEpoch: staleEvent.epoch,
+            liveIsActiveOverride: true
+        )
+        XCTAssertEqual(ownership.current, readAloudClaim)
+        XCTAssertFalse(readAloudWasPaused)
+
+        // 4. 全屏 AVKit 中由用户主动继续播放的新回调必须正常重新获取所有权。
+        controller.beginFullscreen(url: dummyURL, kind: .video, host: nil)
+        ownership.claim(readAloudClaim)
+        readAloudWasPaused = false
+        XCTAssertEqual(ownership.current, readAloudClaim)
+
+        let staleFullscreenEvent = controller.captureTimeControlEvent()
+        let audioBookClaim = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
+        ownership.claim(audioBookClaim)
+        controller.handleTimeControlStatusChange(
+            token: staleFullscreenEvent.token,
+            observedEpoch: staleFullscreenEvent.epoch,
+            liveIsActiveOverride: true
+        )
+        XCTAssertEqual(ownership.current, audioBookClaim)
+
+        let userResumeEvent = controller.captureTimeControlEvent()
+        controller.handleTimeControlStatusChange(
+            token: userResumeEvent.token,
+            observedEpoch: userResumeEvent.epoch,
+            liveIsActiveOverride: true
+        )
+        XCTAssertEqual(ownership.current, controller.playbackClaim)
     }
 }

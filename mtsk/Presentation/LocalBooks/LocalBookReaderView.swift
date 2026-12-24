@@ -480,6 +480,24 @@ struct LocalBookReaderView: View {
     private var theme: ReaderThemeOption {
         appearance.readingTheme(for: preferences, systemScheme: usesPDFImageLayout ? nil : effectiveReaderColorScheme)
     }
+    /// 原书 EPUB 模式脱离简洁阅读的主题色与自定义壁纸，日间使用纯净白纸画布保留原书背景，夜间使用中性深色底。
+    private var originalEPUBBackgroundUIColor: UIColor {
+        theme.isDark ? UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1) : .white
+    }
+    private var originalEPUBBackgroundColor: Color {
+        Color(originalEPUBBackgroundUIColor)
+    }
+    private func originalEPUBStyle(isFixedLayout: Bool) -> LocalPublicationStyle {
+        let ink = theme.isDark ? "rgba(235,235,240,1.0)" : "rgba(28,28,30,1.0)"
+        return LocalPublicationStyle(
+            css: LocalPublicationStyle.makeCSS(
+                ink: ink,
+                isDark: theme.isDark,
+                preservesPublisherStyles: true,
+                isFixedLayout: isFixedLayout
+            )
+        )
+    }
     private func chapterTitle(at index: Int) -> String {
         usesPageControls ? "第 \(index + 1) 页" : (book.chapters[safeLocal: index]?.title ?? book.title)
     }
@@ -507,11 +525,12 @@ struct LocalBookReaderView: View {
             let bottomBarHeight = safeBottom + bottomLayout.height
             let showsProgress = !panelState.retractsProgressRow
             ZStack {
-                theme.fallbackBackgroundColor.ignoresSafeArea()
-                ReaderThemeTextureView(theme: theme).ignoresSafeArea()
                 if usesOriginalEPUB {
+                    originalEPUBBackgroundColor.ignoresSafeArea()
                     originalEPUBContent
                 } else {
+                    theme.fallbackBackgroundColor.ignoresSafeArea()
+                    ReaderThemeTextureView(theme: theme).ignoresSafeArea()
                     // The native engine applies its own viewport insets.
                     readerContent.ignoresSafeArea()
                 }
@@ -617,8 +636,8 @@ struct LocalBookReaderView: View {
                         LocalCatalogJumpLoadingPage(
                             phase: jumpPhase,
                             theme: theme,
-                            textColor: theme.subTextColor,
-                            backgroundColor: theme.fallbackBackgroundColor,
+                            textColor: usesOriginalEPUB ? (theme.isDark ? Color(white: 0.85) : Color(white: 0.25)) : theme.subTextColor,
+                            backgroundColor: usesOriginalEPUB ? originalEPUBBackgroundColor : theme.fallbackBackgroundColor,
                             onCancel: cancelLocalCatalogJumpByUser,
                             onRetry: retryLocalCatalogJump,
                             onBackToCatalog: returnToCatalogFromLocalJumpFailure
@@ -936,8 +955,8 @@ struct LocalBookReaderView: View {
             LocalEPUBFootnoteSheet(
                 footnote: footnote,
                 root: root,
-                style: LocalPublicationStyle(preferences: preferences, theme: theme, preservesPublisherStyles: true),
-                background: theme.fallbackBackgroundColor,
+                style: originalEPUBStyle(isFixedLayout: false),
+                background: originalEPUBBackgroundColor,
                 onClose: { originalFootnote = nil },
                 onOpenLink: { path in
                     deferredFootnoteLink = path
@@ -2270,7 +2289,7 @@ struct LocalBookReaderView: View {
             let layout = epubSpineLayout[url]
             let fixed = layout == .fixed
             LocalEPUBReader(url: url, root: root, initialProgression: progression,
-                style: LocalPublicationStyle(preferences: preferences, theme: theme, preservesPublisherStyles: true, isFixedLayout: fixed),
+                style: originalEPUBStyle(isFixedLayout: fixed),
                 navigationRevision: navigationRevision,
                 onTap: { setBars(!barsVisible) },
                 onPosition: receiveOriginalPosition,
@@ -2280,7 +2299,7 @@ struct LocalBookReaderView: View {
                 footnoteFocusRevision: footnoteFocusRevision,
                 adaptsWideTables: layout == .reflowable,
                 onImage: showOriginalImage,
-                fixedPageBackground: fixed ? UIColor(theme.fallbackBackgroundColor) : nil,
+                fixedPageBackground: fixed ? originalEPUBBackgroundUIColor : nil,
                 onNavigationReady: receiveOriginalNavigationReady)
                 .id("\(retryRevision):\(fixed)")
         } else {
@@ -3936,6 +3955,10 @@ struct LocalPublicationStyle: Equatable {
 
     let css: String
 
+    init(css: String) {
+        self.css = css
+    }
+
     @MainActor init(
         preferences: ReaderPreferencesStore,
         theme: ReaderThemeOption,
@@ -4027,7 +4050,6 @@ struct LocalPublicationStyle: Equatable {
             if !isDark {
                 return """
                 :where(html){color-scheme:light;}
-                html,body{background-color:transparent!important;background-image:none!important;}
                 :where(body){color:\(ink);}
                 \(mediaRules)
                 """

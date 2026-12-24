@@ -11,9 +11,26 @@ import AVFoundation
 import Combine
 import UIKit
 
+private final class PlaybackEpochBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func current() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func advance() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class LocalEPUBPlaybackController: ObservableObject {
-    static let shared = LocalEPUBPlaybackController()
+    static let shared = LocalEPUBPlaybackController(playbackOwnership: .shared)
 
     @Published private(set) var failureMessage: String?
     @Published private(set) var player: AVPlayer?
@@ -22,9 +39,11 @@ final class LocalEPUBPlaybackController: ObservableObject {
     private weak var activeHost: LocalEPUBInlineMediaView?
     private var activeKind: LocalBookPublicationChapter.MediaData.Kind = .video
     private var playbackToken = 0
+    private var hasUserPlaybackIntent = false
 
-    private let playbackOwnership = PlaybackOwnership.shared
-    private let playbackClaim = PlaybackOwnership.Claim(kind: .video, id: UUID())
+    private let playbackOwnership: PlaybackOwnership
+    let playbackClaim = PlaybackOwnership.Claim(kind: .video, id: UUID())
+    private let claimEpoch = PlaybackEpochBox()
     private var ownershipObserver: NSObjectProtocol?
     private nonisolated(unsafe) var timeObserver: Any?
     private nonisolated(unsafe) var statusObservation: NSKeyValueObservation?
@@ -32,15 +51,18 @@ final class LocalEPUBPlaybackController: ObservableObject {
     private nonisolated(unsafe) var failedToPlayObserver: NSObjectProtocol?
     private nonisolated(unsafe) var didPlayToEndObserver: NSObjectProtocol?
 
-    private init() {
+    init(playbackOwnership: PlaybackOwnership) {
+        self.playbackOwnership = playbackOwnership
         let claim = playbackClaim
         ownershipObserver = playbackOwnership.observeOtherClaims(excluding: { claim }) { [weak self] in
-            self?.player?.pause()
+            self?.handleExternalClaim()
         }
     }
 
     func togglePlayPause(url: URL, kind: LocalBookPublicationChapter.MediaData.Kind, host: LocalEPUBInlineMediaView) {
         if activeHost === host, let player, activeURL == url, player.timeControlStatus != .paused {
+            claimEpoch.advance()
+            hasUserPlaybackIntent = false
             player.pause()
             return
         }
@@ -49,6 +71,8 @@ final class LocalEPUBPlaybackController: ObservableObject {
 
     func play(url: URL, kind: LocalBookPublicationChapter.MediaData.Kind, host: LocalEPUBInlineMediaView?) {
         if activeHost === host, let player, activeURL == url {
+            hasUserPlaybackIntent = true
+            claimEpoch.advance()
             claimAudio(kind: kind)
             player.play()
             return
@@ -58,7 +82,9 @@ final class LocalEPUBPlaybackController: ObservableObject {
         activeHost = host
         activeURL = url
         activeKind = kind
+        hasUserPlaybackIntent = true
         playbackToken += 1
+        claimEpoch.advance()
 
         let item = AVPlayerItem(url: url)
         let newPlayer = AVPlayer(playerItem: item)
@@ -138,8 +164,38 @@ final class LocalEPUBPlaybackController: ObservableObject {
         }
     }
 
+    private func handleExternalClaim() {
+        claimEpoch.advance()
+        hasUserPlaybackIntent = false
+        player?.pause()
+        activeHost?.updatePlayPauseIcon(isPlaying: false)
+    }
+
+    func captureTimeControlEvent() -> (token: Int, epoch: Int) {
+        (playbackToken, claimEpoch.current())
+    }
+
+    func handleTimeControlStatusChange(token: Int, observedEpoch: Int, liveIsActiveOverride: Bool? = nil) {
+        guard playbackToken == token, let currentPlayer = player else { return }
+        let liveIsActive = liveIsActiveOverride ?? (currentPlayer.timeControlStatus != .paused)
+        activeHost?.updatePlayPauseIcon(isPlaying: liveIsActive)
+        guard liveIsActive else {
+            hasUserPlaybackIntent = false
+            return
+        }
+        guard observedEpoch == claimEpoch.current() else { return }
+        // 仅允许当前仍处于用户起播态，或在全屏 AVKit 内由用户主动继续播放时重新主张播放所有权。
+        guard hasUserPlaybackIntent || isInFullscreen else { return }
+        hasUserPlaybackIntent = true
+        if playbackOwnership.current != playbackClaim {
+            claimAudio(kind: activeKind)
+        }
+    }
+
     private func teardownPlayer() {
         playbackToken += 1
+        claimEpoch.advance()
+        hasUserPlaybackIntent = false
         removeObservers()
         if let active = player {
             active.pause()
@@ -152,6 +208,7 @@ final class LocalEPUBPlaybackController: ObservableObject {
     private func attachObservers(to activePlayer: AVPlayer, item: AVPlayerItem) {
         removeObservers()
         let token = playbackToken
+        let epochBox = claimEpoch
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
             let status = observed.status
             let message = observed.error?.localizedDescription
@@ -178,6 +235,7 @@ final class LocalEPUBPlaybackController: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.playbackToken == token else { return }
+                self.hasUserPlaybackIntent = false
                 self.player?.seek(to: .zero)
                 if let host = self.activeHost {
                     host.updatePlayPauseIcon(isPlaying: false)
@@ -185,14 +243,10 @@ final class LocalEPUBPlaybackController: ObservableObject {
                 }
             }
         }
-        timeControlObservation = activePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
-            let isActive = observed.timeControlStatus != .paused
+        timeControlObservation = activePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            let observedEpoch = epochBox.current()
             Task { @MainActor [weak self] in
-                guard let self, self.playbackToken == token else { return }
-                self.activeHost?.updatePlayPauseIcon(isPlaying: isActive)
-                if isActive, self.playbackOwnership.current != self.playbackClaim {
-                    self.claimAudio(kind: self.activeKind)
-                }
+                self?.handleTimeControlStatusChange(token: token, observedEpoch: observedEpoch)
             }
         }
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
