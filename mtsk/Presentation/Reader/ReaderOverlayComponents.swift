@@ -55,6 +55,68 @@ struct ReaderDimmedBackdrop: View {
     }
 }
 
+/// 在线与本地目录跳转等待/失败页共用的纸张实底容器。
+struct ReaderCatalogJumpSurface<Content: View>: View {
+    let theme: ReaderThemeOption
+    let backgroundColor: Color
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack {
+            backgroundColor.ignoresSafeArea()
+            ReaderThemeTextureView(theme: theme).ignoresSafeArea()
+            content()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 在线与本地目录跳转等待态共用的进度提示与操作区容器。
+struct ReaderCatalogJumpWaitingView<Actions: View>: View {
+    let message: String
+    let textColor: Color
+    let accessibilityIdentifier: String
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: AppSpacing.standard) {
+            ProgressView().tint(textColor)
+            Text(message)
+                .appChromeFont(size: 14, weight: .medium)
+                .foregroundStyle(textColor)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+            HStack(spacing: 12) { actions() }
+        }
+        .padding(.horizontal, AppSpacing.large)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+/// 在线与本地目录跳转页共用的胶囊描边操作按钮。
+struct ReaderCatalogJumpActionButton: View {
+    let title: String
+    let textColor: Color
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .appChromeFont(size: 13, weight: .medium)
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .overlay(Capsule(style: .continuous).stroke(textColor.opacity(0.3), lineWidth: 1))
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 struct ReaderToolbarPanelHeader: View {
     let title: String
     var backTitle: String?

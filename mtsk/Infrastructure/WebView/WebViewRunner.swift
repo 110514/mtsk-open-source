@@ -722,14 +722,20 @@ final class WebViewRunner: NSObject {
         let jar = cookieManager.jar(for: owner)
         for attempt in 0..<20 {
             let cookies = await allCookies(in: dataStore.httpCookieStore)
-            var didStoreMatchingCookies = false
-            for url in urls {
+            let matchingBatches: [(URL, [HTTPCookie])] = urls.compactMap { url in
                 let matching = cookies.filter { cookieMatches($0, url: url) }
-                guard !matching.isEmpty else { continue }
-                jar.storeCookies(matching, for: url)
-                didStoreMatchingCookies = true
+                return matching.isEmpty ? nil : (url, matching)
             }
-            if didStoreMatchingCookies || attempt == 19 {
+            if !matchingBatches.isEmpty {
+                // 写入与持久化队列调度移出 @MainActor，避免主线程等待后台锁或持久化队列。
+                await Task.detached(priority: .userInitiated) {
+                    for (url, matching) in matchingBatches {
+                        jar.storeCookies(matching, for: url)
+                    }
+                }.value
+                return
+            }
+            if attempt == 19 {
                 return
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -746,20 +752,29 @@ final class WebViewRunner: NSObject {
         let store = dataStore.httpCookieStore
         for attempt in 0..<20 {
             let cookies = await allCookies(in: store)
-            var didStoreMatchingCookies = false
-            for url in urls {
+            let matchingBatches: [(URL, [HTTPCookie])] = urls.compactMap { url in
                 let matching = cookies.filter { cookieMatches($0, url: url) }
-                guard !matching.isEmpty else { continue }
-                jar.storeCookies(matching, for: url)
-                didStoreMatchingCookies = true
+                return matching.isEmpty ? nil : (url, matching)
             }
 
             let visibleCookies = await visibleCookiePairs(in: webView, for: urls)
-            // 一次写入、只落盘一次：逐条 setCookie 每条都把全部 Cookie 排序、转 JSON、写钥匙串，
-            // 一页几十条时主线程卡 2–4 秒（SE 系统卡顿报告，2026-10-31）。
-            if !visibleCookies.isEmpty,
-               jar.setCookies(visibleCookies.map { (urlString: $0.0.absoluteString, cookieString: $0.1) }) {
-                didStoreMatchingCookies = true
+            let visibleEntries = visibleCookies.map { (urlString: $0.0.absoluteString, cookieString: $0.1) }
+            var didStoreMatchingCookies = false
+            // 一次写入、只落盘一次：逐条 setCookie 每条都把全部 Cookie 排序、转 JSON、写钥匙串。
+            // 同步事务内部会执行 cookiePersistenceQueue.sync 与 Keychain IPC，必须移出 @MainActor，
+            // 避免主线程同步阻塞于后台持久化队列引发看门狗强杀（0x8BADF00D）。
+            if !matchingBatches.isEmpty || !visibleEntries.isEmpty {
+                didStoreMatchingCookies = await Task.detached(priority: .userInitiated) {
+                    var stored = false
+                    for (url, matching) in matchingBatches {
+                        jar.storeCookies(matching, for: url)
+                        stored = true
+                    }
+                    if !visibleEntries.isEmpty, jar.setCookies(visibleEntries) {
+                        stored = true
+                    }
+                    return stored
+                }.value
             }
 
             if didStoreMatchingCookies || attempt == 19 {

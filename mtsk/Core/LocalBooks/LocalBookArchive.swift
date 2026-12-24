@@ -200,10 +200,21 @@ enum LocalBookArchive {
             try await library.updateInfo(id: imported.id, author: restoredAuthor, tags: restoredTags,
                                          introduction: restoredIntroduction)
         }
-        if imported.format == .txt, let pattern = saved.txtChapterPattern,
-           pattern != imported.txtChapterPattern || saved.txtChapterTitleReplacement != imported.txtChapterTitleReplacement {
-            try await library.rebuildTXTChapters(id: imported.id, pattern: pattern,
-                                                 replacement: saved.txtChapterTitleReplacement ?? "")
+        if let spec = LocalBookLibraryWorker.txtRebuildSpec(
+            current: imported,
+            restoredPattern: saved.txtChapterPattern,
+            restoredReplacement: saved.txtChapterTitleReplacement,
+            restoredEncodingName: saved.txtEncodingName,
+            restoredCatalogVersion: saved.txtCatalogVersion
+        ) {
+            try await library.rebuildTXTChapters(
+                id: imported.id,
+                pattern: spec.pattern,
+                replacement: spec.replacement,
+                encodingName: spec.encodingName,
+                allowUnmatchedFallback: spec.allowUnmatchedFallback,
+                legacyCompatibility: spec.legacyCompatibility
+            )
         }
         guard saved.lastReadAt != nil || saved.chapterIndex > 0 || saved.progression > 0 else { return }
         let chapters = library.books.first(where: { $0.id == imported.id })?.chapters ?? []

@@ -60,10 +60,21 @@ struct XBSSource: Sendable, Equatable {
         raw["parserType"]?.stringValue == XBSParserType.js.rawValue ? .js : .dom
     }
 
-    /// 缺省 `"text"`。
+    /// 缺省 `"text"`。归一与 `BookSourceKind` 一致：导出/旧数据里可能是数字或别名写法
+    /// （`"2"`/`"image"`/`"manga"`/`"picture"` → comic，`"1"`/`"tts"` → audio，`"4"` → video，`"0"` → text）。
+    /// 内核按 `sourceType == "comic"` 等比较决定正文解析与分流，未归一会让漫画/视频源按文字处理。
     var sourceType: String {
-        let value = raw["sourceType"]?.stringValue ?? ""
-        return value.isEmpty ? "text" : value
+        let value = (raw["sourceType"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return "text" }
+        switch value.lowercased() {
+        case "text", "0": return "text"
+        case "audio", "1", "tts": return "audio"
+        case "comic", "image", "manga", "picture", "2": return "comic"
+        case "file", "3": return "file"
+        case "video", "4": return "video"
+        default: return value
+        }
     }
 
     /// 缺省启用。

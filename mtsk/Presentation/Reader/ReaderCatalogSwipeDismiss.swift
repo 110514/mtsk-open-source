@@ -339,13 +339,10 @@ public enum CatalogSwipeDismissPolicy {
 /// - 独立暗色遮罩与移动边缘轻阴影；系统「减弱动态效果」开启时保留四方向手势与取消，改用不透明纸面隔开的约 150ms 淡出；
 /// - 严格在动画器真实完成回调核对终点、会话 ID 与令牌后通知调用方卸载，不依赖固定 300ms 延迟猜测。
 struct ReaderCatalogSwipeDismissContainer<Content: View>: View {
-    let session: ReaderCatalogTransitionSession
+    @Binding var session: ReaderCatalogTransitionSession
+    @Binding var isInteractiveDismissing: Bool
     var isGesturePaused: Bool = false
     var paperColor: Color = .clear
-    var onInteractiveDismissActiveChanged: (Bool) -> Void = { _ in }
-    let onOpenCompleted: (Int, ReaderCatalogTransitionEndpoint) -> Void
-    let onInteractiveDismissBegan: (Int) -> Bool
-    let onInteractiveDismissCancelled: (Int, ReaderCatalogTransitionEndpoint) -> Void
     let onInteractiveDismissCommit: (Int) -> Int?
     let onExitCompleted: (Int, Int, ReaderCatalogTransitionEndpoint) -> Void
     @ViewBuilder let content: () -> Content
@@ -377,12 +374,30 @@ struct ReaderCatalogSwipeDismissContainer<Content: View>: View {
                 windowMetrics: windowMetrics,
                 readerSystemColorScheme: readerSystemColorScheme
             ),
-            onInteractiveDismissActiveChanged: onInteractiveDismissActiveChanged,
-            onOpenCompleted: onOpenCompleted,
-            onInteractiveDismissBegan: onInteractiveDismissBegan,
-            onInteractiveDismissCancelled: onInteractiveDismissCancelled,
+            onInteractiveDismissActiveChanged: { isInteractiveDismissing = $0 },
+            onOpenCompleted: { sessionID, endpoint in
+                var next = session
+                if next.completeOpen(sessionID: sessionID, endpoint: endpoint) {
+                    session = next
+                }
+            },
+            onInteractiveDismissBegan: { sessionID in
+                var next = session
+                let accepted = next.beginInteractiveDismiss(sessionID: sessionID)
+                if accepted { session = next }
+                return accepted
+            },
+            onInteractiveDismissCancelled: { sessionID, endpoint in
+                var next = session
+                if next.cancelInteractiveDismiss(sessionID: sessionID, endpoint: endpoint) {
+                    session = next
+                }
+            },
             onInteractiveDismissCommit: onInteractiveDismissCommit,
-            onExitCompleted: onExitCompleted,
+            onExitCompleted: { sessionID, closeToken, endpoint in
+                isInteractiveDismissing = false
+                onExitCompleted(sessionID, closeToken, endpoint)
+            },
             content: content()
         )
         .ignoresSafeArea()

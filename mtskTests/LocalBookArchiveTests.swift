@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import LibArchiveKit
@@ -127,5 +128,239 @@ struct LocalBookArchiveTests {
 
         let again = try await LocalBookArchive.restore(from: zip, into: restoredLibrary)
         #expect(again.skippedExisting == 1, "已在书库里的书保留本地")
+    }
+
+    /// 直接构造旧版（upstream 13408c3）格式的固定备份 ZIP（不含 `txtEncodingName`，不调用新版导入/分章器）。
+    private func makeLegacyTXTArchive(
+        in base: URL,
+        name: String,
+        title: String,
+        txt: String,
+        chapters: [(path: String, title: String, sourceUTF16Offset: Int)],
+        txtChapterPattern: String? = nil,
+        chapterIndex: Int,
+        progression: Double,
+        lastResourcePath: String,
+        textOffset: Int
+    ) throws -> (id: String, zip: URL) {
+        let data = Data(txt.utf8)
+        let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        var bookObject: [String: Any] = [
+            "id": id,
+            "title": title,
+            "author": "",
+            "format": "txt",
+            "chapters": chapters.map { [
+                "path": $0.path,
+                "title": $0.title,
+                "sourceUTF16Offset": $0.sourceUTF16Offset
+            ] },
+            "navigation": [],
+            "importedAt": "2026-01-01T00:00:00Z",
+            "lastReadAt": "2026-01-02T00:00:00Z",
+            "chapterIndex": chapterIndex,
+            "progression": progression,
+            "lastResourcePath": lastResourcePath,
+            "textOffset": textOffset
+        ]
+        if let txtChapterPattern {
+            bookObject["txtChapterPattern"] = txtChapterPattern
+        }
+        let manifest: [String: Any] = [
+            "version": 1,
+            "exportedAt": "2026-01-02T00:00:00Z",
+            "books": [bookObject]
+        ]
+        let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        let zip = base.appendingPathComponent("\(name).zip")
+        var writer = try StoredZipWriter(url: zip)
+        try writer.add(name: LocalBookArchive.manifestName, data: manifestData)
+        try writer.add(name: "books/\(id)/original.txt", data: data)
+        try writer.finish()
+        return (id, zip)
+    }
+
+    @MainActor
+    private func assertRestoredTXT(
+        zip: URL,
+        bookID: String,
+        in base: URL,
+        name: String,
+        chapterCount: Int,
+        chapterIndex: Int,
+        expectedTitle: String? = nil,
+        expectedSourceOffset: Int? = nil,
+        expectedTextOffset: Int,
+        marker: String,
+        expectNilPattern: Bool = false,
+        expectedCatalogVersion: Int? = nil
+    ) async throws -> LocalBook {
+        let library = LocalBookLibrary(rootURL: base.appendingPathComponent(name, isDirectory: true))
+        let result = try await LocalBookArchive.restore(from: zip, into: library)
+        #expect(result == LocalBookArchiveRestoreResult(restored: 1, skippedExisting: 0, failed: []))
+        let restored = try #require(library.books.first { $0.id == bookID })
+        #expect(restored.chapters.count == chapterCount)
+        #expect(restored.chapterIndex == chapterIndex)
+        #expect(restored.txtCatalogVersion == expectedCatalogVersion)
+        if expectNilPattern {
+            #expect(restored.txtChapterPattern == nil)
+        }
+        if let expectedTitle {
+            #expect(restored.chapters[chapterIndex].title == expectedTitle)
+        }
+        if let expectedSourceOffset {
+            #expect(restored.chapters[chapterIndex].sourceUTF16Offset == expectedSourceOffset)
+        }
+        #expect(restored.textOffset == expectedTextOffset)
+        let text = try await LocalBookPublicationReader(
+            book: restored,
+            directoryURL: library.rootURL.appendingPathComponent(bookID, isDirectory: true)
+        ).chapter(at: chapterIndex).text as NSString
+        #expect(text.substring(from: try #require(restored.textOffset)).hasPrefix(marker))
+        return restored
+    }
+
+    @MainActor
+    @Test func legacyTXTBackupRestoresExactParagraphOffsetWithoutAutoResplit() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("localbooks-legacy-txt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        let body1 = String(repeating: "第一段常规叙述内容用于凑足有效章节字数。", count: 5)
+        let marker = "第二段专属锚点句子用于核对恢复位置"
+        let body2 = marker + String(repeating: "第二段后续内容。", count: 5)
+        let body3 = String(repeating: "第三段收尾叙述内容用于凑足有效章节字数。", count: 5)
+        let bracketText = """
+        【第1章 标题1】
+        \(body1)
+
+        【第2章 标题2】
+        \(body2)
+
+        【第3章 标题3】
+        \(body3)
+        """
+        let source = base.appendingPathComponent("括号章节.txt")
+        try Data(bracketText.utf8).write(to: source)
+
+        // 1. 固定旧版括号章节单章导出（txtChapterPattern == nil）→ 恢复保持单章与精确偏移
+        let bracketOffset = ("正文\n【第1章 标题1】\n\(body1)\n【第2章 标题2】\n" as NSString).length
+        let (bracketID, bracketZip) = try makeLegacyTXTArchive(
+            in: base, name: "legacy-bracket", title: "括号章节", txt: bracketText,
+            chapters: [(path: "chapter-0.html", title: "正文", sourceUTF16Offset: 0)],
+            chapterIndex: 0, progression: 0.4, lastResourcePath: "chapter-0.html", textOffset: bracketOffset
+        )
+        _ = try await assertRestoredTXT(
+            zip: bracketZip, bookID: bracketID, in: base, name: "RestoredBracket",
+            chapterCount: 1, chapterIndex: 0, expectedTextOffset: bracketOffset, marker: marker,
+            expectNilPattern: true, expectedCatalogVersion: nil
+        )
+
+        // 2. 固定旧版含前导 U+00A0 伪标题、卷标与连续空格（txtChapterPattern == nil）→ 不误拆、不合卷标、不压空格
+        let nbspText = "第一卷 起源\n第一章   开端\n第一段正文。\n\u{00A0}第二章 伪标题\n\(marker)\n"
+        let nbspOffset = ("第一章   开端\n第一段正文。\n\u{00A0}第二章 伪标题\n" as NSString).length
+        let (nbspID, nbspZip) = try makeLegacyTXTArchive(
+            in: base, name: "legacy-nbsp", title: "NBSP 兼容测试", txt: nbspText,
+            chapters: [(path: "chapter-0.html", title: "第一章   开端", sourceUTF16Offset: 7)],
+            chapterIndex: 0, progression: 0.6, lastResourcePath: "chapter-0.html", textOffset: nbspOffset
+        )
+        _ = try await assertRestoredTXT(
+            zip: nbspZip, bookID: nbspID, in: base, name: "RestoredNbsp",
+            chapterCount: 1, chapterIndex: 0, expectedTitle: "第一章   开端", expectedSourceOffset: 7,
+            expectedTextOffset: nbspOffset, marker: marker, expectedCatalogVersion: nil
+        )
+
+        // 3. 固定旧版超 16,000 UTF-16 单元长章续章（标题为「正文 · 2」而非「（续 2）」）
+        let part1 = String(repeating: "甲", count: 8_001)
+        let part2 = String(repeating: "乙", count: 8_001)
+        let longText = "第一章 长章\n\(part1)\n\(part2)\n\(marker)\n"
+        let continuationStart = ("第一章 长章\n\(part1)\n\(part2)\n" as NSString).length
+        let continuationOffset = ("正文 · 2\n" as NSString).length
+        let (longID, longZip) = try makeLegacyTXTArchive(
+            in: base, name: "legacy-continuation", title: "长章续章", txt: longText,
+            chapters: [
+                (path: "chapter-0.html", title: "第一章 长章", sourceUTF16Offset: 0),
+                (path: "chapter-1.html", title: "正文 · 2", sourceUTF16Offset: continuationStart)
+            ],
+            chapterIndex: 1, progression: 0.25, lastResourcePath: "chapter-1.html", textOffset: continuationOffset
+        )
+        _ = try await assertRestoredTXT(
+            zip: longZip, bookID: longID, in: base, name: "RestoredLong",
+            chapterCount: 2, chapterIndex: 1, expectedTitle: "正文 · 2",
+            expectedTextOffset: continuationOffset, marker: marker, expectedCatalogVersion: nil
+        )
+
+        // 4. 固定旧版依赖原始 U+00A0 的自定义正则（新 writer 归一化空格后无匹配会抛错；旧版直通一次成功）
+        let rawCustomText = "第一段。\n\u{00A0}第二章 秘境\n\(marker)\n"
+        let rawCustomStart = ("第一段。\n" as NSString).length
+        let rawCustomOffset = ("第二章 秘境\n" as NSString).length
+        let (customID, customZip) = try makeLegacyTXTArchive(
+            in: base, name: "legacy-custom-raw-nbsp", title: "旧自定义原始空格规则", txt: rawCustomText,
+            chapters: [
+                (path: "chapter-0.html", title: "正文", sourceUTF16Offset: 0),
+                (path: "chapter-1.html", title: "第二章 秘境", sourceUTF16Offset: rawCustomStart)
+            ],
+            txtChapterPattern: "^\u{00A0}第二章.*$",
+            chapterIndex: 1, progression: 0.5, lastResourcePath: "chapter-1.html", textOffset: rawCustomOffset
+        )
+        _ = try await assertRestoredTXT(
+            zip: customZip, bookID: customID, in: base, name: "RestoredCustom",
+            chapterCount: 2, chapterIndex: 1, expectedTitle: "第二章 秘境", expectedSourceOffset: rawCustomStart,
+            expectedTextOffset: rawCustomOffset, marker: marker, expectedCatalogVersion: nil
+        )
+
+        // 5. 新版无匹配规则 TXT 导出→恢复（旧默认正则会误匹配「第无名章/第终末章」拆成两章，靠 txtCatalogVersion=2 保持单章）
+        let unmatchedText = "第无名章 开端\n一段简短正文。\n第终末章 归来\n\(marker)\n"
+        let unmatchedSource = base.appendingPathComponent("无匹配新版.txt")
+        try Data(unmatchedText.utf8).write(to: unmatchedSource)
+        let unmatchedLib = LocalBookLibrary(rootURL: base.appendingPathComponent("ModernUnmatched", isDirectory: true))
+        await unmatchedLib.load()
+        try await unmatchedLib.importFile(unmatchedSource)
+        let unmatchedBook = try #require(unmatchedLib.books.first)
+        #expect(unmatchedBook.chapters.count == 1)
+        #expect(unmatchedBook.txtChapterPattern == nil)
+        #expect(unmatchedBook.txtCatalogVersion == LocalTXTChapterCatalog.currentCatalogVersion)
+        let unmatchedChapter = try await LocalBookPublicationReader(
+            book: unmatchedBook, directoryURL: unmatchedLib.rootURL.appendingPathComponent(unmatchedBook.id, isDirectory: true)
+        ).chapter(at: 0)
+        let unmatchedOffset = (unmatchedChapter.text as NSString).range(of: marker).location
+        #expect(unmatchedOffset != NSNotFound)
+        await unmatchedLib.saveProgress(
+            id: unmatchedBook.id, chapter: 0,
+            progression: Double(unmatchedOffset) / Double(max((unmatchedChapter.text as NSString).length, 1)),
+            resourcePath: unmatchedChapter.path, textOffset: unmatchedOffset, refreshShelf: true
+        )
+        let unmatchedZip = try LocalBookArchive.export(books: unmatchedLib.books, root: unmatchedLib.rootURL, to: base)
+        _ = try await assertRestoredTXT(
+            zip: unmatchedZip, bookID: unmatchedBook.id, in: base, name: "RestoredModernUnmatched",
+            chapterCount: 1, chapterIndex: 0, expectedTextOffset: unmatchedOffset, marker: marker,
+            expectNilPattern: true, expectedCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion
+        )
+
+        // 6. 新版自动分章导出（3 章，txtChapterPattern != nil，txtCatalogVersion == 2）恢复为 3 章并回到第 2 章原段落
+        let modernLib = LocalBookLibrary(rootURL: base.appendingPathComponent("Modern", isDirectory: true))
+        await modernLib.load()
+        try await modernLib.importFile(source)
+        let modernBook = try #require(modernLib.books.first)
+        #expect(modernBook.chapters.count == 3)
+        #expect(modernBook.txtChapterPattern != nil)
+        #expect(modernBook.txtCatalogVersion == LocalTXTChapterCatalog.currentCatalogVersion)
+        let modernChapter = try await LocalBookPublicationReader(
+            book: modernBook, directoryURL: modernLib.rootURL.appendingPathComponent(bracketID, isDirectory: true)
+        ).chapter(at: 1)
+        let modernOffset = (modernChapter.text as NSString).range(of: marker).location
+        #expect(modernOffset != NSNotFound)
+        await modernLib.saveProgress(
+            id: bracketID, chapter: 1,
+            progression: Double(modernOffset) / Double(max((modernChapter.text as NSString).length, 1)),
+            resourcePath: modernChapter.path, textOffset: modernOffset, refreshShelf: true
+        )
+        let modernZip = try LocalBookArchive.export(books: modernLib.books, root: modernLib.rootURL, to: base)
+        let restoredModern = try await assertRestoredTXT(
+            zip: modernZip, bookID: bracketID, in: base, name: "RestoredModern",
+            chapterCount: 3, chapterIndex: 1, expectedTextOffset: modernOffset, marker: marker,
+            expectedCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion
+        )
+        #expect(restoredModern.txtChapterPattern != nil)
     }
 }

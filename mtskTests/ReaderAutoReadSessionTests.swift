@@ -368,4 +368,24 @@ struct ReaderAutoReadSessionTests {
         #expect(session.phase == .idle)
         #expect(otherBookReadAloudPlaying)
     }
+
+    @Test func idleTimerStateRestoresPreviousValueAndRespectsExternalTakeover() {
+        // 进入前为 false：保持常亮，退出时若未被接管则恢复 false。
+        var normal = ReaderIdleTimerState()
+        #expect(normal.apply(keepScreenOn: true, isAdvancing: false, currentSystemValue: false) == true)
+        #expect(normal.apply(keepScreenOn: false, isAdvancing: true, currentSystemValue: true) == true)
+        #expect(normal.apply(keepScreenOn: false, isAdvancing: false, currentSystemValue: true) == false)
+        #expect(normal.restoreIfUnchanged(currentSystemValue: false) == false)
+
+        // 进入前为 true：即使阅读器关闭常亮，退出仍恢复进入前的 true。
+        var preEnabled = ReaderIdleTimerState()
+        #expect(preEnabled.apply(keepScreenOn: false, isAdvancing: true, currentSystemValue: true) == true)
+        #expect(preEnabled.apply(keepScreenOn: false, isAdvancing: false, currentSystemValue: true) == false)
+        #expect(preEnabled.restoreIfUnchanged(currentSystemValue: false) == true)
+
+        // 离开前已被其他页面接管修改（系统值与 lastWrittenValue 不同）：不覆盖接管值。
+        var overtaken = ReaderIdleTimerState()
+        #expect(overtaken.apply(keepScreenOn: false, isAdvancing: false, currentSystemValue: false) == false)
+        #expect(overtaken.restoreIfUnchanged(currentSystemValue: true) == nil)
+    }
 }

@@ -169,25 +169,26 @@ enum LocalBackupSettingPartition {
         guard records.count <= BackupSettingFormatLimits.maxSettingCount else {
             throw ReaderError.storageFailure(String(localized: "备份包含过多设置项。"))
         }
-        let hasCanonicalDiscover = records.contains { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }
+        let presentKeys = Set(records.map(\.key))
         var seen = Set<String>()
         var totalValueBytes = 0
         var result: [BackupSettingRecord] = []
 
         for item in records {
             let raw: BackupSettingRecord
-            if item.key == AppSettingLegacyNormalizer.legacyDiscoverCuratedKey {
-                guard allowedKeys.contains(AppSettingLegacyNormalizer.canonicalDiscoverModeKey) else {
+            if let legacy = AppSettingLegacyNormalizer.mapping(forLegacyKey: item.key) {
+                guard allowedKeys.contains(legacy.canonicalKey) else {
                     if rejectUnknownKeys {
                         throw ReaderError.storageFailure(String(localized: "备份包含超出模块范围的设置项：\(item.key)"))
                     }
                     continue
                 }
-                if hasCanonicalDiscover { continue }
-                guard let mapped = AppSettingLegacyNormalizer.discoverModeValue(fromLegacyRaw: item.value) else {
+                if presentKeys.contains(legacy.canonicalKey) { continue }
+                guard item.kind == legacy.legacyKind,
+                      let mapped = legacy.mapValue(item.value) else {
                     throw ReaderError.storageFailure(String(localized: "备份设置项取值无效：\(item.key)"))
                 }
-                raw = BackupSettingRecord(key: AppSettingLegacyNormalizer.canonicalDiscoverModeKey, kind: .string, value: mapped)
+                raw = BackupSettingRecord(key: legacy.canonicalKey, kind: .string, value: mapped)
             } else {
                 raw = item
             }

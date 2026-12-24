@@ -19,8 +19,6 @@ struct ReadingStatsPage: View {
     var bottomSafeAreaInset: CGFloat = 0
     /// 沉浸式顶部内边距：内容顶到屏幕最上沿后，初始内容靠它让开状态栏 + 透明顶栏。0 = 旧布局。
     var topContentInset: CGFloat = 0
-    /// 页面滚动方向回调：true = 手指上滑（Dock 收起），false = 手指下滑（Dock 展开）。
-    var onDockScrollDirection: ((Bool) -> Void)? = nil
     /// 沉浸式标题栏：放在滚动内容最上方，随内容一起滚走（玻璃开启时由根视图传入）。
     var scrollHeader: AnyView? = nil
 
@@ -52,11 +50,15 @@ struct ReadingStatsPage: View {
         )
     }
 
-    /// 统计页需要忽略的安全区：沉浸式（topContentInset > 0）时顶到屏幕最上沿 + 底部；
-    /// 嵌入首页的旧布局只忽略底部。
+    /// 原生标签页铺到屏幕底，滚动内容从悬浮标签栏玻璃后面穿过；旧布局仍只忽略底部。
     private var statsIgnoredEdges: Edge.Set {
-        if topContentInset > 0 { return Edge.Set([.top, .bottom]) }
+        if scrollHeader != nil { return Edge.Set([.top, .bottom]) }
         return embedsInHome ? Edge.Set.bottom : Edge.Set()
+    }
+
+    /// 灯下等透明页面透出首页山水底；其余主题沿用纸色列表底。
+    private var statsSurfaceTransparent: Bool {
+        scrollHeader != nil && HomeHeaderAppearanceKind.active.hasTransparentPageBackground
     }
 
     var body: some View {
@@ -80,9 +82,7 @@ struct ReadingStatsPage: View {
         }
         .ignoresSafeArea(.container, edges: statsIgnoredEdges)
         .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
-        .modifier(DockScrollCollapseModifier(onChange: onDockScrollDirection))
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .modifier(ReadingStatsSurfaceModifier(transparent: statsSurfaceTransparent))
         .refreshable {
             await viewModel.load()
         }
@@ -444,6 +444,23 @@ struct ReadingStatsPage: View {
     }
 }
 
+private struct ReadingStatsSurfaceModifier: ViewModifier {
+    let transparent: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if transparent {
+            content
+                .frame(maxWidth: AppWideLayout.listWidth)
+                .frame(maxWidth: .infinity)
+        } else {
+            content
+                .appReadableListWidth()
+                .inkScrollBackground()
+        }
+    }
+}
+
 private struct ReadingStatsNavigationChrome: ViewModifier {
     let embedsInHome: Bool
 
@@ -562,11 +579,14 @@ private struct ReadingTrendBarChart: View {
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
                         guard !bars.isEmpty,
+                              totalWidth.isFinite,
+                              value.location.x.isFinite,
                               abs(value.translation.width) > abs(value.translation.height) else {
                             return
                         }
-                        let clampedX = min(max(value.location.x, 0), totalWidth - 0.001)
-                        let index = min(max(Int(clampedX / totalWidth * CGFloat(bars.count)), 0), bars.count - 1)
+                        // 标签页切换/布局过渡期间坐标偶尔会变成 NaN 或极大值，先在浮点域夹紧再转 Int。
+                        let clampedRatio = min(max((value.location.x / totalWidth) * CGFloat(bars.count), 0), CGFloat(bars.count - 1))
+                        let index = Int(clampedRatio)
                         onSelectDay(bars[index])
                     }
             )
@@ -594,7 +614,7 @@ private struct ReadingTrendBarChart: View {
             return ""
         }
         let weekday = Calendar.current.component(.weekday, from: bar.date)
-        return Self.weekdaySymbols[(weekday + 5) % 7]
+        return Self.weekdaySymbols[((weekday + 5) % 7 + 7) % 7]
     }
 
     private var accessibilitySummary: String {

@@ -112,7 +112,8 @@ struct FetchBookshelfUseCase {
         let resolvedSourceType = await MainActor.run {
             BookRuntimeKindStore.shared.resolvedSourceType(
                 sourceID: parts.sourceID, bookID: entry.bookID,
-                urls: [parts.detailURL, catalogSummary?.catalogURL], fallbackSourceType: declaredSourceType
+                urls: [parts.detailURL, catalogSummary?.catalogURL, catalogSummary?.cacheChapterListURL],
+                fallbackSourceType: declaredSourceType
             )
         }
         return BookshelfEnrichment(

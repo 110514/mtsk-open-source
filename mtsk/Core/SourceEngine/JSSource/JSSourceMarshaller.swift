@@ -31,6 +31,18 @@ struct JSSourceBook: Equatable {
     var downloadUrls: [String]?
 }
 
+/// 搜索 / 发现脚本返回值的解析结果。
+struct JSSourceSearchResult {
+    /// 脚本在条目 JSON 里显式声明了合法 `type` 的书籍；省略或非法 `type` 的书籍不在其中。
+    struct DeclaredType: Equatable {
+        let detailURL: String
+        let sourceType: String
+    }
+
+    let items: [SearchBookItem]
+    let declaredTypes: [DeclaredType]
+}
+
 enum JSSourceMarshaller {
     // Android BookType 的位。
     private static let video = 0b100
@@ -61,18 +73,22 @@ enum JSSourceMarshaller {
         _ json: String?,
         source: LegadoBookSource,
         sourceID: String
-    ) throws -> [SearchBookItem] {
-        guard let array = try jsonArray(json, message: "search/explore 返回值不是数组") else { return [] }
+    ) throws -> JSSourceSearchResult {
+        guard let array = try jsonArray(json, message: "search/explore 返回值不是数组") else {
+            return JSSourceSearchResult(items: [], declaredTypes: [])
+        }
         let sourceDefaultType = source.sourceTypeString
         var items: [SearchBookItem] = []
+        var declaredTypes: [JSSourceSearchResult.DeclaredType] = []
         for element in array {
             guard let object = element as? [String: Any] else { continue }
             let name = scalarString(object["name"]) ?? ""
             let bookUrl = scalarString(object["bookUrl"]) ?? ""
             if isBlank(name) || isBlank(bookUrl) { continue }
             var typeString = sourceDefaultType
-            if object["type"] != nil, let raw = intValue(object["type"]), let valid = validateBookType(raw) {
+            if let rawType = object["type"], let raw = intValue(rawType), let valid = validateBookType(raw) {
                 typeString = sourceTypeString(forBookType: valid)
+                declaredTypes.append(.init(detailURL: bookUrl, sourceType: typeString))
             }
             items.append(SearchBookItem(
                 sourceID: sourceID,
@@ -93,7 +109,7 @@ enum JSSourceMarshaller {
                 infoHtml: nonBlank(scalarString(object["infoHtml"]))
             ))
         }
-        return items
+        return JSSourceSearchResult(items: items, declaredTypes: declaredTypes)
     }
 
     // MARK: - getBookInfo

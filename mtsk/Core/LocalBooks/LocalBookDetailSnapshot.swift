@@ -6,6 +6,18 @@ struct LocalBookMatchedInfo: Sendable {
     let tags: [String]
     let introduction: String?
 
+    static func parseTags(_ raw: String?, splittingWhitespace: Bool = true) -> [String] {
+        var seen = Set<String>()
+        var separators = CharacterSet(charactersIn: ",，|/、·").union(.newlines)
+        if splittingWhitespace {
+            separators.formUnion(.whitespaces)
+        }
+        return (raw ?? "")
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     init?(title: String? = nil, author: String?, category: String?, introduction: String?) {
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
@@ -13,9 +25,7 @@ struct LocalBookMatchedInfo: Sendable {
         // 空作者视为缺失，避免把本地原有的作者覆盖成空串。
         self.author = (trimmedAuthor?.isEmpty == false && !SearchBookCoversUseCase.isUnknownAuthor(trimmedAuthor))
             ? trimmedAuthor : nil
-        var seen = Set<String>()
-        let separators = CharacterSet(charactersIn: ",，|/、·").union(.whitespacesAndNewlines)
-        tags = (category ?? "").components(separatedBy: separators).filter { !$0.isEmpty && seen.insert($0).inserted }
+        tags = Self.parseTags(category)
         self.introduction = introduction?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? introduction : nil
         if self.title == nil && self.author == nil && tags.isEmpty && self.introduction == nil { return nil }
     }

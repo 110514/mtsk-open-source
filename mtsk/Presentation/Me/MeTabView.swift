@@ -21,6 +21,7 @@ struct MeTabView: View {
     /// iOS 16.x（path 驱动根栈）上的二级页面推入入口：走根路由值注册，页面内不再挂隐藏 `NavigationLink`（混用会让设置页点按即卡死）。
     var onNavigate: ((AppRoute) -> Void)? = nil
     @State private var selectedDestination: MeDestination?
+    @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
     @State private var showsDictionaryRules = false
     @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
     @AppStorage("bs_notifyOnUpdate") private var notifyOnUpdate = false
@@ -165,6 +166,15 @@ struct MeTabView: View {
                 Text("搜索与存储")
             } footer: {
                 Text("管理搜索偏好、本地与云端备份、重置设置与数据、书架整书导出及缓存空间。")
+            }
+
+            Section {
+                Toggle("振动反馈", isOn: $hapticsEnabled)
+                    .accessibilityIdentifier("settings.haptics.enabled")
+            } header: {
+                Text("交互与反馈")
+            } footer: {
+                Text("关闭后，App 内的按键、目录和列表操作均不触发振动。")
             }
         }
         .appReadableListWidth()
@@ -1273,16 +1283,15 @@ private struct DisclaimerSheet: View {
     }
 }
 
-/// 「外观与反馈」分区：内置主题（灯下需要 Pro）、已安装的导入主题、应用图标与全局振动反馈。
+/// 「主题与外观」分区：内置主题（灯下/夜阑需要 Pro）、全主题外观模式、已安装的导入主题、应用图标与悬浮导航栏。
 private struct AppearanceSettingsSection: View {
     @ObservedObject var store: AppSkinStore
     let premiumGate: PremiumGate
     /// iOS 16.x path 根栈上的二级页面出口；为 nil 时沿用页面内 NavigationLink。
     var openExtraRoute: ((MeExtraRoute) -> Void)? = nil
-    @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
+    @AppStorage(AppAppearanceMode.defaultsKey) private var appAppearanceRaw = AppAppearanceMode.system.rawValue
     @AppStorage(HomeDockSettings.modeKey) private var homeDockModeRaw = HomeDockSettings.defaultMode.rawValue
-    @AppStorage(HomeDockLayout.orderKey) private var dockOrderRaw = HomeDockLayout.defaultOrderRaw
-    @AppStorage(HomeDockLayout.displayModeKey) private var dockDisplayModeRaw = HomeDockDisplayMode.iconAndText.rawValue
+    @AppStorage(HomeDockConfiguration.dockConfigStorageKey) private var dockConfigRaw = ""
     @State private var isSwitching = false
     @State private var switchTask: Task<Void, Never>?
     @State private var applyError: String?
@@ -1301,13 +1310,6 @@ private struct AppearanceSettingsSection: View {
     }
 
     private var currentTitle: String { store.theme.title }
-
-    /// 设置页入口右侧摘要，例如「5 个 · 图标 + 文字」。
-    private var dockSummaryText: String {
-        let count = HomeDockLayout.decode(dockOrderRaw).count
-        let mode = HomeDockDisplayMode(rawValue: dockDisplayModeRaw) ?? .iconAndText
-        return "\(count) 个 · \(mode.title)"
-    }
 
     private var brokenThemes: [ThemeLibrary.Entry] { store.installed.filter { !$0.isUsable } }
 
@@ -1387,9 +1389,15 @@ private struct AppearanceSettingsSection: View {
                 Text(applyError ?? "")
             }
 
-            if store.theme.presetID == AppTheme.yelanID {
-                YelanAppearanceSettings()
+            Picker("外观模式", selection: $appAppearanceRaw) {
+                ForEach(AppAppearanceMode.allCases) { mode in
+                    Text(mode.title).tag(mode.rawValue)
+                }
             }
+            .pickerStyle(.menu)
+            .disabled(store.theme.fixedColorSchemeForSystemChrome != nil)
+            .accessibilityIdentifier("app.appearance.mode")
+            .accessibilityValue(AppAppearanceMode.stored(appAppearanceRaw).title)
 
             MeRouteRow(usesRootRoute: usesRootRoute, identifier: "app.theme.installed", action: { openExtraRoute?(.themeManager) },
                        label: { themePlazaRowLabel }, destination: { ThemeManagerView(store: store) })
@@ -1408,21 +1416,22 @@ private struct AppearanceSettingsSection: View {
                 HomeDockSettingsView()
             } label: {
                 HStack {
-                    Text("悬浮导航栏按键")
+                    Text("悬浮导航栏设置")
                     Spacer(minLength: 8)
-                    Text(dockSummaryText)
+                    Text("\(HomeDockConfiguration.decoded(from: dockConfigRaw).visibleCount) 个")
                         .foregroundStyle(.secondary)
                 }
             }
             .accessibilityIdentifier("settings.homeDock.manage")
-
-            Toggle("振动反馈", isOn: $hapticsEnabled)
-                .accessibilityIdentifier("settings.haptics.enabled")
         } header: {
-            Text("外观与反馈")
+            Text("主题与外观")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("切换界面风格后会重新加载；关闭振动反馈后，App 内的按键、目录和列表操作均不触发振动。“悬浮导航栏”是顶部沉浸标题 + 底部可收缩悬浮栏的新布局，默认跟随系统（iOS 26+ 开启），玻璃质感按系统版本自动适配、对所有主题生效；开启后若出现显示异常，把这里改回“关闭”即可恢复原样。")
+                Text("切换界面风格后会重新加载；外观模式适用于所有支持日间/夜间的主题。“悬浮导航栏”是顶部沉浸标题 + 底部可收缩悬浮栏的新布局，默认跟随系统（iOS 26+ 开启），玻璃质感按系统版本自动适配、对所有主题生效；开启后若出现显示异常，把这里改回“关闭”即可恢复原样。")
+                if store.theme.fixedColorSchemeForSystemChrome != nil {
+                    Text("当前导入主题使用固定配色，暂不支持切换日间/夜间模式。")
+                        .foregroundStyle(.secondary)
+                }
                 if let reason = store.fallbackReason {
                     (Text(Image(systemName: "exclamationmark.triangle.fill")) + Text(" " + reason))
                         .foregroundStyle(.orange)

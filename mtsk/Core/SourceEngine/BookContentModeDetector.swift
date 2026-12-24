@@ -154,10 +154,12 @@ enum BookContentModeDetector {
         let normalizedMIME = normalizedMIMEType(input.responseMIMEType)
         let primaryPayload = trimmedRaw.isEmpty ? trimmedClean : trimmedRaw
 
-        // 直接媒体响应 MIME（即使 body 未解成文本也可确认）
+        // 直接媒体响应 MIME（即使 body 未解成文本也可确认）。
+        // HLS 的 MIME 同时用于纯音频与视频流，留给下面按播放列表内容区分，不能在这里一律判视频。
         if let mime = normalizedMIME {
             if isAudioMIMEType(mime) { return .audio }
-            if isVideoMIMEType(mime) { return .video }
+            if isVideoMIMEType(mime), !isHLSMIMEType(mime) { return .video }
+            if isHLSMIMEType(mime), !primaryPayload.hasPrefix("#EXTM3U") { return .video }
         }
 
         guard !primaryPayload.isEmpty else { return nil }
@@ -177,9 +179,12 @@ enum BookContentModeDetector {
             return nil
         }
 
-        // 3. HLS 原始播放列表检测（区分纯音频流与视频流）
+        // 3. HLS 原始播放列表检测（区分纯音频流与视频流；HLS MIME 下播放列表无法区分时仍按视频兜底）
         if let playlistKind = detectHLSPlaylistKind(primaryPayload) {
             return playlistKind
+        }
+        if let mime = normalizedMIME, isHLSMIMEType(mime) {
+            return .video
         }
 
         // 4. 明确音频流检测（优先于视频检测，杜绝音频流误判为视频）
@@ -403,9 +408,13 @@ enum BookContentModeDetector {
 
     private static func isVideoMIMEType(_ mime: String) -> Bool {
         mime.hasPrefix("video/")
-            || mime == "application/vnd.apple.mpegurl"
-            || mime == "application/x-mpegurl"
+            || isHLSMIMEType(mime)
             || mime == "application/dash+xml"
+    }
+
+    private static func isHLSMIMEType(_ mime: String) -> Bool {
+        mime == "application/vnd.apple.mpegurl"
+            || mime == "application/x-mpegurl"
     }
 
     private static func detectHLSPlaylistKind(_ payload: String) -> BookSourceKind? {

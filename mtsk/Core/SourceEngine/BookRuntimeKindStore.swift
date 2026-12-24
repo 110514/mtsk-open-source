@@ -16,6 +16,10 @@ final class BookRuntimeKindStore {
     private let overrideStore: BookReadingModeOverrideStore
     private let confirmedStore: ConfirmedBookContentKindStore
     private let storageKey = "mtsk.bookRuntimeKind.v1"
+    /// 同书多地址别名分组：键是 `storageKey` 里的地址键，值是分组 ID。
+    /// `aliasScriptDeclaredType` 把声明补挂到详情/目录等候选地址时把它们并进同一组，
+    /// 之后任一地址显式声明回书源默认类型就能整组清除，避免旧地址残留旧类型。
+    private let aliasGroupsKey = "mtsk.bookRuntimeKind.v1.aliasGroups"
     private let limit = 400
     /// 本次运行里已经确认过类型的书（含文字书：持久表里不留文字的记录），避免每次打开都重新判定。
     private var checkedKeys: Set<String> = []
@@ -86,32 +90,104 @@ final class BookRuntimeKindStore {
         return sourceType(fromBookType: bookType, shushanV6: shushanV6, qingtian: qingtian)
     }
 
+    /// 记录脚本声明类型。文字不落表（书源默认文字时按文字兜底，也避免文字书挤占有限记录）。
     func record(sourceType: String, sourceID: String, urls: [String?]) {
-        let keys = urls.compactMap { Self.key(sourceID: sourceID, url: $0) }
-        guard !keys.isEmpty else { return }
+        let kind = Self.normalizedRecordKind(sourceType)
+        writeKind(kind, sourceID: sourceID, urls: urls, dropsDeclaration: kind == "text")
+    }
+
+    /// 书源脚本按书声明类型时用：`sourceDefaultType` 为书源声明的默认类型。
+    /// 声明值回到书源默认类型时同样清除旧声明（解析自然回落到书源默认）；
+    /// 书源默认不是文字时，按书声明的文字仍必须落表，否则会被书源默认类型覆盖
+    /// （如默认漫画的源里文字书被当成漫画）。
+    func record(sourceType: String, sourceID: String, urls: [String?], sourceDefaultType: String) {
+        let kind = Self.normalizedRecordKind(sourceType)
+        let defaultKind = Self.normalizedRecordKind(sourceDefaultType)
+        writeKind(kind, sourceID: sourceID, urls: urls, dropsDeclaration: kind == defaultKind)
+    }
+
+    private static func normalizedRecordKind(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? "text" : trimmed
+    }
+
+    private func writeKind(_ sourceType: String, sourceID: String, urls: [String?], dropsDeclaration: Bool) {
+        let inputKeys = urls.compactMap { Self.key(sourceID: sourceID, url: $0) }
+        guard !inputKeys.isEmpty else { return }
         var map = defaults.dictionary(forKey: storageKey) as? [String: String] ?? [:]
         var order = defaults.stringArray(forKey: storageKey + ".order") ?? []
-        for key in keys {
-            if sourceType == "text" {
+        var groups = defaults.dictionary(forKey: aliasGroupsKey) as? [String: String] ?? [:]
+
+        // 同一本书的详情/目录等地址在别名补挂时已归入同一组：写新声明或清除默认声明都作用于整组，
+        // 否则显式回退默认类型只清掉搜索结果的详情地址，目录等旧地址仍会把旧类型查回来。
+        let groupKeys = expandedAliasKeys(inputKeys, groups: groups)
+        if dropsDeclaration {
+            for key in groupKeys {
                 map.removeValue(forKey: key)
                 order.removeAll { $0 == key }
-                continue
+                groups.removeValue(forKey: key)
             }
-            map[key] = sourceType
-            order.removeAll { $0 == key }
-            order.append(key)
+        } else {
+            let groupID = mergedAliasGroupID(for: groupKeys, groups: &groups)
+            for key in groupKeys {
+                groups[key] = groupID
+                map[key] = sourceType
+                order.removeAll { $0 == key }
+                order.append(key)
+            }
         }
         while order.count > limit {
-            map.removeValue(forKey: order.removeFirst())
+            let evicted = order.removeFirst()
+            map.removeValue(forKey: evicted)
+            groups.removeValue(forKey: evicted)
         }
         defaults.set(map, forKey: storageKey)
         defaults.set(order, forKey: storageKey + ".order")
-        checkedKeys.formUnion(keys)
-        let matched = recordWaiters.filter { !$0.value.keys.isDisjoint(with: keys) }
+        if groups.isEmpty {
+            defaults.removeObject(forKey: aliasGroupsKey)
+        } else {
+            defaults.set(groups, forKey: aliasGroupsKey)
+        }
+        let touchedKeys = Set(groupKeys)
+        checkedKeys.formUnion(touchedKeys)
+        let matched = recordWaiters.filter { !$0.value.keys.isDisjoint(with: touchedKeys) }
         for (id, waiter) in matched {
             recordWaiters[id] = nil
             waiter.continuation.resume(returning: true)
         }
+    }
+
+    /// 返回输入地址键及其所属别名组的全部成员，保序去重。
+    private func expandedAliasKeys(_ keys: [String], groups: [String: String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        func append(_ key: String) {
+            if seen.insert(key).inserted { result.append(key) }
+        }
+        var groupIDs = Set<String>()
+        for key in keys {
+            append(key)
+            if let groupID = groups[key] { groupIDs.insert(groupID) }
+        }
+        for key in groups.keys.sorted() {
+            guard let groupID = groups[key], groupIDs.contains(groupID) else { continue }
+            append(key)
+        }
+        return result
+    }
+
+    /// 把输入地址键已有的多个分组合并成一个，供后续整组读写。
+    private func mergedAliasGroupID(for keys: [String], groups: inout [String: String]) -> String {
+        let existingIDs = keys.compactMap { groups[$0] }
+        let groupID = existingIDs.first ?? UUID().uuidString
+        let mergedIDs = Set(existingIDs)
+        if mergedIDs.count > 1 {
+            for (key, value) in groups where mergedIDs.contains(value) {
+                groups[key] = groupID
+            }
+        }
+        for key in keys { groups[key] = groupID }
+        return groupID
     }
 
     func wasChecked(sourceID: String, urls: [String?]) -> Bool {
@@ -155,6 +231,18 @@ final class BookRuntimeKindStore {
         guard !keys.isEmpty else { return nil }
         let map = defaults.dictionary(forKey: storageKey) as? [String: String] ?? [:]
         return keys.lazy.compactMap { map[$0] }.first
+    }
+
+    /// 把脚本已在任一候选地址上声明的类型补挂到全部候选地址（返回补挂的类型）。
+    /// 脚本记录的键可能是目录地址或重定向后的详情地址，而书架打开时只拿得到书籍的详情地址与
+    /// 已缓存目录地址；不补这一笔，书架上仍会查不到类型而按书源默认（文本）打开。
+    /// 只补挂脚本声明本身，不把书源级手动覆盖或已确认正文类型写进脚本声明表。
+    @discardableResult
+    func aliasScriptDeclaredType(sourceID: String, urls: [String?]) -> String? {
+        guard let declared = scriptDeclaredSourceType(sourceID: sourceID, urls: urls) else { return nil }
+        // 补挂是复制已落表的脚本声明（含书源默认非文字时按书声明的文字），不能按“回到默认就删”的规则删掉。
+        writeKind(declared, sourceID: sourceID, urls: urls, dropsDeclaration: false)
+        return declared
     }
 
     func sourceType(sourceID: String, urls: [String?]) -> String? {

@@ -1313,7 +1313,26 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
         XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 136)
         XCTAssertFalse(LocalBackupSettingPartition.allSelectableSettingKeys.contains("discover.prefersCurated"))
         XCTAssertTrue(LocalBackupSettingPartition.allSelectableSettingKeys.contains("discover.displayMode"))
+        XCTAssertFalse(LocalBackupSettingPartition.allSelectableSettingKeys.contains("yelan.appearance"))
+        XCTAssertTrue(LocalBackupSettingPartition.allSelectableSettingKeys.contains("app.appearance"))
         XCTAssertFalse(BackupSettingFormatLimits.settingKinds.keys.contains("bs_autoAddOnRead"))
+
+        let legacyAppearanceOnly = try LocalBackupSettingPartition.validateSettingRecords(
+            [BackupSettingRecord(key: "yelan.appearance", kind: .string, value: "night")],
+            allowedKeys: LocalBackupSettingPartition.comicAndAppearanceSettingKeys,
+            rejectUnknownKeys: true
+        )
+        XCTAssertEqual(legacyAppearanceOnly, [BackupSettingRecord(key: "app.appearance", kind: .string, value: "night")])
+
+        let coexistingAppearance = try LocalBackupSettingPartition.validateSettingRecords(
+            [
+                BackupSettingRecord(key: "yelan.appearance", kind: .string, value: "night"),
+                BackupSettingRecord(key: "app.appearance", kind: .string, value: "day")
+            ],
+            allowedKeys: LocalBackupSettingPartition.comicAndAppearanceSettingKeys,
+            rejectUnknownKeys: true
+        )
+        XCTAssertEqual(coexistingAppearance, [BackupSettingRecord(key: "app.appearance", kind: .string, value: "day")])
 
         // 旧别名归一：发现模式新旧共存时规范键优先；仅旧键时映射为字符串
         let legacyOnly = try LocalBackupSettingPartition.validateSettingRecords(

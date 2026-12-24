@@ -97,9 +97,10 @@ struct BookDetailView: View {
     @State private var legadoContentSource: LegadoBookSource?
     @State private var isOpeningSourceReviews = false
     @State private var isReviewSheetPresented = false
-    @State private var showsCoverPicker = false
+    @State private var sourcePickerMode: SourceCoverPickerSheet.Mode?
+    @State private var showsLocalInfoEditor = false
     @State private var activeAuthorSearch: AuthorSearchPresentation?
-    @State private var matchedCover = false
+    @State private var pendingMatchNotice: String?
     @StateObject private var swipeBackGuard = SwipeBackGuard()
     private let autoPresentSourceSwitch: Bool
     /// 书架上的阅读器请求换源时推入本页：换源成功后交回结果，由书架原地换掉下面那个阅读器，
@@ -200,13 +201,21 @@ struct BookDetailView: View {
                     )
                 }
             }
-            #if canImport(UIKit)
-            .sheet(isPresented: $showsCoverPicker, onDismiss: {
-                if matchedCover {
-                    matchedCover = false
-                    bookshelfNotice = String(localized: "匹配成功")
+            .sheet(isPresented: $showsLocalInfoEditor, onDismiss: flushPendingMatchNotice) {
+                if let book = viewModel.localBook {
+                    LocalBookInfoEditorSheet(book: book) { title, author, tags, introduction in
+                        try await viewModel.updateLocalBookInfo(
+                            title: title,
+                            author: author,
+                            tags: tags,
+                            introduction: introduction
+                        )
+                        pendingMatchNotice = String(localized: "已更新书籍信息")
+                    }
                 }
-            }) {
+            }
+            #if canImport(UIKit)
+            .sheet(item: $sourcePickerMode, onDismiss: flushPendingMatchNotice) { mode in
                 if let detail = viewModel.detail, viewModel.isInBookshelf {
                     SourceCoverPickerSheet(
                         initialTitle: detail.displayTitle,
@@ -215,7 +224,9 @@ struct BookDetailView: View {
                         currentCoverURL: detail.cover,
                         preferredSourceType: viewModel.currentSourceType,
                         useCase: container.searchBookCoversUseCase,
-                        onMatchCover: localCoverMatchAction
+                        mode: mode,
+                        initialReplaceCover: viewModel.localBook?.effectiveCoverPath == nil,
+                        onMatchLocal: localMatchAction
                     ) { data in
                         try await viewModel.updateCustomCover(data)
                         bookshelfNotice = String(localized: "已更新书籍封面")
@@ -225,11 +236,19 @@ struct BookDetailView: View {
             #endif
     }
 
-    private var localCoverMatchAction: (@MainActor (Data, SearchBookItem) async throws -> Void)? {
+    private func flushPendingMatchNotice() {
+        guard let notice = pendingMatchNotice else { return }
+        pendingMatchNotice = nil
+        bookshelfNotice = notice
+    }
+
+    private var localMatchAction: (@MainActor (Data?, SearchBookItem, Bool) async throws -> Void)? {
         guard isLocalBook else { return nil }
-        return { data, item in
-            try await viewModel.applyMatchedLocalCover(data, from: item)
-            matchedCover = true
+        return { data, item, coverKeptUnchanged in
+            try await viewModel.applyMatchedLocalInfo(from: item, coverData: data)
+            pendingMatchNotice = coverKeptUnchanged
+                ? String(localized: "已匹配书籍信息，封面获取失败，原封面保持不变")
+                : String(localized: "匹配成功")
         }
     }
 
@@ -775,9 +794,7 @@ struct BookDetailView: View {
                 .accessibilityLabel(reviewButtonTitle)
             }
 
-            if !isLocalBook {
-                detailMoreMenu(glassmorphic: true)
-            }
+            detailMoreMenu(glassmorphic: true)
         }
         .padding(.horizontal, 16)
         .padding(.top, 2)
@@ -785,20 +802,36 @@ struct BookDetailView: View {
 
     private func detailMoreMenu(glassmorphic: Bool) -> some View {
         Menu {
-            Section("书源阅读模式") {
-                ForEach(BookReadingModeOverride.allCases) { mode in
-                    Toggle(isOn: .radio(isOn: viewModel.readingModeOverride == mode) {
-                        guard viewModel.readingModeOverride != mode else { return }
-                        Task {
-                            await viewModel.setReadingModeOverride(mode)
-                            bookshelfNotice = mode == .auto
-                                ? String(localized: "当前书源已恢复自动识别")
-                                : String(localized: "当前书源已切换为\(mode.title)模式")
+            if isLocalBook {
+                Button {
+                    openLocalInfoEditor()
+                } label: {
+                    Label("编辑书籍信息", systemImage: "square.and.pencil")
+                }
+                .accessibilityIdentifier("detail.local.editInfo")
+
+                Button {
+                    openLocalInfoMatcher()
+                } label: {
+                    Label("从书源匹配信息", systemImage: "text.magnifyingglass")
+                }
+                .accessibilityIdentifier("detail.local.matchInfo")
+            } else {
+                Section("书源阅读模式") {
+                    ForEach(BookReadingModeOverride.allCases) { mode in
+                        Toggle(isOn: .radio(isOn: viewModel.readingModeOverride == mode) {
+                            guard viewModel.readingModeOverride != mode else { return }
+                            Task {
+                                await viewModel.setReadingModeOverride(mode)
+                                bookshelfNotice = mode == .auto
+                                    ? String(localized: "当前书源已恢复自动识别")
+                                    : String(localized: "当前书源已切换为\(mode.title)模式")
+                            }
+                        }) {
+                            Text(mode.title)
                         }
-                    }) {
-                        Text(mode.title)
+                        .accessibilityIdentifier("detail.readingMode.\(mode.rawValue)")
                     }
-                    .accessibilityIdentifier("detail.readingMode.\(mode.rawValue)")
                 }
             }
         } label: {
@@ -1285,9 +1318,7 @@ struct BookDetailView: View {
                     .accessibilityIdentifier(reviewContext == nil ? "detail.legado.reviews" : "detail.xbs.reviews")
                 }
 
-                if !isLocalBook {
-                    detailMoreMenu(glassmorphic: false)
-                }
+                detailMoreMenu(glassmorphic: false)
             }
         }
     }
@@ -1565,7 +1596,19 @@ struct BookDetailView: View {
     private func openCoverPicker() {
         guard viewModel.isInBookshelf else { return }
         cancelInlineEditing()
-        showsCoverPicker = true
+        sourcePickerMode = .cover
+    }
+
+    private func openLocalInfoEditor() {
+        guard viewModel.isInBookshelf, isLocalBook else { return }
+        cancelInlineEditing()
+        showsLocalInfoEditor = true
+    }
+
+    private func openLocalInfoMatcher() {
+        guard viewModel.isInBookshelf, isLocalBook else { return }
+        cancelInlineEditing()
+        sourcePickerMode = .localInfo
     }
 
     private func openSourceSwitchPage() {

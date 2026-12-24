@@ -901,8 +901,8 @@ struct ReaderSettingsBrightnessControl: View {
                 }
             )) {
                 Text("跟随系统亮度")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.primary)
+                    .appChromeFont(size: 15, weight: .regular)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.92))
             }
             .toggleStyle(.switch)
             .tint(ReaderSettingsStyle.accent)
@@ -2223,6 +2223,40 @@ struct ReaderToolbarTextButton: View {
     }
 }
 
+/// 在线与本地阅读器「更多」面板共用的快捷开关行（常亮 / 可选自动深色 / 隐藏小横条 + 可选尾随动作）。
+struct ReaderMoreQuickToggleRow: View {
+    @ObservedObject var preferences: ReaderPreferencesStore
+    var showsAutoDarkMode: Bool = true
+    var autoDarkAccessibilityIdentifier: String? = nil
+    var trailingTitle: String? = nil
+    var onTrailingAction: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ReaderToolbarTextButton(title: "常亮", isSelected: preferences.keepScreenOn) {
+                preferences.keepScreenOn.toggle()
+            }
+            ReaderSettingsVerticalDivider()
+            if showsAutoDarkMode {
+                ReaderToolbarTextButton(title: "自动深色", isSelected: preferences.autoDarkMode) {
+                    preferences.autoDarkMode.toggle()
+                }
+                .optionalAccessibilityIdentifier(autoDarkAccessibilityIdentifier)
+                ReaderSettingsVerticalDivider()
+            }
+            ReaderToolbarTextButton(title: "隐藏小横条", isSelected: preferences.autoHideHomeIndicator) {
+                preferences.autoHideHomeIndicator.toggle()
+            }
+            if let trailingTitle, let onTrailingAction {
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: trailingTitle, isSelected: false, action: onTrailingAction)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+}
+
 /// 排版面板顶部分段：正文 / 标题 / 页眉 / 页脚。
 enum ReaderTypographySection: String, CaseIterable, Identifiable {
     case body
@@ -3090,7 +3124,7 @@ struct ReaderTypographyDraftControls: View {
                             .frame(minHeight: 40)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(selected ? ReadingChromeStyle.accent.opacity(0.14) : ReadingChromeStyle.wellFill)
+                                    .fill(selected ? ReadingChromeStyle.accent.opacity(0.14) : groupCardBackground)
                             )
                             .overlay(
                                 Capsule(style: .continuous)

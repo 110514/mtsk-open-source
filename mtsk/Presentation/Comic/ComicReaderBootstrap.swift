@@ -109,8 +109,7 @@ struct ComicReaderBootstrapView: View {
     @StateObject private var settings = ComicReaderSettings()
     @State private var viewModel: ComicReaderViewModel?
     @State private var autosave: ComicProgressAutosave?
-    @State private var readingSessionHandle: ReadingSessionTracker.Handle?
-    @State private var readingSessionBookID: String?
+    @State private var readingSession = ReadingSessionCoordinator(mediaType: .comic)
     @State private var isComicReaderVisible = false
     @State private var startPage: Int = 0
     /// 实际用于阅读的目录：书架入口先读取持久化目录，其余入口优先使用装配层快照。
@@ -194,25 +193,14 @@ struct ComicReaderBootstrapView: View {
                 .overlay {
                     if isCatalogPresented {
                         ReaderCatalogSwipeDismissContainer(
-                            session: catalogSession,
+                            session: $catalogSession,
+                            isInteractiveDismissing: $isCatalogInteractiveDismissing,
                             isGesturePaused: isCatalogGesturePaused,
                             paperColor: InkPaper.pageCanvas,
-                            onInteractiveDismissActiveChanged: { isCatalogInteractiveDismissing = $0 },
-                            onOpenCompleted: { sessionID, endpoint in
-                                _ = catalogSession.completeOpen(sessionID: sessionID, endpoint: endpoint)
-                            },
-                            onInteractiveDismissBegan: { sessionID in
-                                catalogSession.beginInteractiveDismiss(sessionID: sessionID)
-                            },
-                            onInteractiveDismissCancelled: { sessionID, endpoint in
-                                _ = catalogSession.cancelInteractiveDismiss(sessionID: sessionID, endpoint: endpoint)
-                            },
                             onInteractiveDismissCommit: { _ in
                                 commitInteractiveCatalogDismissToReading()
                             },
-                            onExitCompleted: { sessionID, closeToken, endpoint in
-                                completeCatalogExit(sessionID: sessionID, closeToken: closeToken, endpoint: endpoint)
-                            }
+                            onExitCompleted: completeCatalogExit
                         ) {
                             ComicCatalogPanel(
                                 chapters: chapters,
@@ -245,7 +233,7 @@ struct ComicReaderBootstrapView: View {
                 }
                 .onDisappear {
                     isComicReaderVisible = false
-                    endComicReadingSession()
+                    readingSession.end()
                     catalogNavigationTask?.cancel()
                     catalogNavigationTask = nil
                     dismissCatalogImmediately()
@@ -277,7 +265,7 @@ struct ComicReaderBootstrapView: View {
                     downloadPollTask = nil
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-                    pauseComicReadingSession()
+                    readingSession.pause()
                     // 退后台立即落盘：防抖 1.5 s 未到点时 App 可能被系统清掉，最后几页进度会丢。
                     // 小说阅读器在同一时机落盘；已冻结/已换代的 session 不写。
                     guard !isSessionFrozen, let pendingAutosave = autosave else { return }
@@ -326,7 +314,7 @@ struct ComicReaderBootstrapView: View {
             // 重建交给稳定宿主的 .task(id: sessionGeneration)，
             // 不再另起 Task —— 两次同代次 bootstrap 会竞争发布 VM。
             isComicReaderVisible = false
-            endComicReadingSession()
+            readingSession.end()
             dismissCatalogImmediately()
             viewModel = nil
             autosave = nil
@@ -341,7 +329,7 @@ struct ComicReaderBootstrapView: View {
         }
         .onDisappear {
             isComicReaderVisible = false
-            endComicReadingSession()
+            readingSession.end()
             endSourceToastScope()
         }
         .alert("进度保存失败", isPresented: $isSwitchPrepareFailed) {
@@ -415,7 +403,6 @@ struct ComicReaderBootstrapView: View {
     }
 
     private func completeCatalogExit(sessionID: Int, closeToken: Int, endpoint: ReaderCatalogTransitionEndpoint) {
-        isCatalogInteractiveDismissing = false
         guard catalogSession.completeExit(
             sessionID: sessionID,
             closeToken: closeToken,
@@ -653,7 +640,7 @@ struct ComicReaderBootstrapView: View {
     /// - Returns: 旧进度是否全部落盘（false = 不允许进入换源）。
     private func prepareForSourceSwitch() async -> Bool {
         isSessionFrozen = true
-        pauseComicReadingSession()
+        readingSession.pause()
         guard let pending = autosave else { return true }
         let flushed = await pending.flush()
         if !flushed {
@@ -781,41 +768,17 @@ struct ComicReaderBootstrapView: View {
 
     private func syncComicReadingSession(phase: ScenePhase? = nil) {
         let effectivePhase = phase ?? scenePhase
-        let bookID = context.bookID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if readingSessionHandle != nil, readingSessionBookID != bookID {
-            endComicReadingSession()
-        }
-        guard isComicReaderVisible, viewModel != nil, !isSessionFrozen, !bookID.isEmpty else {
-            pauseComicReadingSession()
-            return
-        }
-        if let handle = readingSessionHandle {
-            if effectivePhase == .active {
-                ReadingSessionTracker.shared.resume(handle)
-            } else {
-                ReadingSessionTracker.shared.pauseImmediately(handle)
-            }
-        } else {
-            readingSessionBookID = bookID
-            readingSessionHandle = ReadingSessionTracker.shared.begin(
-                bookID: bookID,
-                bookTitle: context.title,
-                mediaType: .comic,
-                initiallyActive: effectivePhase == .active
-            )
-        }
-    }
-
-    private func pauseComicReadingSession() {
-        guard let handle = readingSessionHandle else { return }
-        ReadingSessionTracker.shared.pauseImmediately(handle)
-    }
-
-    private func endComicReadingSession() {
-        readingSessionBookID = nil
-        guard let handle = readingSessionHandle else { return }
-        readingSessionHandle = nil
-        ReadingSessionTracker.shared.endImmediately(handle)
+        let canTrack = ReadingSessionPolicy.canTrack(
+            isSceneActive: effectivePhase == .active,
+            isViewVisible: isComicReaderVisible && !isSessionFrozen,
+            hasBlockingError: loadFailure != nil,
+            hasReadableContent: viewModel != nil
+        )
+        readingSession.sync(
+            bookID: context.bookID,
+            bookTitle: context.title,
+            canTrack: canTrack
+        )
     }
 }
 

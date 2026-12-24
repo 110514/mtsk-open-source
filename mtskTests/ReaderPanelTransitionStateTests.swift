@@ -355,6 +355,8 @@ struct ReaderPanelTransitionStateTests {
         #expect(session.isInteractiveDismissing)
         let rejectedEndCancel = session.cancelInteractiveDismiss(sessionID: sid, endpoint: .end)
         #expect(!rejectedEndCancel)
+        let rejectedStaleCancel = session.cancelInteractiveDismiss(sessionID: sid + 1, endpoint: .start)
+        #expect(!rejectedStaleCancel)
         let cancelledAtStart = session.cancelInteractiveDismiss(sessionID: sid, endpoint: .start)
         #expect(cancelledAtStart)
         #expect(session.phase == .presented)

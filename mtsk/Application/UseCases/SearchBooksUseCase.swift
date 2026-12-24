@@ -1469,7 +1469,14 @@ struct SourceCheckService {
             sourceID: source.alias, urls: [item.detailUrl, detail.url, chapterListURL]
         )
         let itemKind = (item.sourceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let kind = runtimeKind ?? (["audio", "comic", "video"].contains(itemKind) ? itemKind : normalized.sourceType.lowercased())
+        // 列表解析时按书声明的类型可能是别名或数字，统一与 BookSourceKind 对齐后再参与探测。
+        let declaredItemKind: String? = {
+            guard !itemKind.isEmpty else { return nil }
+            let normalized = normalizedSourceType(itemKind)
+            guard isKnownCanonicalSourceType(normalized) else { return nil }
+            return BookSourceKind(stringValue: normalized).stringValue
+        }()
+        let kind = runtimeKind ?? declaredItemKind ?? normalized.sourceType.lowercased()
         try Task.checkCancellation()
         // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
         // 老系统跳过：正文按默认 decodeInlineImages（true）解析，漫画封面探测行为略有差异但不崩。

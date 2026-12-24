@@ -4,19 +4,73 @@ import SwiftUI
 /// 左边回到正在朗读的位置并继续跟随，右边从当前看到的这一页重新开始听。
 /// 在线与本地阅读器共用同一个组件，定位方式由调用方决定。
 struct ReaderReturnToSpeechCapsule: View {
+    static let capsuleHeight: CGFloat = 32
+
+    let widgetInsets: ReaderPageWidgetInsets
+    let visibility: ReaderPageInfoVisibility
+    var snapshot: ReaderPageInfoSnapshot? = nil
+    var sampleProgressText: String? = nil
     let onReturn: () -> Void
     let onListenFromHere: () -> Void
     var returnAccessibilityIdentifier = "reader.speech.returnToSpeech"
     var listenAccessibilityIdentifier = "reader.speech.listenFromPage"
 
-    private let capsuleHeight: CGFloat = 32
+    static func bottomPadding(
+        containerWidth: CGFloat,
+        safeAreaBottom: CGFloat,
+        widgetInsets: ReaderPageWidgetInsets,
+        visibility: ReaderPageInfoVisibility,
+        snapshot: ReaderPageInfoSnapshot? = nil,
+        sampleProgressText: String? = nil
+    ) -> CGFloat {
+        let footerBottom = ReaderViewportLayout.resolvedFooterBottom(
+            widgetInsets.bottom,
+            safeAreaBottom: safeAreaBottom
+        )
+        let footerWidth = ReaderViewportLayout.resolvedFooterWidth(
+            containerWidth: containerWidth,
+            widgetInsets: widgetInsets
+        )
+        let dynamicFooterHeight = ReaderViewportLayout.resolvedFooterHeight(
+            for: visibility,
+            availableWidth: footerWidth,
+            snapshot: snapshot,
+            sampleProgressText: sampleProgressText
+        )
+        let effectiveFooterHeight = dynamicFooterHeight > 0
+            ? dynamicFooterHeight
+            : ReaderViewportLayout.footerHeight
+        let footerCenterFromBottom = footerBottom + effectiveFooterHeight / 2
+        return max(footerCenterFromBottom - capsuleHeight / 2, 2)
+    }
 
     var body: some View {
+        GeometryReader { proxy in
+            let bottomPadding = Self.bottomPadding(
+                containerWidth: proxy.size.width,
+                safeAreaBottom: proxy.safeAreaInsets.bottom,
+                widgetInsets: widgetInsets,
+                visibility: visibility,
+                snapshot: snapshot,
+                sampleProgressText: sampleProgressText
+            )
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                capsuleContent
+                    .padding(.bottom, bottomPadding)
+            }
+            .frame(maxWidth: .infinity)
+            .ignoresSafeArea()
+        }
+        .transition(.opacity)
+    }
+
+    private var capsuleContent: some View {
         HStack(spacing: 0) {
             Button(action: onReturn) {
                 Label("原进度", systemImage: "arrow.uturn.backward")
                     .padding(.horizontal, 12)
-                    .frame(height: capsuleHeight)
+                    .frame(height: Self.capsuleHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -30,7 +84,7 @@ struct ReaderReturnToSpeechCapsule: View {
             Button(action: onListenFromHere) {
                 Label("从本页听", systemImage: "headphones")
                     .padding(.horizontal, 12)
-                    .frame(height: capsuleHeight)
+                    .frame(height: Self.capsuleHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

@@ -16,6 +16,9 @@ struct ChapterCatalogSnapshot: Sendable {
     let firstOffsetByID: [String: Int]
     let chapterIDsBySource: [String: [String]]
     private let firstOffsetByURL: [String: Int]
+    /// Legacy progress fallback: offset by options-stripped URL, only when
+    /// exactly one chapter maps to that key (see firstProgressMatch).
+    private let unambiguousLegacyOffsetByStrippedURL: [String: Int]
     private let firstOffsetByTitle: [String: Int]
     private let canonicalPromotion: String?
     let forwardOffsets: [Int]
@@ -36,6 +39,8 @@ struct ChapterCatalogSnapshot: Sendable {
         var rows: [Row] = []
         var ids: [String: Int] = [:]
         var urls: [String: Int] = [:]
+        var legacyURLs: [String: Int] = [:]
+        var ambiguousLegacyURLs: Set<String> = []
         var titles: [String: Int] = [:]
         var idsBySource: [String: [String]] = [:]
         rows.reserveCapacity(chapters.count)
@@ -48,6 +53,14 @@ struct ChapterCatalogSnapshot: Sendable {
             let url = normalizedChapterURLMatchText(chapter.url)
             if ids[id] == nil { ids[id] = offset }
             if urls[url] == nil { urls[url] = offset }
+            let legacyURL = legacyStrippedChapterURLMatchText(chapter.url)
+            if !legacyURL.isEmpty {
+                if legacyURLs[legacyURL] == nil {
+                    legacyURLs[legacyURL] = offset
+                } else {
+                    ambiguousLegacyURLs.insert(legacyURL)
+                }
+            }
             if titles[chapter.title] == nil { titles[chapter.title] = offset }
             idsBySource[chapter.sourceID, default: []].append(id)
             rows.append(Row(offset: offset, id: id, displayTitle: Self.displayTitle(chapter.title)))
@@ -55,6 +68,7 @@ struct ChapterCatalogSnapshot: Sendable {
         self.rows = rows
         firstOffsetByID = ids
         firstOffsetByURL = urls
+        unambiguousLegacyOffsetByStrippedURL = legacyURLs.filter { !ambiguousLegacyURLs.contains($0.key) }
         firstOffsetByTitle = titles
         chapterIDsBySource = idsBySource
         canonicalPromotion = try ChapterListURLResolver.promotedURL(chapters: chapters, contentURLKeys: Set(urls.keys.filter { !$0.isEmpty }), checkCancellation: checkCancellation)
@@ -122,12 +136,35 @@ struct ChapterCatalogSnapshot: Sendable {
     /// never hijack title-based relocation.
     func firstProgressMatch(url: String?, title: String, includingEmptyURL: Bool = true) -> ChapterItem? {
         let urlKey = normalizedChapterURLMatchText(url)
-        let urlOffset = (!includingEmptyURL && urlKey.isEmpty) ? nil : firstOffsetByURL[urlKey]
+        var urlOffset = (!includingEmptyURL && urlKey.isEmpty) ? nil : firstOffsetByURL[urlKey]
+        if urlOffset == nil, !urlKey.isEmpty, !chapterURLHasURLOptions(url) {
+            // Legacy progress may have lost the `,{"type":...}` options
+            // suffix when persisted. Fall back to the stripped identity
+            // only when the saved URL itself has no options left and the
+            // stripped key names exactly one chapter. A saved URL that
+            // retains complete options but fails strict matching is a
+            // different request, not legacy progress: it must not match
+            // a same-path chapter via the stripped key, so the caller's
+            // keep-current-position protection still applies.
+            urlOffset = unambiguousLegacyOffsetByStrippedURL[legacyStrippedChapterURLMatchText(url)]
+        }
         let titleOffset = (!includingEmptyURL && title.isEmpty) ? nil : firstOffsetByTitle[title]
         let offset: Int?
         if let urlOffset, let titleOffset { offset = min(urlOffset, titleOffset) }
         else { offset = urlOffset ?? titleOffset }
         return offset.map { chapters[$0] }
+    }
+
+    /// Unambiguous legacy-progress URL match (options suffix stripped when
+    /// persisted). Nil when strict identity already differs for multiple
+    /// same-path chapters. Progress/restore entry points only.
+    func legacyProgressURLMatch(_ url: String?) -> ChapterItem? {
+        // Only progress that actually lost its options suffix may use
+        // the stripped key; retained options mean strict identity only.
+        guard !chapterURLHasURLOptions(url) else { return nil }
+        let key = legacyStrippedChapterURLMatchText(url)
+        guard !key.isEmpty, let offset = unambiguousLegacyOffsetByStrippedURL[key] else { return nil }
+        return chapters[offset]
     }
 
     func firstURLMatch(_ url: String?, includingEmpty: Bool = false) -> ChapterItem? {

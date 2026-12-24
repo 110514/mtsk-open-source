@@ -47,11 +47,13 @@ final class SourceCoverPickerViewModel: ObservableObject {
     @Published private(set) var selectionErrorMessage: String?
 
     var visibleCandidates: [BookCoverCandidate] {
-        candidates.filter { previewStates[$0.id]?.isRejected != true }
+        guard requiresCover else { return candidates }
+        return candidates.filter { previewStates[$0.id]?.isRejected != true }
     }
 
     var rejectedCount: Int {
-        candidates.reduce(into: 0) { count, candidate in
+        guard requiresCover else { return 0 }
+        return candidates.reduce(into: 0) { count, candidate in
             if previewStates[candidate.id]?.isRejected == true { count += 1 }
         }
     }
@@ -59,24 +61,29 @@ final class SourceCoverPickerViewModel: ObservableObject {
     var isApplying: Bool { applyingCandidateID != nil }
 
     var searchStatusText: String {
+        let unit = requiresCover ? String(localized: "个封面") : String(localized: "条结果")
+        let emptyLabel = requiresCover ? String(localized: "暂无可用封面") : String(localized: "暂无匹配结果")
+        let readySuffix = requiresCover ? String(localized: "可选封面（点击即可应用）") : String(localized: "可选结果（点击即可匹配）")
         if isSearching {
             guard totalSources > 0 else { return String(localized: "正在搜索可用书源…") }
-            return String(localized: "已搜索 \(completedSources)/\(totalSources) 个书源 · 找到 \(visibleCandidates.count) 个封面")
+            return String(localized: "已搜索 \(completedSources)/\(totalSources) 个书源 · 找到 \(visibleCandidates.count) \(unit)")
         }
         if visibleCandidates.isEmpty {
             return totalSources > 0
-                ? String(localized: "已搜索 \(completedSources)/\(totalSources) 个书源 · 暂无可用封面")
-                : String(localized: "暂无可用封面")
+                ? String(localized: "已搜索 \(completedSources)/\(totalSources) 个书源 · \(emptyLabel)")
+                : emptyLabel
         }
-        return String(localized: "共 \(visibleCandidates.count) 个可选封面（点击即可应用）")
+        return String(localized: "共 \(visibleCandidates.count) \(requiresCover ? String(localized: "个") : String(localized: "条"))\(readySuffix)")
     }
 
+    let requiresCover: Bool
     private let author: String?
     private let currentSourceID: String
     private let currentCoverURL: String?
     private let preferredSourceType: String?
     private let useCase: SearchBookCoversUseCase
 
+    private var submittedKeyword = ""
     private var rawItems: [SearchBookItem] = []
     private var responseTimes: [String: Int] = [:]
     private var searchGeneration: UInt64 = 0
@@ -89,7 +96,8 @@ final class SourceCoverPickerViewModel: ObservableObject {
         currentSourceID: String,
         currentCoverURL: String?,
         preferredSourceType: String?,
-        useCase: SearchBookCoversUseCase
+        useCase: SearchBookCoversUseCase,
+        requiresCover: Bool = true
     ) {
         self.keyword = initialTitle
         self.author = author
@@ -97,6 +105,7 @@ final class SourceCoverPickerViewModel: ObservableObject {
         self.currentCoverURL = currentCoverURL
         self.preferredSourceType = preferredSourceType
         self.useCase = useCase
+        self.requiresCover = requiresCover
         self.includeDifferentAuthor = SearchBookCoversUseCase.defaultIncludeDifferentAuthor(
             author: author,
             sourceType: preferredSourceType
@@ -118,6 +127,7 @@ final class SourceCoverPickerViewModel: ObservableObject {
             return
         }
 
+        submittedKeyword = query
         rawItems = []
         responseTimes = [:]
         candidates = []
@@ -131,11 +141,7 @@ final class SourceCoverPickerViewModel: ObservableObject {
             do {
                 let finalUpdate = try await self.useCase.searchCandidates(
                     keyword: query,
-                    author: self.author,
-                    currentSourceID: self.currentSourceID,
-                    currentCoverURL: self.currentCoverURL,
-                    preferredSourceType: self.preferredSourceType,
-                    includeDifferentAuthor: self.includeDifferentAuthor
+                    currentSourceID: self.currentSourceID
                 ) { [weak self] update in
                     await MainActor.run {
                         guard let self, self.searchGeneration == generation else { return }
@@ -173,6 +179,7 @@ final class SourceCoverPickerViewModel: ObservableObject {
     }
 
     func ensurePreviewLoaded(for candidate: BookCoverCandidate, targetSize: CGSize, scale: CGFloat) async {
+        guard !candidate.rawCoverURL.isEmpty else { return }
         switch previewStates[candidate.id] {
         case .loaded, .rejected:
             return
@@ -197,9 +204,9 @@ final class SourceCoverPickerViewModel: ObservableObject {
         }
     }
 
-    func select(
-        _ candidate: BookCoverCandidate,
-        onSelectCover: @escaping @MainActor (Data) async throws -> Void,
+    private func runSelection(
+        for candidate: BookCoverCandidate,
+        work: @escaping @MainActor () async throws -> Void,
         onComplete: @escaping @MainActor () -> Void
     ) {
         guard applyingCandidateID == nil else { return }
@@ -214,9 +221,7 @@ final class SourceCoverPickerViewModel: ObservableObject {
                 self.selectionTask = nil
             }
             do {
-                let data = try await self.useCase.downloadValidatedCoverData(for: candidate)
-                try Task.checkCancellation()
-                try await onSelectCover(data)
+                try await work()
                 onComplete()
             } catch is CancellationError {
                 return
@@ -226,17 +231,64 @@ final class SourceCoverPickerViewModel: ObservableObject {
         }
     }
 
+    func select(
+        _ candidate: BookCoverCandidate,
+        onSelectCover: @escaping @MainActor (Data) async throws -> Void,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        runSelection(for: candidate, work: { [weak self] in
+            guard let self else { return }
+            let data = try await self.useCase.downloadValidatedCoverData(for: candidate)
+            try Task.checkCancellation()
+            try await onSelectCover(data)
+        }, onComplete: onComplete)
+    }
+
+    func selectLocalInfo(
+        _ candidate: BookCoverCandidate,
+        replaceCover: Bool,
+        onApply: @escaping @MainActor (Data?, SearchBookItem, Bool) async throws -> Void,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        runSelection(for: candidate, work: { [weak self] in
+            guard let self else { return }
+            let coverData: Data?
+            let coverKeptUnchanged: Bool
+            if replaceCover {
+                if candidate.rawCoverURL.isEmpty {
+                    coverData = nil
+                    coverKeptUnchanged = true
+                } else {
+                    do {
+                        coverData = try await self.useCase.downloadValidatedCoverData(for: candidate)
+                        coverKeptUnchanged = false
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        coverData = nil
+                        coverKeptUnchanged = true
+                    }
+                }
+            } else {
+                coverData = nil
+                coverKeptUnchanged = false
+            }
+            try Task.checkCancellation()
+            try await onApply(coverData, candidate.item, coverKeptUnchanged)
+        }, onComplete: onComplete)
+    }
+
     func recomputeCandidates() {
-        let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !submittedKeyword.isEmpty else { return }
         candidates = SearchBookCoversUseCase.makeCoverCandidates(
             from: rawItems,
-            preferredTitle: query,
+            preferredTitle: submittedKeyword,
             preferredAuthor: author,
             preferredSourceType: preferredSourceType,
             currentSourceID: currentSourceID,
             currentCoverURL: currentCoverURL,
             includeDifferentAuthor: includeDifferentAuthor,
+            requiresCover: requiresCover,
             responseTimes: responseTimes
         )
     }
@@ -251,11 +303,20 @@ final class SourceCoverPickerViewModel: ObservableObject {
 }
 
 struct SourceCoverPickerSheet: View {
+    enum Mode: Identifiable, Equatable {
+        case cover
+        case localInfo
+
+        var id: Self { self }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
     @StateObject private var viewModel: SourceCoverPickerViewModel
     @State private var matchInfo = true
-    private let onMatchCover: (@MainActor (Data, SearchBookItem) async throws -> Void)?
+    @State private var replaceCover: Bool
+    private let mode: Mode
+    private let onMatchLocal: (@MainActor (Data?, SearchBookItem, Bool) async throws -> Void)?
     let onSelectCover: @MainActor (Data) async throws -> Void
 
     private var gridColumns: [GridItem] {
@@ -269,7 +330,9 @@ struct SourceCoverPickerSheet: View {
         currentCoverURL: String?,
         preferredSourceType: String?,
         useCase: SearchBookCoversUseCase,
-        onMatchCover: (@MainActor (Data, SearchBookItem) async throws -> Void)? = nil,
+        mode: Mode = .cover,
+        initialReplaceCover: Bool = false,
+        onMatchLocal: (@MainActor (Data?, SearchBookItem, Bool) async throws -> Void)? = nil,
         onSelectCover: @escaping @MainActor (Data) async throws -> Void
     ) {
         _viewModel = StateObject(
@@ -279,10 +342,13 @@ struct SourceCoverPickerSheet: View {
                 currentSourceID: currentSourceID,
                 currentCoverURL: currentCoverURL,
                 preferredSourceType: preferredSourceType,
-                useCase: useCase
+                useCase: useCase,
+                requiresCover: mode == .cover
             )
         )
-        self.onMatchCover = onMatchCover
+        _replaceCover = State(initialValue: initialReplaceCover)
+        self.mode = mode
+        self.onMatchLocal = onMatchLocal
         self.onSelectCover = onSelectCover
     }
 
@@ -310,9 +376,25 @@ struct SourceCoverPickerSheet: View {
                                 .padding(.horizontal, AppSpacing.standard)
                                 .padding(.top, 48)
                         } else {
-                            ProgressView("正在搜索其他书源封面…")
+                            ProgressView(mode == .localInfo ? "正在搜索其他书源…" : "正在搜索其他书源封面…")
                                 .padding(.top, 56)
                         }
+                    } else if mode == .localInfo {
+                        LazyVStack(spacing: 10) {
+                            ForEach(viewModel.visibleCandidates) { candidate in
+                                localInfoRow(candidate)
+                                    .task(id: candidate.id) {
+                                        guard !candidate.rawCoverURL.isEmpty else { return }
+                                        await viewModel.ensurePreviewLoaded(
+                                            for: candidate,
+                                            targetSize: CGSize(width: 96, height: 128),
+                                            scale: displayScale
+                                        )
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, AppSpacing.standard)
+                        .padding(.vertical, 14)
                     } else {
                         LazyVGrid(columns: gridColumns, spacing: 14) {
                             ForEach(viewModel.visibleCandidates) { candidate in
@@ -332,7 +414,7 @@ struct SourceCoverPickerSheet: View {
                 }
             }
             .inkScrollBackground()
-            .navigationTitle("从其他源获取封面")
+            .navigationTitle(mode == .localInfo ? "从书源匹配信息" : "从书源选择封面")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -361,7 +443,7 @@ struct SourceCoverPickerSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("输入书名搜索封面", text: $viewModel.keyword)
+                    TextField("输入书名搜索", text: $viewModel.keyword)
                         .submitLabel(.search)
                         .onSubmit { viewModel.startSearch() }
                         .accessibilityIdentifier("bookshelf.coverPicker.keyword")
@@ -398,7 +480,12 @@ struct SourceCoverPickerSheet: View {
                 .font(.subheadline)
                 .accessibilityIdentifier("bookshelf.coverPicker.includeDifferentAuthor")
 
-            if onMatchCover != nil {
+            if mode == .localInfo {
+                Toggle("同时替换封面", isOn: $replaceCover)
+                    .font(.subheadline)
+                    .accessibilityHint("开启后若书源提供有效封面将一并替换")
+                    .accessibilityIdentifier("bookshelf.infoPicker.replaceCover")
+            } else if onMatchLocal != nil {
                 Toggle("匹配信息", isOn: $matchInfo)
                     .font(.subheadline)
                     .accessibilityHint("选择封面时同时更新书名、作者、标签和简介")
@@ -435,8 +522,8 @@ struct SourceCoverPickerSheet: View {
             viewModel.select(
                 candidate,
                 onSelectCover: { [matchInfo] data in
-                    if matchInfo, let onMatchCover {
-                        try await onMatchCover(data, candidate.item)
+                    if matchInfo, let onMatchLocal {
+                        try await onMatchLocal(data, candidate.item, false)
                     } else {
                         try await onSelectCover(data)
                     }
@@ -507,16 +594,102 @@ struct SourceCoverPickerSheet: View {
         )
     }
 
+    @ViewBuilder
+    private func localInfoRow(_ candidate: BookCoverCandidate) -> some View {
+        let state = viewModel.previewStates[candidate.id]
+        let loadedImage = state?.loadedImage
+        let isApplyingThis = viewModel.applyingCandidateID == candidate.id
+        let introPreview = candidate.item.desc?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Button {
+            guard let onMatchLocal else { return }
+            viewModel.selectLocalInfo(
+                candidate,
+                replaceCover: replaceCover,
+                onApply: onMatchLocal,
+                onComplete: { dismiss() }
+            )
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(.secondarySystemBackground))
+                    if let loadedImage {
+                        Image(uiImage: loadedImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else if candidate.rawCoverURL.isEmpty || state?.isRejected == true {
+                        Image(systemName: "book.closed")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                    }
+                }
+                .frame(width: 48, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(.separator).opacity(0.4), lineWidth: 0.5)
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(candidate.bookName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(localInfoMeta(candidate))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text((introPreview?.isEmpty == false ? introPreview : nil) ?? String(localized: "点击后拉取该书源详情以匹配简介"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 0)
+
+                if isApplyingThis {
+                    ProgressView()
+                        .padding(.top, 4)
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isApplying)
+        .accessibilityIdentifier("bookshelf.infoPicker.candidate.\(candidate.sourceID)")
+    }
+
+    private func localInfoMeta(_ candidate: BookCoverCandidate) -> String {
+        if let author = candidate.author, !author.isEmpty {
+            return "\(author) · \(candidate.sourceName)"
+        }
+        return candidate.sourceName
+    }
+
     private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "photo.on.rectangle.angled")
+            Image(systemName: mode == .localInfo ? "text.magnifyingglass" : "photo.on.rectangle.angled")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
-            Text("未找到其他书源的有效封面")
+            Text(mode == .localInfo ? "未找到其他书源的匹配书籍" : "未找到其他书源的有效封面")
                 .font(.headline)
-            Text(viewModel.rejectedCount > 0
-                 ? "找到的候选封面均无法加载或为「暂无封面」占位图，可尝试修改书名或开启「包含不同作者」后重新搜索。"
-                 : "可尝试去掉副标题等关键词，或开启「包含不同作者」后重新搜索。")
+            Text(mode == .localInfo
+                 ? "可尝试修改书名、去掉副标题，或开启「包含不同作者」后重新搜索。"
+                 : (viewModel.rejectedCount > 0
+                    ? "找到的候选封面均无法加载或为「暂无封面」占位图，可尝试修改书名或开启「包含不同作者」后重新搜索。"
+                    : "可尝试去掉副标题等关键词，或开启「包含不同作者」后重新搜索。"))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

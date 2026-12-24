@@ -234,3 +234,80 @@ private extension ReadingMediaType {
         }
     }
 }
+
+/// 统一的视觉阅读会话追踪条件（在线文字 / 本地文字 / 在线漫画 / 本地漫画共用）。
+enum ReadingSessionPolicy {
+    static func canTrack(
+        isSceneActive: Bool,
+        isViewVisible: Bool,
+        isClosing: Bool = false,
+        hasBlockingError: Bool = false,
+        hasReadableContent: Bool
+    ) -> Bool {
+        isSceneActive && isViewVisible && !isClosing && !hasBlockingError && hasReadableContent
+    }
+}
+
+/// 统一的阅读统计会话协调器：负责单一 `Handle` 的换书收尾、空 bookID 守卫、同步启停与暂停。
+struct ReadingSessionCoordinator {
+    let mediaType: ReadingMediaType
+    private(set) var handle: ReadingSessionTracker.Handle?
+    private(set) var bookID: String?
+
+    init(mediaType: ReadingMediaType) {
+        self.mediaType = mediaType
+    }
+
+    @MainActor
+    mutating func sync(
+        bookID rawBookID: String,
+        bookTitle: String,
+        canTrack: Bool,
+        tracker: ReadingSessionTracker = .shared
+    ) {
+        let trimmedBookID = rawBookID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if handle != nil, self.bookID != trimmedBookID {
+            end(tracker: tracker)
+        }
+        guard !trimmedBookID.isEmpty else {
+            return
+        }
+        if canTrack {
+            if let handle {
+                tracker.resume(handle)
+            } else {
+                self.bookID = trimmedBookID
+                self.handle = tracker.begin(
+                    bookID: trimmedBookID,
+                    bookTitle: bookTitle,
+                    mediaType: mediaType,
+                    initiallyActive: true
+                )
+            }
+        } else if let handle {
+            tracker.pauseImmediately(handle)
+        }
+    }
+
+    @MainActor
+    func pause(tracker: ReadingSessionTracker = .shared) {
+        if let handle {
+            tracker.pauseImmediately(handle)
+        }
+    }
+
+    @MainActor
+    mutating func end(tracker: ReadingSessionTracker = .shared) {
+        self.bookID = nil
+        guard let handle else { return }
+        self.handle = nil
+        tracker.endImmediately(handle)
+    }
+
+    @MainActor
+    mutating func endAndWait(tracker: ReadingSessionTracker = .shared) async {
+        guard handle != nil else { return }
+        end(tracker: tracker)
+        await tracker.flushPendingPersistence()
+    }
+}

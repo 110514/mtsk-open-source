@@ -35,8 +35,6 @@ struct DiscoverView: View {
     /// 精选/分类卡进入某个入口的完整列表页。iOS 16.x（path 驱动根栈）经根路由值注册推入，
     /// 其余系统由 `DiscoverCollections` 用页面内目的地推送，不会调用。
     let onOpenCollectionList: (DiscoverFilterEntry) -> Void
-    /// 页面滚动方向回调：true = 手指上滑（Dock 收起），false = 手指下滑（Dock 展开）。
-    let onDockScrollDirection: ((Bool) -> Void)?
     /// 沉浸式标题栏：放在滚动内容最上方，随内容一起滚走（玻璃开启时由根视图传入）。
     let scrollHeader: AnyView?
 
@@ -53,7 +51,6 @@ struct DiscoverView: View {
         onSearch: @escaping (String, String?) -> Void,
         onSelectBook: @escaping (SearchBookItem) -> Void,
         onOpenCollectionList: @escaping (DiscoverFilterEntry) -> Void,
-        onDockScrollDirection: ((Bool) -> Void)? = nil,
         scrollHeader: AnyView? = nil
     ) {
         self.viewModel = viewModel
@@ -64,29 +61,26 @@ struct DiscoverView: View {
         self.onSearch = onSearch
         self.onSelectBook = onSelectBook
         self.onOpenCollectionList = onOpenCollectionList
-        self.onDockScrollDirection = onDockScrollDirection
         self.scrollHeader = scrollHeader
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // 图书瀑布流列表与流式分类容器 (可完整原生滑动，绝不锁屏)
-            ScrollView {
-                if let scrollHeader {
-                    scrollHeader
-                        .padding(.top, topContentInset)
-                }
-                discoverContent
-                    .padding(.top, scrollHeader == nil ? topContentInset : 0)
-                    .padding(.bottom, bottomSafeAreaInset)
+        // 图书瀑布流列表与流式分类容器 (可完整原生滑动，绝不锁屏)
+        // 根直接是 ScrollView，系统标签栏才能识别主滚动视图并在滚动时最小化。
+        ScrollView {
+            if let scrollHeader {
+                scrollHeader
+                    .padding(.top, topContentInset)
             }
-            .ignoresSafeArea(.container, edges: topContentInset > 0 ? Edge.Set([.top, .bottom]) : Edge.Set.bottom)
-            .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
-            .modifier(DockScrollCollapseModifier(onChange: onDockScrollDirection))
-            .accessibilityIdentifier("discover.scroll")
-            .scrollViewRefreshable {
-                await viewModel.refreshCurrentSource()
-            }
+            discoverContent
+                .padding(.top, scrollHeader == nil ? topContentInset : 0)
+                .padding(.bottom, bottomSafeAreaInset)
+        }
+        .ignoresSafeArea(.container, edges: scrollHeader == nil ? .bottom : Edge.Set([.top, .bottom]))
+        .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
+        .accessibilityIdentifier("discover.scroll")
+        .scrollViewRefreshable {
+            await viewModel.refreshCurrentSource()
         }
         .background(pageBackground)
         .background(

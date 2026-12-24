@@ -181,6 +181,38 @@ struct BookContentModeDetectorTests {
         #expect(BookContentModeDetector.detect(from: BookContentDetectionInput(rawContent: jsonAudio)) == .audio)
     }
 
+    @Test func audioOnlyHLSPlaylistWithHLSMIMEIsAudioNotVideo() {
+        let audioPlaylist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXTINF:10,
+        https://cdn.example.com/audio/001.aac
+        #EXTINF:10,
+        https://cdn.example.com/audio/002.aac
+        """
+        let hlsMIME = "application/vnd.apple.mpegurl"
+        #expect(BookContentModeDetector.detect(from: BookContentDetectionInput(
+            rawContent: audioPlaylist,
+            cleanContent: audioPlaylist,
+            chapterURL: "https://audio.example.com/book/1/ep1.m3u8",
+            responseMIMEType: hlsMIME
+        )) == .audio)
+
+        let videoPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10,\nhttps://cdn.example.com/video/001.ts\n"
+        #expect(BookContentModeDetector.detect(from: BookContentDetectionInput(
+            rawContent: videoPlaylist,
+            cleanContent: videoPlaylist,
+            responseMIMEType: hlsMIME
+        )) == .video)
+
+        // HLS MIME 但拿不到 m3u8 正文时仍按原行为确认视频流。
+        #expect(BookContentModeDetector.detect(from: BookContentDetectionInput(
+            rawContent: "",
+            cleanContent: "",
+            responseMIMEType: hlsMIME
+        )) == .video)
+    }
+
     // MARK: - 4. Login / Captcha / WAF / Cloudflare Challenge Pages Return nil
 
     @Test func cloudflareAndWAFChallengePagesReturnNil() {

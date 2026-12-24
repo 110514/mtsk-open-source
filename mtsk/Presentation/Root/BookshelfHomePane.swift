@@ -178,6 +178,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     var onToggleDisplayMode: (() -> Void)? = nil
     var onCreateGroupAndMoveOnline: ((String) -> Void)? = nil
     var onCreateGroupAndMoveLocal: ((String) -> Void)? = nil
+    var authorSearchFactory: ((String) -> AnyView)? = nil
     /// 第三个参数非空时：详情页是从书架阅读器里的「换源」推进来的，换源成功把结果交回这里，
     /// 由书架原地换掉阅读器，而不是在详情页上再推一个新的。
     let detailFactory: (BookshelfItemViewData, Bool, ((PreparedSourceSwitch) -> Void)?) -> Detail
@@ -189,8 +190,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 书架不再推阅读页、也不播翻书动画；同样不在书架这里判断 sourceType。
     var opensOutsideNavigation: ((BookshelfItemViewData) -> Bool)? = nil
     let onDelete: (BookshelfItemViewData) -> Void
-    /// 页面滚动方向回调：true = 手指上滑（内容往下看，Dock 收起），false = 手指下滑（Dock 展开）。
-    var onDockScrollDirection: ((Bool) -> Void)? = nil
     /// 沉浸式标题栏：放在滚动内容最上方，随内容一起滚走（悬浮导航栏开启时由根视图传入）。
     var scrollHeader: AnyView? = nil
     @State private var pendingRoute: BookshelfSecondaryRoute?
@@ -282,10 +281,14 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if let scrollHeader {
-                    scrollHeader
-                }
+            // 顶栏作为滚动视图的首个固定子视图，首帧即可操作，无需等待书架行创建。
+            if let scrollHeader {
+                scrollHeader
+                    .padding(.top, topContentInset)
+            }
+            // 只有编辑多选时才固定分组头；平时取消 pinnedViews，避免系统标签栏
+            // 无法把该 ScrollView 识别为主滚动视图（导致下滑不自动收起）。
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: isEditing ? [.sectionHeaders] : []) {
                 if showsResumeCard, selectedShelf == .primary, !isEditing,
                    let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks,
                                                      lastReading: LastActualReadingStore.shared.latest) {
@@ -316,6 +319,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             customGroups: customGroups,
                             onToast: onToast,
                             onCreateGroupAndMove: onCreateGroupAndMoveLocal,
+                            authorSearchFactory: authorSearchFactory,
                             selectedBookIDs: selectedLocalBookIDs,
                             canChangeSelection: !isApplyingBookSelection,
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
@@ -339,7 +343,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 }
             }
             .frame(width: viewportWidth, alignment: .leading)
-            .padding(.top, topContentInset)
+            .padding(.top, scrollHeader == nil ? topContentInset : 0)
             .padding(.bottom, bottomSafeAreaInset)
             .background {
                 BookshelfTopActionsScrollProbe(
@@ -353,9 +357,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 if #unavailable(iOS 16.4) { BookshelfVerticalBounceProbe().allowsHitTesting(false) }
             }
         }
-        .ignoresSafeArea(.container, edges: topContentInset > 0 ? Edge.Set([.top, .bottom]) : Edge.Set.bottom)
+        .ignoresSafeArea(.container, edges: scrollHeader == nil ? .bottom : Edge.Set([.top, .bottom]))
         .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
-        .modifier(DockScrollCollapseModifier(onChange: onDockScrollDirection))
         .frame(width: viewportWidth)
         .bookshelfVerticalBounce()
         .accessibilityIdentifier("bookshelf.scroll")
@@ -863,7 +866,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                                  title: item.title, author: item.author, width: preset.width, height: preset.height)
                 } else {
                     AppBookCoverView(sourceID: item.sourceID, coverURL: item.coverURL,
-                                     localPath: item.localCoverPath, title: item.title, sourceType: item.sourceType,
+                                     localPath: item.localCoverPath, title: item.title,
+                                     sourceType: resolvedSourceType(for: item),
                                      preset: preset)
                 }
             }
@@ -895,13 +899,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 书封卡片下方文字区：使用书封自定义配置，按当前块宽相对 3 列基准自适应缩放。
     private func coverTextPresentation(for item: BookshelfItemViewData,
                                        preset: AppBookCoverPreset) -> ShelfRowPresentation {
-        let appearance = ShelfCoverAppearanceKind.active
-        let referenceWidth = BookshelfCoverGridLayout.resolve(
-            viewportWidth: viewportWidth, appearance: appearance,
-            isAccessibilitySize: rowTypeSize.isAccessibilitySize, booksPerRow: 3
-        ).itemWidth
-        return ShelfCoverTextMetrics.presentation(
-            itemWidth: preset.width, referenceWidth: referenceWidth, size: rowTypeSize,
+        ShelfCoverTextMetrics.presentation(
+            viewportWidth: viewportWidth, appearance: .active, itemWidth: preset.width, size: rowTypeSize,
             configuration: coverCustomization.configuration,
             values: ShelfCustomRowValues(online: item, sourceType: resolvedSourceType(for: item))
         )

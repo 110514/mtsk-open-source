@@ -143,8 +143,7 @@ struct LocalComicReaderView: View {
     @State private var pendingRestorePage: Int?
     @State private var restoreAdjustment: CGFloat?
     @State private var readingPosition = LocalComicReadingPosition()
-    @State private var readingSessionHandle: ReadingSessionTracker.Handle?
-    @State private var readingSessionBookID: String?
+    @State private var readingSession = ReadingSessionCoordinator(mediaType: .comic)
     @State private var isReaderVisible = false
 
     var body: some View {
@@ -225,10 +224,9 @@ struct LocalComicReaderView: View {
             syncReadingSession(phase: newPhase)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            pauseReadingSession()
+            readingSession.pause()
         }
         .onChangeCompat(of: book.id) { _ in
-            endReadingSession()
             syncReadingSession()
         }
         .task {
@@ -245,7 +243,7 @@ struct LocalComicReaderView: View {
         }
         .onDisappear {
             isReaderVisible = false
-            endReadingSession()
+            readingSession.end()
             save()
         }
     }
@@ -305,7 +303,7 @@ struct LocalComicReaderView: View {
 
     private func finish() {
         isReaderVisible = false
-        endReadingSession()
+        readingSession.end()
         save()
         // 从书架翻书进来的先合上封面再收起。
         if bookCloseAction?() == true { return }
@@ -314,45 +312,20 @@ struct LocalComicReaderView: View {
 
     private func syncReadingSession(phase: ScenePhase? = nil) {
         let effectivePhase = phase ?? scenePhase
-        let statsBookID = LocalBookReadAloudSource.bookID(for: book)
-        if readingSessionHandle != nil, readingSessionBookID != statsBookID {
-            endReadingSession()
-        }
-        guard isReaderVisible, !isLoading, !pages.isEmpty else {
-            if pages.isEmpty && !isLoading {
-                endReadingSession()
-            } else {
-                pauseReadingSession()
-            }
+        if !isLoading && pages.isEmpty {
+            readingSession.end()
             return
         }
-        if let handle = readingSessionHandle {
-            if effectivePhase == .active {
-                ReadingSessionTracker.shared.resume(handle)
-            } else {
-                ReadingSessionTracker.shared.pauseImmediately(handle)
-            }
-        } else {
-            readingSessionBookID = statsBookID
-            readingSessionHandle = ReadingSessionTracker.shared.begin(
-                bookID: statsBookID,
-                bookTitle: book.title,
-                mediaType: .comic,
-                initiallyActive: effectivePhase == .active
-            )
-        }
-    }
-
-    private func pauseReadingSession() {
-        guard let handle = readingSessionHandle else { return }
-        ReadingSessionTracker.shared.pauseImmediately(handle)
-    }
-
-    private func endReadingSession() {
-        readingSessionBookID = nil
-        guard let handle = readingSessionHandle else { return }
-        readingSessionHandle = nil
-        ReadingSessionTracker.shared.endImmediately(handle)
+        let canTrack = ReadingSessionPolicy.canTrack(
+            isSceneActive: effectivePhase == .active,
+            isViewVisible: isReaderVisible,
+            hasReadableContent: !isLoading && !pages.isEmpty
+        )
+        readingSession.sync(
+            bookID: LocalBookReadAloudSource.bookID(for: book),
+            bookTitle: book.title,
+            canTrack: canTrack
+        )
     }
 
     private func save() {

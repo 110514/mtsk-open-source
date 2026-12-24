@@ -93,6 +93,162 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
     }
 
+    func testLegacyYelanAppearanceTransfersPrecedenceRevertAndReset() throws {
+        // 1. 仅存在旧键时，导出为规范键 app.appearance
+        defaults.set("night", forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey)
+        let exported = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertEqual(exported, [
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey, kind: .string, value: "night")
+        ])
+
+        // 2. 当前为 app.appearance=day，导入旧配置 yelan.appearance=night -> 归一化生效并清理旧键，撤销后还原
+        let legacyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.legacyYelanAppearanceKey, kind: .string, value: "night")
+        ])
+        let targetSuite = "config.transfer.legacy.appearance.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        targetDefaults.set("day", forKey: AppSettingLegacyNormalizer.canonicalAppAppearanceKey)
+        targetDefaults.set("system", forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey)
+
+        let preview = try ConfigTransferService.preview(legacyPackage, against: targetDefaults, fileName: "legacy.mtskconfig")
+        XCTAssertEqual(preview.differences.map(\.key), [AppSettingLegacyNormalizer.canonicalAppAppearanceKey])
+        XCTAssertEqual(preview.differences.first?.change, .changed)
+        XCTAssertEqual(preview.differences.first?.incoming, .string("night"))
+
+        let result = try ConfigTransferService.apply(legacyPackage, to: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: AppSettingLegacyNormalizer.canonicalAppAppearanceKey), "night")
+        XCTAssertNil(targetDefaults.object(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey))
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: AppSettingLegacyNormalizer.canonicalAppAppearanceKey), "day")
+        XCTAssertEqual(targetDefaults.string(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey), "system")
+
+        // 3. 新旧键同包时以规范键为准
+        let precedencePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.legacyYelanAppearanceKey, kind: .string, value: "night"),
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey, kind: .string, value: "day")
+        ])
+        let validated = try ConfigTransferService.validate(precedencePackage)
+        XCTAssertEqual(validated.entries.count, 1)
+        XCTAssertEqual(validated.entries.first?.item.key, AppSettingLegacyNormalizer.canonicalAppAppearanceKey)
+        XCTAssertEqual(validated.entries.first?.value, .string("day"))
+
+        // 4. 非法取值必须拒绝
+        let invalidLegacy = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.legacyYelanAppearanceKey, kind: .string, value: "sepia")
+        ])
+        let invalidCanonical = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey, kind: .string, value: "sepia")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidLegacy))
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidCanonical))
+
+        // 5. resetToDefaults 同步清理旧键
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, 1 + AppInstallDefaults.currentValues.count)
+        XCTAssertNil(defaults.object(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey))
+    }
+
+    func testLegacyHomeDockPreferencesNormalizeImportUndoExportAndReset() throws {
+        // 1. 仅存在旧键时，导出归一成当前键；旧停靠/收缩偏好没有新对应项，不导出。
+        defaults.set("shelf,discover,importBooks", forKey: HomeDockLegacyPreferences.orderKey)
+        defaults.set(1, forKey: HomeDockLegacyPreferences.displayModeKey)
+        defaults.set(0, forKey: HomeDockLegacyPreferences.positionKey)
+        defaults.set(false, forKey: HomeDockLegacyPreferences.autoShrinkKey)
+
+        let exported = ConfigTransferService.collectCurrent(from: defaults)
+        let exportedByKey = Dictionary(uniqueKeysWithValues: exported.map { ($0.key, $0) })
+        XCTAssertEqual(Set(exportedByKey.keys), [
+            HomeDockConfiguration.dockConfigStorageKey, HomeDockSettings.showsTextKey
+        ])
+        let exportedConfig = HomeDockConfiguration.decoded(
+            from: exportedByKey[HomeDockConfiguration.dockConfigStorageKey]?.value
+        )
+        XCTAssertEqual(exportedConfig.visibleItems(showsStats: true), [.shelf, .discover, .importBooks])
+        XCTAssertEqual(exportedByKey[HomeDockSettings.showsTextKey]?.kind, .bool)
+        XCTAssertEqual(exportedByKey[HomeDockSettings.showsTextKey]?.value, "false")
+
+        // 2. 旧配置导入：旧键转成新键写入，撤销同时恢复新键与旧键原值。
+        let targetSuite = "config.transfer.legacy.homedock.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        let originalConfig = try XCTUnwrap(HomeDockConfiguration(entries: [
+            .init(id: .shelf, isEnabled: true),
+            .init(id: .discover, isEnabled: true),
+            .init(id: .stats, isEnabled: false),
+            .init(id: .search, isEnabled: true),
+            .init(id: .importBooks, isEnabled: false)
+        ]).encodedJSONString())
+        targetDefaults.set(originalConfig, forKey: HomeDockConfiguration.dockConfigStorageKey)
+        targetDefaults.set(true, forKey: HomeDockSettings.showsTextKey)
+        targetDefaults.set("shelf,discover", forKey: HomeDockLegacyPreferences.orderKey)
+        targetDefaults.set(0, forKey: HomeDockLegacyPreferences.displayModeKey)
+
+        let legacyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.orderKey, kind: .string, value: "shelf,discover,importBooks"),
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.displayModeKey, kind: .int, value: "1"),
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.positionKey, kind: .int, value: "0"),
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.autoShrinkKey, kind: .bool, value: "false")
+        ])
+        let preview = try ConfigTransferService.preview(legacyPackage, against: targetDefaults, fileName: "legacy.mtskconfig")
+        XCTAssertEqual(Set(preview.differences.map(\.key)), [
+            HomeDockConfiguration.dockConfigStorageKey, HomeDockSettings.showsTextKey
+        ])
+        XCTAssertEqual(preview.ignoredKeys, [
+            HomeDockLegacyPreferences.autoShrinkKey, HomeDockLegacyPreferences.positionKey
+        ].sorted())
+
+        let importResult = try ConfigTransferService.apply(legacyPackage, to: targetDefaults)
+        let importedConfig = HomeDockConfiguration.decoded(
+            from: targetDefaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+        )
+        XCTAssertEqual(importedConfig.visibleItems(showsStats: true), [.shelf, .discover, .importBooks])
+        XCTAssertEqual(targetDefaults.object(forKey: HomeDockSettings.showsTextKey) as? Bool, false)
+        XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.orderKey))
+        XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.displayModeKey))
+        XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.positionKey))
+        XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.autoShrinkKey))
+
+        ConfigTransferService.revert(undoSnapshot: importResult.undoSnapshot, in: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey), originalConfig)
+        XCTAssertEqual(targetDefaults.object(forKey: HomeDockSettings.showsTextKey) as? Bool, true)
+        XCTAssertEqual(targetDefaults.string(forKey: HomeDockLegacyPreferences.orderKey), "shelf,discover")
+        XCTAssertEqual(targetDefaults.object(forKey: HomeDockLegacyPreferences.displayModeKey) as? Int, 0)
+
+        // 3. 新旧键同包时以当前键为准；非法旧值必须拒绝整包。
+        let currentConfigJSON = try XCTUnwrap(HomeDockConfiguration(entries: [
+            .init(id: .shelf, isEnabled: true),
+            .init(id: .discover, isEnabled: true),
+            .init(id: .stats, isEnabled: false),
+            .init(id: .search, isEnabled: true),
+            .init(id: .importBooks, isEnabled: true)
+        ]).encodedJSONString())
+        let precedencePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.orderKey, kind: .string, value: "shelf,discover"),
+            ConfigTransferEntry(key: HomeDockConfiguration.dockConfigStorageKey, kind: .string, value: currentConfigJSON)
+        ])
+        let validated = try ConfigTransferService.validate(precedencePackage)
+        XCTAssertEqual(validated.entries.map(\.item.key), [HomeDockConfiguration.dockConfigStorageKey])
+        XCTAssertEqual(validated.entries.map(\.value), [.string(currentConfigJSON)])
+
+        let invalidOrder = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.orderKey, kind: .string, value: "shelf,discover,bogus")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidOrder))
+        let invalidDisplayMode = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: HomeDockLegacyPreferences.displayModeKey, kind: .int, value: "2")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidDisplayMode))
+
+        // 4. 恢复默认时连同旧键一起清理。
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, HomeDockLegacyPreferences.allKeys.count + AppInstallDefaults.currentValues.count)
+        for key in HomeDockLegacyPreferences.allKeys {
+            XCTAssertNil(defaults.object(forKey: key), key)
+        }
+    }
+
     // MARK: 导出
 
     func testCollectCurrentOnlyIncludesConfiguredKeys() {

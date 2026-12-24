@@ -2583,7 +2583,8 @@ final class ReaderStore: ObservableObject {
             // content and locator together rather than relabeling it as chapter 1.
             let matched = loaded.first {
                 chaptersRepresentSameChapter($0, currentChapter) && isReadableChapterCandidate($0)
-            }
+            } ?? loadedCatalog.legacyProgressURLMatch(currentChapter.url)
+                .flatMap { isReadableChapterCandidate($0) ? $0 : nil }
             if isReadableChapterCandidate(currentChapter), matched == nil {
                 catalogNotice = "新目录未找到当前章节，已保留阅读位置，可手动重试目录。"
                 recordFailedOperation(.reloadCatalog)

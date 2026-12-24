@@ -6,6 +6,7 @@ struct LocalTXTChapterRuleImport: Identifiable {
         let name: String
         let pattern: String
         let replacement: String
+        let example: String?
     }
 
     let id = UUID()
@@ -19,14 +20,18 @@ struct LocalTXTChapterRuleImport: Identifiable {
         let json = try JSONSerialization.jsonObject(with: data)
         let items = (json as? [Any]) ?? [json]
         let rules = items.compactMap { item -> Rule? in
-            guard let entry = item as? [String: Any],
-                  let pattern = entry["rule"] as? String, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  pattern.utf16.count <= 1024, entry["enable"] as? Bool != false,
+            guard let entry = item as? [String: Any], entry["enable"] as? Bool != false else { return nil }
+            let rawPattern = (entry["rule"] as? String).flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            } ?? (entry["pattern"] as? String)
+            guard let pattern = rawPattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  pattern.utf16.count <= 1024,
                   (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])) != nil else { return nil }
             let replacement = entry["replacement"] as? String ?? ""
             guard replacement.utf16.count <= 1024 else { return nil }
+            let example = (entry["example"] as? String)?.nonEmptySingleLine
             return Rule(name: (entry["name"] as? String)?.nonEmptySingleLine ?? pattern,
-                        pattern: pattern, replacement: replacement)
+                        pattern: pattern, replacement: replacement, example: example)
         }
         guard !rules.isEmpty else { throw LocalBookImportError.invalid("文件中没有可用的 Legado TXT 目录规则。") }
         return Self(rules: rules, skippedCount: items.count - rules.count)

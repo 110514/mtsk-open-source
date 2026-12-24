@@ -3,20 +3,41 @@ import SwiftUI
 struct ReaderBookSearchMatch: Identifiable {
     let chapter: ChapterItem
     let excerpt: String
+    let utf16Offset: Int?
     var id: String { chapter.id }
 
-    static func excerpt(in text: String, for term: String) -> String? {
+    init(chapter: ChapterItem, excerpt: String, utf16Offset: Int? = nil) {
+        self.chapter = chapter
+        self.excerpt = excerpt
+        self.utf16Offset = utf16Offset
+    }
+
+    static func locate(in text: String, for term: String) -> (excerpt: String, utf16Offset: Int)? {
         guard !term.isEmpty, let match = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
         let start = text.index(match.lowerBound, offsetBy: -18, limitedBy: text.startIndex) ?? text.startIndex
         let end = text.index(match.upperBound, offsetBy: 32, limitedBy: text.endIndex) ?? text.endIndex
-        return String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
+        let snippet = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
+        let utf16Index = match.lowerBound.samePosition(in: text.utf16) ?? text.utf16.startIndex
+        let offset = text.utf16.distance(from: text.utf16.startIndex, to: utf16Index)
+        return (snippet, offset)
+    }
+
+    static func make(
+        chapter: ChapterItem,
+        in text: String,
+        for term: String,
+        mapOffset: ((Int) -> Int)? = nil
+    ) -> Self? {
+        guard let hit = locate(in: text, for: term) else { return nil }
+        let offset = mapOffset?(hit.utf16Offset) ?? hit.utf16Offset
+        return Self(chapter: chapter, excerpt: hit.excerpt, utf16Offset: offset)
     }
 }
 
 struct ReaderBookSearchSheet: View {
     let requests: () async throws -> [BookExportChapterRequest]
-    let fetch: (BookExportChapterRequest) async throws -> String
-    let onSelect: (ChapterItem) -> Void
+    let searchChapter: (BookExportChapterRequest, String) async throws -> ReaderBookSearchMatch?
+    let onSelect: (ReaderBookSearchMatch) -> Void
     let initialQuery: String
 
     @Environment(\.dismiss) private var dismiss
@@ -32,12 +53,12 @@ struct ReaderBookSearchSheet: View {
 
     init(
         requests: @escaping () async throws -> [BookExportChapterRequest],
-        fetch: @escaping (BookExportChapterRequest) async throws -> String,
-        onSelect: @escaping (ChapterItem) -> Void,
+        searchChapter: @escaping (BookExportChapterRequest, String) async throws -> ReaderBookSearchMatch?,
+        onSelect: @escaping (ReaderBookSearchMatch) -> Void,
         initialQuery: String = ""
     ) {
         self.requests = requests
-        self.fetch = fetch
+        self.searchChapter = searchChapter
         self.onSelect = onSelect
         let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         self.initialQuery = trimmed
@@ -71,10 +92,13 @@ struct ReaderBookSearchSheet: View {
                     }
                 }
                 ForEach(matches) { match in
-                    Button { stop(); onSelect(match.chapter) } label: {
+                    Button {
+                        stop()
+                        onSelect(match)
+                    } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(match.chapter.title).font(.headline)
-                            Text(match.excerpt).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            Text(match.chapter.title).font(.headline).foregroundStyle(Color.primary)
+                            Text(match.excerpt).font(.subheadline).foregroundStyle(Color.secondary).lineLimit(2)
                         }
                     }
                     .accessibilityIdentifier("reader.search.result")
@@ -118,10 +142,10 @@ struct ReaderBookSearchSheet: View {
                 for request in chapters {
                     try Task.checkCancellation()
                     do {
-                        let body = try await fetch(request)
+                        let match = try await searchChapter(request, term)
                         try Task.checkCancellation()
-                        if let excerpt = ReaderBookSearchMatch.excerpt(in: body, for: term) {
-                            matches.append(.init(chapter: request.chapter, excerpt: excerpt))
+                        if let match {
+                            matches.append(match)
                         }
                     } catch {
                         try Task.checkCancellation()

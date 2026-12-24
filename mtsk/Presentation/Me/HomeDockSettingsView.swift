@@ -1,167 +1,163 @@
 import SwiftUI
 
-/// 「悬浮导航栏」按键管理：增删按键、拖动排序、停靠位置与显示方式。
-/// 只读写本机偏好（`HomeDockLayout` 的几个键），标题、图标、动作仍由共享层提供。
+/// 「悬浮导航栏」按键管理：实时预览、开关、拖动排序与恢复默认。
+/// 只读写本机偏好（`HomeDockConfiguration`），标题、图标与动作仍由共享层提供。
 struct HomeDockSettingsView: View {
-    @AppStorage(HomeDockLayout.orderKey) private var orderRaw = HomeDockLayout.defaultOrderRaw
-    @AppStorage(HomeDockLayout.displayModeKey) private var displayModeRaw = HomeDockDisplayMode.iconAndText.rawValue
-    @AppStorage(HomeDockLayout.positionKey) private var positionRaw = HomeDockPosition.center.rawValue
-    @AppStorage(HomeDockLayout.autoShrinkKey) private var autoShrink = true
+    @AppStorage(HomeDockConfiguration.dockConfigStorageKey) private var storedJSON = ""
+    @AppStorage(HomeDockSettings.showsTextKey) private var showsText = true
+    @AppStorage(HomeDockSettings.searchIndependentKey) private var searchIndependent = true
+    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
+    @State private var configuration: HomeDockConfiguration = .standard
     /// 预览里的选中页：可点按/滑动试手感，不影响主页。
     @State private var previewMode: HomeMode = .bookshelf
-
-    /// 预览停靠位置跟随设置（居左 / 居中 / 居右）。
-    private var previewAlignment: Alignment {
-        switch HomeDockPosition(rawValue: positionRaw) ?? .center {
-        case .left: return .leading
-        case .center: return .center
-        case .right: return .trailing
-        }
-    }
-
-    private var items: [HomeDockItemID] { HomeDockLayout.decode(orderRaw) }
-    private var hiddenItems: [HomeDockItemID] {
-        HomeDockItemID.allCases.filter { !items.contains($0) }
-    }
-
-    private func save(_ newItems: [HomeDockItemID]) {
-        orderRaw = HomeDockLayout.encode(HomeDockLayout.decode(HomeDockLayout.encode(newItems)))
-    }
-
-    private func remove(_ item: HomeDockItemID) {
-        guard !item.isRequired else { return }
-        save(items.filter { $0 != item })
-    }
-
-    private func add(_ item: HomeDockItemID) {
-        guard !items.contains(item) else { return }
-        save(items + [item])
-    }
-
-    private func move(from source: IndexSet, to destination: Int) {
-        var copy = items
-        copy.move(fromOffsets: source, toOffset: destination)
-        save(copy)
-    }
 
     var body: some View {
         List {
             Section {
-                HomeDockView(
-                    mode: $previewMode,
-                    showsStats: true,
-                    onSearch: {},
-                    importActions: HomeImportActions(
-                        onImportDocument: {},
-                        onWiFiTransfer: {}
-                    ),
-                    shrunk: .constant(false),
-                    availableWidth: 320
-                )
-                .frame(maxWidth: .infinity, alignment: previewAlignment)
-                .listRowInsets(EdgeInsets(top: 14, leading: 12, bottom: 14, trailing: 12))
-                .listRowBackground(Color.clear)
+                preview
+                    .environment(\.editMode, .constant(.inactive))
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
             } header: {
                 Text("预览")
             }
 
             Section {
-                Picker("停靠位置", selection: $positionRaw) {
-                    ForEach(HomeDockPosition.allCases) { position in
-                        Text(position.title).tag(position.rawValue)
-                    }
+                ForEach(configuration.entries, id: \.id) { entry in
+                    row(entry)
                 }
-                .pickerStyle(.segmented)
-
-                Picker("显示方式", selection: $displayModeRaw) {
-                    ForEach(HomeDockDisplayMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
+                .onMove { source, destination in
+                    var next = configuration
+                    guard next.move(fromOffsets: source, toOffset: destination) else { return }
+                    apply(next)
                 }
-                .pickerStyle(.segmented)
-
-                Toggle("滚动时自动收缩", isOn: $autoShrink)
-            } header: {
-                Text("样式")
+                .deleteDisabled(true)
             } footer: {
-                Text("图标 + 文字为图标在上、文字在下；仅图标时每项收成 44pt 圆形热区。选中态是与导航栏同圆角的椭圆胶囊，图标与配色跟随当前主题；上滑页面时收起为当前页图标，下滑展开。")
+                Text("最多显示 \(HomeDockConfiguration.maxVisible) 项，「书架」「发现」始终显示。")
+                if !showHomeReadingStats && configuration.isEnabled(.stats) {
+                    Text("「首页显示统计」已关闭，首页和预览均隐藏统计。")
+                }
             }
 
             Section {
-                ForEach(items) { item in
-                    row(item, isShown: true)
-                }
-                .onMove(perform: move)
-            } header: {
-                Text("已显示 · \(items.count) 项")
-            } footer: {
-                Text("点「编辑」后长按右侧 ≡ 拖动调整顺序；点 − 移除。书架、发现是页面入口，固定保留。")
+                toggleRow("显示文字", isOn: $showsText, identifier: "settings.homeDock.toggle.text")
+                toggleRow("搜索按钮独立", isOn: $searchIndependent,
+                          identifier: "settings.homeDock.toggle.searchIndependent")
             }
 
             Section {
-                if hiddenItems.isEmpty {
-                    Text("全部按键都已在悬浮导航栏中")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(hiddenItems) { item in
-                        row(item, isShown: false)
-                    }
+                Button("恢复默认") {
+                    AppHaptics.light()
+                    apply(.standard)
                 }
-            } header: {
-                Text("可添加")
+                .disabled(configuration == .standard)
+                .accessibilityIdentifier("settings.homeDock.reset")
             }
         }
+        .environment(\.editMode, .constant(.active))
         .listStyle(.insetGrouped)
         .navigationTitle("悬浮导航栏")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !hiddenItems.isEmpty || items.contains(where: { !$0.isRequired }) {
-                EditButton()
-            }
+        .onAppear {
+            configuration = HomeDockConfiguration.decoded(from: storedJSON)
         }
-        .accessibilityIdentifier("settings.homeDock.manage")
+        .onChangeCompat(of: storedJSON) { _ in
+            let decoded = HomeDockConfiguration.decoded(from: storedJSON)
+            if decoded != configuration { configuration = decoded }
+        }
     }
 
     @ViewBuilder
-    private func row(_ item: HomeDockItemID, isShown: Bool) -> some View {
+    private var preview: some View {
+        let items = configuration.visibleItems(showsStats: showHomeReadingStats)
+        if #available(iOS 26.0, *) {
+            HomeDockView(
+                mode: $previewMode,
+                items: items,
+                barVisible: true,
+                barFade: 1,
+                barFadeFollowsGesture: true,
+                onSearch: {},
+                importActions: HomeImportActions(onImportDocument: {}, onWiFiTransfer: {})
+            ) { _ in
+                Color.clear
+            }
+            .frame(height: 96)
+        } else {
+            // 不支持系统悬浮栏的版本只展示按键配置，保留原首页。
+            HStack(spacing: 8) {
+                ForEach(items) { item in
+                    Button {
+                        if let page = item.page { previewMode = page }
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: item.symbolName)
+                            if showsText && !(searchIndependent && item == .search) {
+                                Text(item.title).font(.caption2).lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(item.page == previewMode ? ShelfCustomizationTheme.accent : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                }
+            }
+            .padding(8)
+            .appGlass(in: Capsule())
+        }
+    }
+
+    private func toggleRow(_ title: String, isOn: Binding<Bool>, identifier: String) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: HomeDockThemeIcons.symbol(for: item))
+            Text(title)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .accessibilityIdentifier(identifier)
+        }
+        .frame(minHeight: 44)
+    }
+
+    private func row(_ entry: HomeDockConfiguration.Entry) -> some View {
+        let isAtLimit = !entry.isEnabled
+            && configuration.visibleCount >= HomeDockConfiguration.maxVisible
+        return HStack(spacing: 12) {
+            let iconColor = entry.isEnabled ? ShelfCustomizationTheme.accent : ShelfCustomizationTheme.secondaryText
+            Image(systemName: entry.id.symbolName)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isShown ? InkPaper.accent : InkPaper.inkSecondary)
+                .foregroundStyle(iconColor)
                 .frame(width: 28, height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((isShown ? InkPaper.accent : InkPaper.inkSecondary).opacity(0.12))
+                        .fill(iconColor.opacity(0.12))
                 )
-            Text(item.title)
+                .accessibilityHidden(true)
+            Text(entry.id.title)
             Spacer(minLength: 8)
-            if isShown {
-                if item.isRequired {
-                    Text("必需")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        remove(item)
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(.red)
+            Toggle(entry.id.title, isOn: Binding(
+                get: { configuration.isEnabled(entry.id) },
+                set: { newValue in
+                    var next = configuration
+                    guard next.setEnabled(newValue, for: entry.id) else {
+                        // 被拒绝（固定项 / 已达上限）时回到存储值，保证开关不悬空。
+                        configuration = HomeDockConfiguration.decoded(from: storedJSON)
+                        return
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("移除\(item.title)")
+                    apply(next)
                 }
-            } else {
-                Button {
-                    add(item)
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(InkPaper.accent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("添加\(item.title)")
-            }
+            ))
+            .labelsHidden()
+            .disabled(entry.id.isAlwaysShown || isAtLimit)
+            .accessibilityIdentifier("settings.homeDock.toggle.\(entry.id.rawValue)")
         }
+        .frame(minHeight: 44)
+        .moveDisabled(entry.id.isPinnedLast)
+        .accessibilityIdentifier("settings.homeDock.row.\(entry.id.rawValue)")
+    }
+
+    private func apply(_ next: HomeDockConfiguration) {
+        configuration = next
+        storedJSON = next.encodedJSONString() ?? ""
     }
 }

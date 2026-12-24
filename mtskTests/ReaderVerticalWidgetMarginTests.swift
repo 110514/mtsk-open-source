@@ -7,6 +7,7 @@
 //  across all six persistence/import/backup surfaces.
 //
 
+import SwiftUI
 import XCTest
 import UIKit
 @testable import mtsk
@@ -886,5 +887,143 @@ final class ReaderVerticalWidgetMarginTests: XCTestCase {
         let reloaded = ReaderPreferencesStore(defaults: defaults, premiumGate: nil, migrationSafeArea: dynamicIsland)
         XCTAssertEqual(reloaded.topMargin, -18)
         XCTAssertEqual(reloaded.bottomMargin, -14)
+    }
+
+    // MARK: - Return-to-Speech Capsule Positioning
+
+    func testReturnToSpeechCapsuleMatchesSingleRowFollowsBodyAndTwoRowFooter() {
+        let visibility = ReaderPageInfoVisibility(
+            showChapterTitle: true,
+            showChapterProgress: true,
+            showBookProgress: true,
+            showTime: true,
+            showBattery: true,
+            showBatteryLevel: true
+        )
+        let defaultInsets = ReaderPageWidgetInsets(left: 20, right: 20, bottom: 0)
+
+        // 1. Standard single-row footer on notched and non-notched devices.
+        let notchedHeight = ReaderViewportLayout.resolvedFooterHeight(
+            for: visibility,
+            availableWidth: ReaderViewportLayout.resolvedFooterWidth(containerWidth: 393, widgetInsets: defaultInsets)
+        )
+        XCTAssertEqual(
+            ReaderReturnToSpeechCapsule.bottomPadding(
+                containerWidth: 393,
+                safeAreaBottom: 34,
+                widgetInsets: defaultInsets,
+                visibility: visibility
+            ),
+            max(ReaderViewportLayout.resolvedFooterBottom(0, safeAreaBottom: 34) + notchedHeight / 2 - ReaderReturnToSpeechCapsule.capsuleHeight / 2, 2),
+            accuracy: 0.01
+        )
+        let flatHeight = ReaderViewportLayout.resolvedFooterHeight(
+            for: visibility,
+            availableWidth: ReaderViewportLayout.resolvedFooterWidth(containerWidth: 375, widgetInsets: defaultInsets)
+        )
+        XCTAssertEqual(
+            ReaderReturnToSpeechCapsule.bottomPadding(
+                containerWidth: 375,
+                safeAreaBottom: 0,
+                widgetInsets: defaultInsets,
+                visibility: visibility
+            ),
+            max(flatHeight / 2 - ReaderReturnToSpeechCapsule.capsuleHeight / 2, 2),
+            accuracy: 0.01
+        )
+
+        // 2. Following body margins shifts bottom padding via layout.widgetInsets.
+        var layout = ReaderLayoutPreferences(
+            snapshot: ReaderLayoutSnapshot(),
+            fontName: "",
+            layoutPresetID: "default1"
+        )
+        layout.horizontalPadding = 24
+        layout.bottomMargin = 18
+        layout.widgetBottom = 0
+        layout.widgetLeft = 4
+        layout.widgetRight = 4
+        layout.footerHorizontalFollowsBody = true
+        layout.footerVerticalFollowsBody = true
+        let followedInsets = layout.widgetInsets
+        XCTAssertEqual(followedInsets.left, 24)
+        XCTAssertEqual(followedInsets.right, 24)
+        XCTAssertEqual(followedInsets.bottom, 18)
+        let baselinePadding = ReaderReturnToSpeechCapsule.bottomPadding(
+            containerWidth: 393,
+            safeAreaBottom: 34,
+            widgetInsets: defaultInsets,
+            visibility: visibility
+        )
+        let followedPadding = ReaderReturnToSpeechCapsule.bottomPadding(
+            containerWidth: 393,
+            safeAreaBottom: 34,
+            widgetInsets: followedInsets,
+            visibility: visibility
+        )
+        XCTAssertEqual(followedPadding - baselinePadding, 18, accuracy: 0.01)
+
+        // 3. Narrow width + large footer font triggers two-row footer and raises capsule center.
+        let largeFooterVisibility = ReaderPageInfoVisibility(
+            showChapterTitle: true,
+            showChapterProgress: true,
+            showBookProgress: true,
+            showTime: true,
+            showBattery: true,
+            showBatteryLevel: true,
+            footerStyle: ReaderPageFooterStyle(fontSize: 18, fontWeight: 0)
+        )
+        let narrowInsets = ReaderPageWidgetInsets(left: 40, right: 40, bottom: 0)
+        let twoRowWidth = ReaderViewportLayout.resolvedFooterWidth(containerWidth: 260, widgetInsets: narrowInsets)
+        let twoRowHeight = ReaderViewportLayout.resolvedFooterHeight(for: largeFooterVisibility, availableWidth: twoRowWidth)
+        XCTAssertGreaterThan(twoRowHeight, notchedHeight)
+        let twoRowPadding = ReaderReturnToSpeechCapsule.bottomPadding(
+            containerWidth: 260,
+            safeAreaBottom: 34,
+            widgetInsets: narrowInsets,
+            visibility: largeFooterVisibility
+        )
+        XCTAssertGreaterThan(twoRowPadding, baselinePadding)
+
+        // 4. Hidden footer falls back to standard footerHeight and stays >= 2.
+        let hiddenFooter = ReaderPageInfoVisibility(
+            showChapterTitle: false,
+            showChapterProgress: false,
+            showBookProgress: false,
+            showTime: false,
+            showBattery: false,
+            showBatteryLevel: false
+        )
+        XCTAssertFalse(hiddenFooter.showsFooter)
+        XCTAssertEqual(
+            ReaderReturnToSpeechCapsule.bottomPadding(
+                containerWidth: 393,
+                safeAreaBottom: 34,
+                widgetInsets: defaultInsets,
+                visibility: hiddenFooter
+            ),
+            max(ReaderViewportLayout.resolvedFooterBottom(0, safeAreaBottom: 34) + ReaderViewportLayout.footerHeight / 2 - ReaderReturnToSpeechCapsule.capsuleHeight / 2, 2),
+            accuracy: 0.01
+        )
+
+        // 5. Negative bottom offset clamps safely at >= 2.
+        let negativeInsets = ReaderPageWidgetInsets(left: 20, right: 20, bottom: -38)
+        XCTAssertEqual(
+            ReaderReturnToSpeechCapsule.bottomPadding(
+                containerWidth: 393,
+                safeAreaBottom: 34,
+                widgetInsets: negativeInsets,
+                visibility: hiddenFooter
+            ),
+            2,
+            accuracy: 0.01
+        )
+
+        // 6. Merged safe-area insets take elementwise max of viewport and window.
+        let merged = ReaderViewportLayout.mergedSafeAreaInsets(
+            EdgeInsets(top: 59, leading: 0, bottom: 20, trailing: 12),
+            windowInsets: UIEdgeInsets(top: 44, left: 16, bottom: 34, right: 0)
+        )
+        XCTAssertEqual(merged, UIEdgeInsets(top: 59, left: 16, bottom: 34, right: 12))
     }
 }

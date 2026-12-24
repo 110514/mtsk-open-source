@@ -296,9 +296,16 @@ enum ReaderInlineMedia {
     /// attributes like `onPress` on `<img>`. Convert the known Apple source's
     /// `<comment>` and `<img onPress>` tags to the supported img protocol before
     /// formatting, so pagination retains the action and its character slot.
-    static func preservingNativeComments(in html: String) -> String {
+    /// - Parameter includeInteractiveImages: also convert `<img onPress/onclick>`
+    ///   tags. Native `<comment>` tags are converted for every source (the
+    ///   conversion only fires on a numeric `count` plus an action, so plain
+    ///   chapter HTML is untouched); interactive-image conversion stays
+    ///   opt-in for the known aggregate sources, since ordinary chapter
+    ///   images may carry click handlers that are not comment actions.
+    static func preservingNativeComments(in html: String, includeInteractiveImages: Bool = true) -> String {
         let hasNativeComment = html.range(of: "<comment", options: .caseInsensitive) != nil
-        let hasInteractiveImg = html.range(of: "<img", options: .caseInsensitive) != nil
+        let hasInteractiveImg = includeInteractiveImages
+            && html.range(of: "<img", options: .caseInsensitive) != nil
             && (html.range(of: "onpress", options: .caseInsensitive) != nil
                 || html.range(of: "onclick", options: .caseInsensitive) != nil)
         guard hasNativeComment || hasInteractiveImg else { return html }
@@ -312,7 +319,8 @@ enum ReaderInlineMedia {
                         "click": media.action, "style": media.style, "marker": "MTSKSourceComment:\(count)"
                       ]) else { continue }
                 result.replaceCharacters(in: match.range, with: "<img src=\"\(media.dataURL),\(metadata)\">")
-            } else if lowered.hasPrefix("<img"), let replacement = preservedNativeInteractiveImageTag(tag) {
+            } else if includeInteractiveImages, lowered.hasPrefix("<img"),
+                      let replacement = preservedNativeInteractiveImageTag(tag) {
                 result.replaceCharacters(in: match.range, with: replacement)
             }
         }

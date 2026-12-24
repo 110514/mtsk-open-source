@@ -114,6 +114,7 @@ final class AppSkinStore: ObservableObject {
                 }
             }
         }
+        AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: resolved.presetID, in: defaults)
         theme = resolved
         fallbackReason = reason
         AppTheme.current = resolved

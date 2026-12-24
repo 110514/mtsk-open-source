@@ -16,6 +16,7 @@ struct LocalBookshelfSection: View {
     var customGroups: [BookshelfCustomGroup] = []
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
+    var authorSearchFactory: ((String) -> AnyView)? = nil
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @ObservedObject private var rowCustomization = BookshelfRowCustomizationStore.shared
     @ObservedObject private var coverCustomization = BookshelfRowCustomizationStore.forCover
@@ -170,7 +171,11 @@ struct LocalBookshelfSection: View {
             LocalTXTChapterEditor(book: book, library: library)
         }
         .compatibleNavigationDestination(item: $detailBook) { book in
-            LocalBookDetailRoute(book: book, library: library) { openedBook, chapter in
+            LocalBookDetailRoute(
+                book: book,
+                library: library,
+                authorSearchFactory: authorSearchFactory
+            ) { openedBook, chapter in
                 openFromDetail(openedBook, chapter: chapter)
             }
             .appZoomDestination(id: BookshelfShelfEntry.local(book).id, in: detailZoomNamespace)
@@ -392,13 +397,8 @@ struct LocalBookshelfSection: View {
 
     /// 本地书封文字区：与在线书共用书封自定义配置和自适应缩放规则。
     private func localCoverPresentation(_ book: LocalBook, preset: AppBookCoverPreset) -> ShelfRowPresentation {
-        let appearance = ShelfCoverAppearanceKind.active
-        let referenceWidth = BookshelfCoverGridLayout.resolve(
-            viewportWidth: viewportWidth, appearance: appearance,
-            isAccessibilitySize: rowTypeSize.isAccessibilitySize, booksPerRow: 3
-        ).itemWidth
-        return ShelfCoverTextMetrics.presentation(
-            itemWidth: preset.width, referenceWidth: referenceWidth, size: rowTypeSize,
+        ShelfCoverTextMetrics.presentation(
+            viewportWidth: viewportWidth, appearance: .active, itemWidth: preset.width, size: rowTypeSize,
             configuration: coverCustomization.configuration,
             values: ShelfCustomRowValues(local: book)
         )

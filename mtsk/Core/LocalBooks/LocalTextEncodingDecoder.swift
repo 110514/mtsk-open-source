@@ -15,6 +15,52 @@ enum LocalTextEncodingDecoder {
         let encodingName: String
     }
 
+    struct EncodingOption: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+    }
+
+    static let manualEncodingOptions: [EncodingOption] = [
+        .init(id: "UTF-8", title: "UTF-8"),
+        .init(id: "GB18030", title: "GB18030（简体中文 / GBK）"),
+        .init(id: "Big5", title: "Big5（繁体中文）"),
+        .init(id: "UTF-16LE", title: "UTF-16 LE"),
+        .init(id: "UTF-16BE", title: "UTF-16 BE"),
+        .init(id: "Shift-JIS", title: "Shift-JIS（日文）"),
+        .init(id: "EUC-JP", title: "EUC-JP（日文）"),
+        .init(id: "Windows-1252", title: "Windows-1252（西欧）")
+    ]
+
+    static func bomLength(for data: Data, encodingName: String) -> Int {
+        switch encodingName {
+        case "UTF-8": return data.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+        case "UTF-16LE": return data.starts(with: [0xFF, 0xFE]) ? 2 : 0
+        case "UTF-16BE": return data.starts(with: [0xFE, 0xFF]) ? 2 : 0
+        case "UTF-32LE": return data.starts(with: [0xFF, 0xFE, 0x00, 0x00]) ? 4 : 0
+        case "UTF-32BE": return data.starts(with: [0x00, 0x00, 0xFE, 0xFF]) ? 4 : 0
+        default: return 0
+        }
+    }
+
+    static func decodeText(_ data: Data, forcedEncodingName: String?) throws -> String {
+        guard let forcedEncodingName = forcedEncodingName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !forcedEncodingName.isEmpty else {
+            return try decodeText(data)
+        }
+        guard !data.isEmpty, let encoding = encodingForStream(named: forcedEncodingName) else {
+            throw LocalBookImportError.invalid("不支持的文件编码：\(forcedEncodingName)。")
+        }
+        let skip = bomLength(for: data, encodingName: forcedEncodingName)
+        guard let raw = String(data: data.dropFirst(skip), encoding: encoding) else {
+            throw LocalBookImportError.invalid("使用 \(forcedEncodingName) 解码失败，该文件可能不是此编码。")
+        }
+        let text = stripLeadingBOM(raw)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !text.contains("\0") else {
+            throw LocalBookImportError.invalid("使用 \(forcedEncodingName) 解码失败，请尝试切换其他文件编码。")
+        }
+        return text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
     static let minimumBig5Evidence = 20
     static let minimumJapaneseKanaEvidence = 12
 

@@ -14,6 +14,40 @@ import CoreSpotlight
 import UIKit
 #endif
 
+/// 听书全屏播放页与发现详情 sheet 的呈现协调。
+///
+/// 两者都挂在根视图上：详情以 `.sheet(item:)` 呈现、播放页以
+/// `.fullScreenCover(isPresented:)` 呈现。SwiftUI 同一视图同时只能呈现一个
+/// sheet/cover，详情 sheet 在场时把播放页绑定置 true，cover 会被延后到
+/// sheet 手动关闭才出现（表现为点「开始收听」没反应、关详情才进播放页）。
+/// 因此播放页请求到达时先关闭发现详情 sheet，且 sheet 关闭前 cover 绑定
+/// 保持 false，关闭后再呈现——与本地阅读器覆盖期间根视图让出 cover 的
+/// 既有处理（`audioBookFullPlayerBinding` 的 localReader 门控）同一思路。
+enum AudioPlayerPresentationPolicy {
+    /// 播放页已请求呈现且发现详情 sheet 在场时，需要先关闭详情 sheet。
+    static func shouldDismissDiscoverDetail(
+        isFullPlayerPresented: Bool,
+        hasDiscoverDetail: Bool
+    ) -> Bool {
+        isFullPlayerPresented && hasDiscoverDetail
+    }
+
+    /// 根视图此刻是否应真正呈现播放页 cover。
+    static func shouldPresentFullPlayer(
+        isFullPlayerPresented: Bool,
+        hasDiscoverDetail: Bool,
+        isLocalReaderActive: Bool,
+        hasHistoryLocalReader: Bool,
+        isHistoryLocalOpening: Bool
+    ) -> Bool {
+        isFullPlayerPresented
+            && !hasDiscoverDetail
+            && !isLocalReaderActive
+            && !hasHistoryLocalReader
+            && !isHistoryLocalOpening
+    }
+}
+
 /// iOS 15/16+ navigation compatibility boundary.
 ///
 /// Keep call sites on this wrapper instead of scattering NavigationView/
@@ -271,52 +305,24 @@ struct RootView: View {
 
     /// 悬浮导航栏（沉浸顶栏 + 底部悬浮导航栏）开关。
     @AppStorage(HomeDockSettings.modeKey) private var homeDockModeRaw = HomeDockSettings.defaultMode.rawValue
-    /// 悬浮导航栏停靠位置（居左 / 居中 / 居右）。
-    @AppStorage(HomeDockLayout.positionKey) private var dockPositionRaw = HomeDockPosition.center.rawValue
-    /// 滚动时是否自动收缩（设置里可关）。
-    @AppStorage(HomeDockLayout.autoShrinkKey) private var dockAutoShrink = true
-    /// 悬浮导航栏是否收起成加号胶囊：由三个主页面的滚动方向驱动（上滑收起、下滑展开）。
-    @State private var dockShrunk = false
+    /// 悬浮导航栏自定义按键配置（顺序 + 开关）。
+    @AppStorage(HomeDockConfiguration.dockConfigStorageKey) private var dockConfigRaw = ""
     private var homeDockEnabled: Bool {
         HomeDockSettings.isEnabled(mode: HomeDockSettings.mode(fromRaw: homeDockModeRaw))
     }
 
-    private var dockPosition: HomeDockPosition {
-        HomeDockPosition(rawValue: dockPositionRaw) ?? .center
+    /// 原生标签栏的显隐改由透明度跟手渐隐：抽屉、子路由覆盖时保留系统标签栏本体，
+    /// 只把它的 alpha 压到 0；仅书架编辑态仍交给系统直接隐藏（避免和编辑工具栏重叠）。
+    private var isHomeDockChromeVisible: Bool {
+        homeDockEnabled && !isBookshelfEditing
     }
 
-    /// 悬浮导航栏容器内的水平对齐。
-    private var dockStackAlignment: HorizontalAlignment {
-        switch dockPosition {
-        case .left: return .leading
-        case .center: return .center
-        case .right: return .trailing
-        }
-    }
-
-    /// 悬浮导航栏在整屏里的停靠对齐。
-    private var dockFrameAlignment: Alignment {
-        switch dockPosition {
-        case .left: return .bottomLeading
-        case .center: return .bottom
-        case .right: return .bottomTrailing
-        }
-    }
-
-    /// 三个主页面滚动方向变化：上滑（内容往下看）悬浮导航栏收起成当前页图标，下滑（往回看）展开。
-    private func handleDockScroll(_ scrollingDown: Bool) {
-        guard dockAutoShrink else { return }
-        guard homeDockEnabled, !isBookshelfEditing, drawerOffset < 0.5 else { return }
-        guard dockShrunk != scrollingDown else { return }
-        withAnimation(AppMotion.navigation(reduceMotion: reduceMotion)) {
-            dockShrunk = scrollingDown
-        }
-    }
-
-    /// 只在悬浮导航栏开启时才把滚动方向回调传给子页面，旧界面不挂任何额外监听。
-    private var dockScrollCallback: ((Bool) -> Void)? {
-        guard homeDockEnabled else { return nil }
-        return { scrollingDown in handleDockScroll(scrollingDown) }
+    /// 0 = 完全隐去，1 = 完全显示。抽屉按偏移线性渐隐；进入子路由时渐隐，返回首页时渐显。
+    private func homeDockBarFade(menuWidth: CGFloat) -> CGFloat {
+        guard homeDockEnabled, !isBookshelfEditing else { return 0 }
+        if navigationCoordinator.route != nil || !navigationCoordinator.path.isEmpty { return 0 }
+        guard menuWidth > 0 else { return 1 }
+        return 1 - min(max(drawerOffset / menuWidth, 0), 1)
     }
 
     private var visibleHomeModes: [HomeMode] {
@@ -436,7 +442,7 @@ struct RootView: View {
         #endif
     }()
     @AppStorage("bookshelf.display.mode") private var bookshelfDisplayModeRaw = BookshelfDisplayMode.list.rawValue
-    @AppStorage(YelanAppearance.defaultsKey) private var yelanAppearanceRaw = YelanAppearance.system.rawValue
+    @AppStorage(AppAppearanceMode.defaultsKey) private var appAppearanceRaw = AppAppearanceMode.system.rawValue
     /// 书架顶部“快速检测中 N/M”进度条。默认隐藏，设置里可以打开；隐藏时只在检测完成后提示一下。
     @AppStorage("sourceCheck.showBanner") private var showSourceCheckBanner = false
     @AppStorage("bookshelf.active.shelf") private var selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
@@ -560,14 +566,10 @@ struct RootView: View {
         return "discover.source.\(alias)"
     }
 
-    /// 应用级默认明暗：夜阑外观设置优先；其余自定义/导入主题把页面底色固定为浅色或深色时，
-    /// 让状态栏信号、时间等图标跟着页面底色换明暗，其余情况继续跟随系统。
+    /// 应用级默认明暗：自适应主题遵循用户「外观模式」（跟随系统 / 日间 / 夜间）；
+    /// 固定单色导入主题保留其系统状态栏明暗，避免文字不可读。
     private var rootDefaultColorScheme: ColorScheme? {
-        if skinStore.theme.presetID == AppTheme.yelanID,
-           let yelanScheme = YelanAppearance.stored(yelanAppearanceRaw).colorScheme {
-            return yelanScheme
-        }
-        return skinStore.theme.fixedColorSchemeForSystemChrome
+        AppAppearanceMode.resolvedColorScheme(for: skinStore.theme, rawValue: appAppearanceRaw)
     }
 
     var body: some View {
@@ -580,23 +582,11 @@ struct RootView: View {
                 let visibleRightStrip: CGFloat = 90
                 let menuWidth = BookshelfDrawerPolicy.menuWidth(windowWidth: geo.size.width,
                     isModern: AppSkinLayout.active.rootDrawer.isInk, classicVisibleStrip: visibleRightStrip)
+                let drawerProgress = BookshelfDrawerPolicy.progress(offset: drawerOffset, menuWidth: menuWidth)
 
                 ZStack(alignment: .leading) {
-                    if AppSkinLayout.active.rootDrawer.isInk {
-                        // 新版：纸色打底（灯下为山水底）。抽屉本身是液态玻璃，背后保持浅色纸面，
-                        // 不再随抽屉进度压成墨色（否则玻璃采样到深色底，整块抽屉发黑）。
-                        ZStack {
-                            if HomeHeaderAppearanceKind.active.usesPaperBackdrop {
-                                // 灯下：山水底铺满整屏（含状态栏和底部指示条），书架和发现页本身透明。
-                                DengxiaBackdrop()
-                            } else {
-                                InkPaper.canvas
-                            }
-                        }
-                        .ignoresSafeArea()
-                    } else {
-                        Color(.systemBackground)
-                            .ignoresSafeArea()
+                    if !homeDockEnabled {
+                        homeBackdrop
                     }
 
                     // 全 App 唯一的登录/验证呈现入口；产品页只发 request。
@@ -615,20 +605,39 @@ struct RootView: View {
                         }
                     )
 
-                    homeRootPage(screenSize: geo.size, menuWidth: menuWidth,
-                                 bottomSafeAreaInset: geo.safeAreaInsets.bottom)
-                        .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
-                        .overlay(alignment: .leading) {
-                            if (homeMode == .discover || homeMode == .stats),
-                               !(homeMode == .discover && discoverViewModel.isSourceSheetPresented),
-                               !container.sourceAuthCoordinator.isPrompting {
-                                Color.clear
-                                    .frame(width: 24)
-                                    .frame(maxHeight: .infinity)
-                                    .contentShape(Rectangle())
-                                    .highPriorityGesture(discoverBackGesture)
+                    homeRootPage(size: geo.size, menuWidth: menuWidth, insets: geo.safeAreaInsets)
+
+                    // 抽屉与遮罩挂在所有标签页之外的根层：发现/统计页侧滑也能直接拉出同一套
+                    // 书架抽屉，推挤、圆角、阴影与书架页完全共用一份状态和动画。
+                    if drawerOffset > 0.5 {
+                        // 参考截图里露出的书架是原色（#FAFAFA），香色抽屉不压暗，只拦截点击用来收起（对标 CWMaskView）。
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .ignoresSafeArea()
+                            .offset(x: drawerOffset)
+                            .allowsHitTesting(!isDrawerHorizontalDrag)
+                            .onTapGesture {
+                                closeDrawer(animated: true)
                             }
-                        }
+                            .accessibilityLabel("关闭菜单")
+                            .accessibilityAddTraits(.isButton)
+                    }
+
+                    let counts = shelfCounts
+                    DrawerSidebar(
+                        selectedShelf: selectedShelf,
+                        defaultShelfCount: counts.defaultCount,
+                        customGroups: customGroups,
+                        customShelfCounts: counts.customCounts,
+                        revealProgress: menuWidth > 0 ? drawerProgress : 1,
+                        menuConfiguration: drawerMenuConfiguration,
+                        onTapItem: handleDrawerItem,
+                        onEditMenu: handleDrawerEdit
+                    )
+                    .frame(width: menuWidth, height: geo.size.height + geo.safeAreaInsets.bottom)
+                    .offset(x: drawerOffset - menuWidth)
+                    .accessibilityHidden(drawerOffset < 0.5)
+                    .allowsHitTesting(drawerOffset > 0)
 
                     if let toastMessage = appState.toastMessage {
                         VStack {
@@ -669,6 +678,29 @@ struct RootView: View {
                     }
                 }
                 .ignoresSafeArea(.keyboard)
+                .onAppear {
+                    syncDrawerState(menuWidth: menuWidth)
+                }
+                .onChangeCompat(of: menuWidth) { updated in
+                    syncDrawerState(menuWidth: updated)
+                }
+                .onChangeCompat(of: isDrawerGestureActive) { active in
+                    guard !active else { return }
+                    // SwiftUI can cancel a drag when a child scroll view takes the touch.
+                    // onEnded is then skipped; never leave the menu at a partial offset.
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard !isDrawerGestureActive else { return }
+                        drawerAxisDecision = .undecided
+                        drawerDragAnchorX = 0
+                        guard isDrawerHorizontalDrag else {
+                            BookshelfSwipeGate.isDrawerDragging = false
+                            return
+                        }
+                        let deltaX = drawerOffset - drawerDragStartOffset
+                        settleDrawer(menuWidth: menuWidth, translation: deltaX, predicted: deltaX)
+                    }
+                }
             }
             .hidesNavigationBarCompat(isNavigationRoot: true)
             .onChangeCompat(of: checkJobs.display) { display in
@@ -830,8 +862,6 @@ struct RootView: View {
             localLibrary: localBookLibrary
         )
     }
-    // 底部 Dock 的「+」已改用原生 Menu（在 HomeDockView 内锚定按钮弹出），
-    // 不再用居中的 confirmationDialog。
     .alert("本地书籍", isPresented: Binding(get: { localBookLibrary.errorMessage != nil }, set: { if !$0 { localBookLibrary.errorMessage = nil } })) {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
@@ -856,6 +886,17 @@ struct RootView: View {
         }
         .environmentObject(container)
         .environmentObject(container.sourceAuthCoordinator)
+    }
+    // 详情里点「开始收听」（或目录点章节）只置会话的 isFullPlayerPresented，
+    // 播放页 cover 挂在根视图、会被在场的详情 sheet 挡住。请求到达时先关
+    // 详情 sheet，cover 绑定在 sheet 关闭后才变 true（见策略注释）。
+    .onChangeCompat(of: audioBookSession.isFullPlayerPresented) { presented in
+        if AudioPlayerPresentationPolicy.shouldDismissDiscoverDetail(
+            isFullPlayerPresented: presented,
+            hasDiscoverDetail: discoverDetailBook != nil
+        ) {
+            discoverDetailBook = nil
+        }
     }
     // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
     // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
@@ -1139,16 +1180,88 @@ struct RootView: View {
         }
     }
 
-    private func homeRootPage(screenSize: CGSize, menuWidth: CGFloat, bottomSafeAreaInset: CGFloat) -> some View {
-        let counts = shelfCounts
-        // 新界面 Dock 常驻，给三个子页面多留底部空间，避免最后一行被胶囊盖住。
-        let dockInset: CGFloat = (homeDockEnabled && !isBookshelfEditing) ? 84 : 0
-        // 沉浸式（新界面）：三个主页面内容顶到屏幕最上沿，标题栏随内容滚动——
-        // 不再有固定占位/固定标题遮挡内容，滚下去标题自然滚走，回到顶部再出现（参考的沉浸式）。
-        let immersiveHeader = homeDockEnabled && !isBookshelfEditing
-        let pageTopInset: CGFloat = immersiveHeader ? currentKeyWindowSafeAreaInsets.top : 0
-        let scrollHeader: AnyView? = immersiveHeader ? AnyView(dockHeaderContent(menuWidth: menuWidth)) : nil
-        let pageHeight = screenSize.height + bottomSafeAreaInset
+    /// 抽屉和透明页面共用固定底图。系统标签页内也要绘制，避免被 TabView 的背景挡住。
+    @ViewBuilder
+    private var homeBackdrop: some View {
+        if AppSkinLayout.active.rootDrawer.isInk {
+            if HomeHeaderAppearanceKind.active.usesPaperBackdrop { DengxiaBackdrop() }
+            else { InkPaper.canvas.ignoresSafeArea() }
+        } else {
+            Color(.systemBackground).ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private func homeRootPage(size: CGSize, menuWidth: CGFloat, insets: EdgeInsets) -> some View {
+        if #available(iOS 26.0, *), homeDockEnabled {
+            let items = HomeDockConfiguration.decoded(from: dockConfigRaw).visibleItems(showsStats: showHomeReadingStats)
+            HomeDockView(
+                mode: $homeMode,
+                items: items,
+                barVisible: isHomeDockChromeVisible,
+                barFade: homeDockBarFade(menuWidth: menuWidth),
+                barFadeFollowsGesture: isDrawerHorizontalDrag,
+                onSearch: { presentSearch() },
+                importActions: homeImportActions
+            ) { page in
+                homePage(tab: page, screenSize: size, menuWidth: menuWidth, insets: insets)
+                    .background { homeBackdrop }
+                    .tint(skinStore.theme.palette.optional(.appTint))
+            }
+        } else {
+            homePage(tab: nil, screenSize: size, menuWidth: menuWidth, insets: insets)
+                .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
+        }
+    }
+
+    /// 系统标签各自持有页面，拖动透镜时不替换正在浏览的内容。旧首页共用一个容器并保留书架。
+    @ViewBuilder
+    private func homePage(tab: HomeMode?, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets) -> some View {
+        let page = tab ?? homeMode
+        let drawerProgress = BookshelfDrawerPolicy.progress(offset: drawerOffset, menuWidth: menuWidth)
+        if let tab, !isBookshelfEditing {
+            nativeHomePage(tab: tab, screenSize: screenSize, menuWidth: menuWidth, insets: insets, drawerProgress: drawerProgress)
+        } else {
+            legacyHomePage(tab: tab, page: page, screenSize: screenSize, menuWidth: menuWidth, insets: insets, drawerProgress: drawerProgress)
+        }
+    }
+
+    /// iOS 26 原生标签页：页面根直接是各自的 ScrollView，不再套 ZStack / VStack。
+    /// 系统才能把这些滚动视图识别为主滚动视图，启用标签栏最小化、内容透到玻璃后面与底部安全区。
+    private func nativeHomePage(tab: HomeMode, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets, drawerProgress: CGFloat) -> some View {
+        let scrollHeader = AnyView(dockHeaderContent(for: tab, menuWidth: menuWidth))
+        let topInset = insets.top
+        // 原生悬浮标签栏也按旧 Dock 的 84pt 占位给底部留白，页面本身透明铺到屏幕底，
+        // 滚动内容才能从玻璃标签栏后面穿过，而不是只露出一条页面底色。
+        let bottomInset = insets.bottom + 84
+        return Group {
+            switch tab {
+            case .bookshelf:
+                bookshelfPageContent(screenSize: screenSize, topInset: topInset, bottomInset: bottomInset, scrollHeader: scrollHeader)
+            case .discover:
+                discoverPageContent(bottomInset: bottomInset, topInset: topInset, scrollHeader: scrollHeader)
+            case .stats:
+                statsPageContent(bottomInset: bottomInset, topInset: topInset, scrollHeader: scrollHeader)
+            }
+        }
+        .background(HomeHeaderAppearanceKind.active.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
+        .modifier(InkDrawerPushEffect(progress: drawerProgress))
+        .offset(x: drawerOffset)
+        .contentShape(Rectangle())
+        .modifier(drawerGesture(menuWidth: menuWidth))
+        // 必须在 InkDrawerPushEffect 的 clipShape 之外忽略底部安全区：
+        // 否则页面父级仍按标签栏上方裁切，ScrollView 内容穿不到悬浮标签栏后面。
+        .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    /// 旧布局（iOS < 26）或原生书架编辑态：保留统一头部与多页切换容器。
+    private func legacyHomePage(tab: HomeMode?, page: HomeMode, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets, drawerProgress: CGFloat) -> some View {
+        let immersiveHeader = tab != nil && !isBookshelfEditing
+        let pageTopInset: CGFloat = immersiveHeader ? insets.top : 0
+        let scrollHeader: AnyView? = immersiveHeader ? AnyView(dockHeaderContent(for: page, menuWidth: menuWidth)) : nil
+        // 系统标签栏收放时自动更新滚动安全区。仅旧布局和编辑态手动预留底部。
+        let bottomInset: CGFloat = immersiveHeader ? 0 : insets.bottom
+        let pageHeight: CGFloat? = tab == nil ? screenSize.height + insets.bottom : nil
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 if !immersiveHeader {
@@ -1156,226 +1269,131 @@ struct RootView: View {
                 }
 
                 ZStack {
-                    BookshelfHomePane(
-                        viewModel: bookshelfViewModel,
-                        localLibrary: localBookLibrary,
-                        viewportWidth: screenSize.width,
-                        bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
-                        topContentInset: pageTopInset,
-                        displayMode: bookshelfDisplayMode,
-                        selectedShelf: selectedShelf,
-                        customGroups: customGroups,
-                        isEditing: $isBookshelfEditing,
-                        navigationResetRevision: navigationCoordinator.resetRevision,
-                        onOpenDiscover: {
-                            homeMode = .discover
-                        },
-                        onShowPrimaryShelf: {
-                            selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
-                        },
-                        onToast: { appState.showToast($0) },
-                        onToggleDisplayMode: {
-                            bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
-                        },
-                        onCreateGroupAndMoveOnline: { bookID in
-                            quickGroupMoveTarget = .online(bookID)
-                        },
-                        onCreateGroupAndMoveLocal: { bookID in
-                            quickGroupMoveTarget = .local(bookID)
-                        },
-                        detailFactory: { item, opensSourceSwitch, onSourceSwitchCompleted in
-                            makeBookshelfDetailView(
-                                item,
-                                autoPresentSourceSwitch: opensSourceSwitch,
-                                onSourceSwitchCompleted: onSourceSwitchCompleted
-                            )
-                        },
-                        readerFactory: { item, onSourceSwitch in
-                            readerDestination(for: item, onSourceSwitch: onSourceSwitch)
-                        },
-                        opensOutsideNavigation: { item in
-                            presentAudioBookIfNeeded(item)
-                        },
-                        onDelete: { item in
-                            pendingBookshelfDeletion = item
-                        },
-                        onDockScrollDirection: dockScrollCallback,
-                        scrollHeader: scrollHeader
-                    )
-                    .alert(
-                        "从书架删除《\(pendingBookshelfDeletion?.title ?? "")》？",
-                        isPresented: Binding(
-                            get: { pendingBookshelfDeletion != nil },
-                            set: { if !$0 { pendingBookshelfDeletion = nil } }
-                        ),
-                        presenting: pendingBookshelfDeletion
-                    ) { item in
-                        Button("取消", role: .cancel) { pendingBookshelfDeletion = nil }
-                        Button("删除", role: .destructive) {
-                            pendingBookshelfDeletion = nil
-                            Task { await bookshelfViewModel.remove(bookID: item.bookID) }
-                        }
-                    } message: { _ in
-                        Text("阅读进度、书签、自定义封面与简介会一起删除，且无法恢复。")
-                    }
-                    .opacity(homeMode == .bookshelf ? 1 : 0)
-                    .accessibilityHidden(homeMode != .bookshelf)
-                    .allowsHitTesting(homeMode == .bookshelf && drawerOffset < 0.5 && !isDrawerHorizontalDrag)
-
-                    if homeMode == .discover {
-                        DiscoverView(
-                            viewModel: discoverViewModel,
-                            bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
-                            topContentInset: pageTopInset,
-                            onManageSources: { navigationCoordinator.present(.siteManager) },
-                            onOpenSourceSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
-                            onSearch: { query, sourceID in presentSearch(query: query, sourceID: sourceID) },
-                            onSelectBook: { discoverDetailBook = $0 },
-                            onOpenCollectionList: { entry in
-                                navigationCoordinator.push(.discoverCollectionList(entry: entry))
-                            },
-                            onDockScrollDirection: dockScrollCallback,
-                            scrollHeader: scrollHeader
-                        )
+                    if tab == nil || tab == .bookshelf {
+                        bookshelfPageContent(screenSize: screenSize, topInset: pageTopInset, bottomInset: bottomInset, scrollHeader: scrollHeader)
+                            .opacity(page == .bookshelf ? 1 : 0)
+                            .accessibilityHidden(page != .bookshelf)
+                            .allowsHitTesting(page == .bookshelf && drawerOffset < 0.5 && !isDrawerHorizontalDrag)
                     }
 
-                    if homeMode == .stats {
-                        ReadingStatsPage(
-                            viewModel: readingStatsViewModel,
-                            embedsInHome: true,
-                            bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
-                            topContentInset: pageTopInset,
-                            onDockScrollDirection: dockScrollCallback,
-                            scrollHeader: scrollHeader
-                        )
+                    if page == .discover {
+                        discoverPageContent(bottomInset: bottomInset, topInset: pageTopInset, scrollHeader: scrollHeader)
+                    }
+
+                    if page == .stats {
+                        statsPageContent(bottomInset: bottomInset, topInset: pageTopInset, scrollHeader: scrollHeader)
                     }
                 }
             }
             .frame(width: screenSize.width, height: pageHeight)
             .background(HomeHeaderAppearanceKind.active.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
-            .modifier(InkDrawerPushEffect(
-                progress: homeMode == .bookshelf && menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 0
-            ))
-            .offset(x: homeMode == .bookshelf ? drawerOffset : 0)
-
-            // 全新书架界面：底部 Dock 固定在屏幕底部，不跟随抽屉内容位移。
-            // 抽屉展开、多选编辑态下隐藏，避免与原生选择工具栏重叠。
-            if homeDockEnabled, !isBookshelfEditing, drawerOffset < 0.5 {
-                // 停靠位置跟随设置（居左 / 居中 / 居右）；收缩态缩成加号胶囊时同样按该位置停靠。
-                VStack(alignment: dockStackAlignment) {
-                    Spacer(minLength: 0)
-                    HomeDockView(
-                        mode: $homeMode,
-                        showsStats: showHomeReadingStats,
-                        onSearch: { presentSearch() },
-                        importActions: homeImportActions,
-                        shrunk: $dockShrunk,
-                        availableWidth: screenSize.width - 32
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, bottomSafeAreaInset + 6)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    // 不在这里加 accessibilityIdentifier：外层标识会覆盖 HomeDockView 自己的
-                    // "home.dock"，UI 冒烟测试就再也找不到 Dock 容器。
-                    .onChangeCompat(of: homeMode) { _ in
-                        if dockShrunk { dockShrunk = false }
-                    }
-                    .onChangeCompat(of: dockAutoShrink) { enabled in
-                        // 关掉「滚动时自动收缩」时，若当前正缩着，立刻展开。
-                        if !enabled, dockShrunk { dockShrunk = false }
-                    }
-                    .onChangeCompat(of: homeDockEnabled) { enabled in
-                        if !enabled, dockShrunk { dockShrunk = false }
-                    }
-                }
-                .frame(width: screenSize.width, height: pageHeight, alignment: dockFrameAlignment)
-                .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: isBookshelfEditing)
-            }
-
-            if drawerOffset > 0.5, homeMode == .bookshelf {
-                // 参考截图里露出的书架是原色（#FAFAFA），香色抽屉不压暗，只拦截点击用来收起（对标 CWMaskView）。
-                Color.clear
-                    .contentShape(Rectangle())
-                    .ignoresSafeArea()
-                    .offset(x: drawerOffset)
-                    .allowsHitTesting(!isDrawerHorizontalDrag)
-                    .onTapGesture {
-                        closeDrawer(animated: true)
-                    }
-                    .accessibilityLabel("关闭菜单")
-                    .accessibilityAddTraits(.isButton)
-            }
-
-            DrawerSidebar(
-                selectedShelf: selectedShelf,
-                defaultShelfCount: counts.defaultCount,
-                customGroups: customGroups,
-                customShelfCounts: counts.customCounts,
-                revealProgress: menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 1,
-                menuConfiguration: drawerMenuConfiguration,
-                onTapItem: handleDrawerItem,
-                onEditMenu: handleDrawerEdit
-            )
-            .frame(width: menuWidth, height: pageHeight)
-            .offset(x: drawerOffset - menuWidth)
-            .accessibilityHidden(homeMode != .bookshelf || drawerOffset < 0.5)
-            .allowsHitTesting(homeMode == .bookshelf || drawerOffset > 0)
+            .modifier(InkDrawerPushEffect(progress: drawerProgress))
+            .offset(x: drawerOffset)
         }
         .frame(width: screenSize.width, height: pageHeight, alignment: .topLeading)
         .contentShape(Rectangle())
         .modifier(drawerGesture(menuWidth: menuWidth))
-        .ignoresSafeArea(.container, edges: .bottom)
-        .onAppear {
-            syncDrawerState(menuWidth: menuWidth)
-        }
-        .onChangeCompat(of: menuWidth) { updated in
-            syncDrawerState(menuWidth: updated)
-        }
-        .onChangeCompat(of: isDrawerGestureActive) { active in
-            guard !active else { return }
-            // SwiftUI can cancel a drag when a child scroll view takes the touch.
-            // onEnded is then skipped; never leave the menu at a partial offset.
-            Task { @MainActor in
-                await Task.yield()
-                guard !isDrawerGestureActive else { return }
-                drawerAxisDecision = .undecided
-                drawerDragAnchorX = 0
-                guard isDrawerHorizontalDrag else {
-                    BookshelfSwipeGate.isDrawerDragging = false
-                    return
-                }
-                let deltaX = drawerOffset - drawerDragStartOffset
-                settleDrawer(menuWidth: menuWidth, translation: deltaX, predicted: deltaX)
+        .ignoresSafeArea(.container, edges: tab == nil ? .bottom : [])
+    }
+
+    @ViewBuilder
+    private func bookshelfPageContent(screenSize: CGSize, topInset: CGFloat, bottomInset: CGFloat, scrollHeader: AnyView?) -> some View {
+        BookshelfHomePane(
+            viewModel: bookshelfViewModel,
+            localLibrary: localBookLibrary,
+            viewportWidth: screenSize.width,
+            bottomSafeAreaInset: bottomInset,
+            topContentInset: topInset,
+            displayMode: bookshelfDisplayMode,
+            selectedShelf: selectedShelf,
+            customGroups: customGroups,
+            isEditing: $isBookshelfEditing,
+            navigationResetRevision: navigationCoordinator.resetRevision,
+            onOpenDiscover: { homeMode = .discover },
+            onShowPrimaryShelf: { selectedShelfRaw = BookshelfShelfSelection.primary.rawValue },
+            onToast: { appState.showToast($0) },
+            onToggleDisplayMode: {
+                bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
+            },
+            onCreateGroupAndMoveOnline: { quickGroupMoveTarget = .online($0) },
+            onCreateGroupAndMoveLocal: { quickGroupMoveTarget = .local($0) },
+            authorSearchFactory: { author in
+                AnyView(makeAuthorSearchView(author: author))
+            },
+            detailFactory: { item, opensSourceSwitch, onSourceSwitchCompleted in
+                makeBookshelfDetailView(item, autoPresentSourceSwitch: opensSourceSwitch,
+                                       onSourceSwitchCompleted: onSourceSwitchCompleted)
+            },
+            readerFactory: { item, onSourceSwitch in readerDestination(for: item, onSourceSwitch: onSourceSwitch) },
+            opensOutsideNavigation: { presentAudioBookIfNeeded($0) },
+            onDelete: { pendingBookshelfDeletion = $0 },
+            scrollHeader: scrollHeader
+        )
+        .alert(
+            "从书架删除《\(pendingBookshelfDeletion?.title ?? "")》？",
+            isPresented: Binding(
+                get: { pendingBookshelfDeletion != nil },
+                set: { if !$0 { pendingBookshelfDeletion = nil } }
+            ),
+            presenting: pendingBookshelfDeletion
+        ) { item in
+            Button("取消", role: .cancel) { pendingBookshelfDeletion = nil }
+            Button("删除", role: .destructive) {
+                pendingBookshelfDeletion = nil
+                Task { await bookshelfViewModel.remove(bookID: item.bookID) }
             }
+        } message: { _ in
+            Text("阅读进度、书签、自定义封面与简介会一起删除，且无法恢复。")
         }
+    }
+
+    private func discoverPageContent(bottomInset: CGFloat, topInset: CGFloat, scrollHeader: AnyView?) -> some View {
+        DiscoverView(
+            viewModel: discoverViewModel,
+            bottomSafeAreaInset: bottomInset,
+            topContentInset: topInset,
+            onManageSources: { navigationCoordinator.present(.siteManager) },
+            onOpenSourceSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
+            onSearch: { query, sourceID in presentSearch(query: query, sourceID: sourceID) },
+            onSelectBook: { discoverDetailBook = $0 },
+            onOpenCollectionList: { entry in
+                navigationCoordinator.push(.discoverCollectionList(entry: entry))
+            },
+            scrollHeader: scrollHeader
+        )
+    }
+
+    private func statsPageContent(bottomInset: CGFloat, topInset: CGFloat, scrollHeader: AnyView?) -> some View {
+        ReadingStatsPage(
+            viewModel: readingStatsViewModel,
+            embedsInHome: true,
+            bottomSafeAreaInset: bottomInset,
+            topContentInset: topInset,
+            scrollHeader: scrollHeader
+        )
     }
 
     /// 新界面顶栏内容（大标题 + 菜单/搜索按钮），不含背景。
     /// 直接放在三个主页面的滚动内容最上方，随内容一起滚走（参考的悬浮沉浸式），不压内容。
     @ViewBuilder
-    private func dockHeaderContent(menuWidth: CGFloat) -> some View {
+    private func dockHeaderContent(for page: HomeMode, menuWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            switch homeMode {
+            switch page {
             case .bookshelf:
                 HomeDockHeader(title: String(localized: "书架")) {
                     toggleDrawer(menuWidth: menuWidth)
                 }
             case .discover:
                 HomeDockHeader(
-                    title: String(localized: "发现"),
-                    subtitle: nil,
-                    actionIcon: "magnifyingglass",
-                    actionLabel: String(localized: "搜索"),
+                    title: String(localized: "发现"), subtitle: nil,
+                    actionIcon: "magnifyingglass", actionLabel: String(localized: "搜索"),
                     actionIdentifier: "home.dock.header.search"
-                ) {
-                    presentSearch()
-                }
+                ) { presentSearch() }
                 discoverHeaderControls
             case .stats:
                 HomeDockHeader(
                     title: String(localized: "home.mode.stats", defaultValue: "统计"),
-                    subtitle: nil,
-                    actionIcon: nil
+                    subtitle: nil, actionIcon: nil
                 ) {}
             }
         }
@@ -1466,28 +1484,7 @@ struct RootView: View {
     }
 
     private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                if homeMode != .bookshelf {
-                    homeMode = .bookshelf
-                    Task { @MainActor in
-                        await Task.yield()
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } else {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("打开菜单")
-            .accessibilityIdentifier("root.drawer.button")
-            Spacer(minLength: 8)
+        ZStack {
             AppSegmentedControl(
                 options: visibleHomeModes.map { (value: $0, title: $0.title) },
                 selection: $homeMode,
@@ -1498,20 +1495,36 @@ struct RootView: View {
                 providesSelectionFeedback: false
             )
             .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
-            Spacer(minLength: 8)
-            Button { presentSearch() } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+
+            HStack(spacing: metrics.iconSpacing) {
+                Button {
+                    if homeMode != .bookshelf {
+                        homeMode = .bookshelf
+                        Task { @MainActor in
+                            await Task.yield()
+                            toggleDrawer(menuWidth: menuWidth)
+                        }
+                    } else {
+                        toggleDrawer(menuWidth: menuWidth)
+                    }
+                } label: {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 19, weight: .regular))
+                        .foregroundStyle(InkPaper.ink)
+                        .frame(width: metrics.touchTarget, height: metrics.touchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(AppPressableButtonStyle())
+                .accessibilityLabel("打开菜单")
+                .accessibilityIdentifier("root.drawer.button")
+
+                Spacer()
+
+                homeHeaderTrailing(metrics: metrics, tint: InkPaper.ink)
             }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("搜索")
-            .accessibilityIdentifier("root.search.button")
         }
         .frame(minHeight: 50)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, metrics.bookshelfHorizontalPadding)
         .padding(.top, 2)
     }
 
@@ -2290,17 +2303,6 @@ struct RootView: View {
         }
     }
 
-    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
-        #if canImport(UIKit)
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
-            return window.safeAreaInsets
-        }
-        #endif
-        return .zero
-    }
-
     private func handleExternalLayoutPresetImported(
         _ preset: ReaderCustomLayoutPreset,
         applyNow: Bool
@@ -2553,11 +2555,11 @@ struct RootView: View {
 
     private func drawerGesture(menuWidth: CGFloat) -> BookshelfHorizontalDrag {
         BookshelfHorizontalDrag(isActive: $isDrawerGestureActive, canBegin: { velocity in
-            homeMode == .bookshelf && BookshelfDrawerPolicy.classifyDrawerDrag(
+            guard !isBookshelfEditing else { return false }
+            return BookshelfDrawerPolicy.classifyDrawerDrag(
                 drawerOffset: drawerOffset, translation: velocity,
                 isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer) == .horizontal
         }, onChanged: { value in
-                guard homeMode == .bookshelf else { return }
                 if drawerAxisDecision == .undecided {
                     let decision = BookshelfDrawerPolicy.classifyDrawerDrag(
                         drawerOffset: drawerOffset,
@@ -2582,7 +2584,7 @@ struct RootView: View {
                 let anchorX = drawerDragAnchorX
                 drawerAxisDecision = .undecided
                 drawerDragAnchorX = 0
-                guard homeMode == .bookshelf, wasHorizontal else {
+                guard wasHorizontal else {
                     isDrawerHorizontalDrag = false
                     BookshelfSwipeGate.isDrawerDragging = false
                     return
@@ -2605,23 +2607,6 @@ struct RootView: View {
         BookshelfSwipeGate.noteHorizontalDragEnded()
         withAnimation(AppMotion.drawer(reduceMotion: reduceMotion)) { drawerOffset = target }
         drawerDragStartOffset = target
-    }
-
-    /// Discover is a home mode rather than a pushed navigation destination.
-    /// Its edge gesture follows the same route as its existing back button.
-    private var discoverBackGesture: some Gesture {
-        DragGesture(minimumDistance: 20)
-            .onEnded { value in
-                guard homeMode == .discover || homeMode == .stats,
-                      value.translation.width >= 72,
-                      value.translation.width > abs(value.translation.height) * 1.5,
-                      !(homeMode == .discover && discoverViewModel.isSourceSheetPresented),
-                      !container.sourceAuthCoordinator.isPrompting,
-                      !(homeMode == .discover && isDiscoverBackGuarded(trigger: "edgeSwipe")) else { return }
-                withAnimation(AppMotion.navigation(reduceMotion: reduceMotion)) {
-                    homeMode = .bookshelf
-                }
-            }
     }
 
     private func loadDiscoverUITestFixture() async {
@@ -3042,14 +3027,18 @@ struct RootView: View {
         locator: ReaderLocator?
     ) -> some View {
         if let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) {
-            readerDestination(for: item, onSourceSwitch: {
-                if RootNavigationMechanism.usesPathDrivenStack {
-                    // iOS 16.x：阅读器换源详情走根路由值注册，压在阅读器之上。
-                    navigationCoordinator.push(.readerSourceSwitch(item: item))
-                } else {
-                    routedReaderSourceSwitchItem = item
-                }
-            })
+            // 深链 / 小组件 /  Spotlight / 启动续读 / 历史等路由开书同样先走开书前类型识别，
+            // 与书架点击共用一套判定；否则未识别过的聚合源漫画 / 听书会按书源默认落进文字阅读器。
+            ReaderRouteHost(viewModel: bookshelfViewModel, item: item) { resolved in
+                readerDestination(for: resolved, onSourceSwitch: {
+                    if RootNavigationMechanism.usesPathDrivenStack {
+                        // iOS 16.x：阅读器换源详情走根路由值注册，压在阅读器之上。
+                        navigationCoordinator.push(.readerSourceSwitch(item: resolved))
+                    } else {
+                        routedReaderSourceSwitchItem = resolved
+                    }
+                })
+            }
                 .compatibleNestedNavigationDestination(item: $routedReaderSourceSwitchItem) { switching in
                     makeBookshelfDetailView(switching, autoPresentSourceSwitch: true) { prepared in
                         routedReaderSourceSwitchItem = nil
@@ -3061,7 +3050,9 @@ struct RootView: View {
                     }
                 }
         } else if let item = widgetTrialItem, item.bookID == bookID {
-            readerDestination(for: item, isInBookshelf: false)
+            ReaderRouteHost(viewModel: bookshelfViewModel, item: item) { resolved in
+                readerDestination(for: resolved, isInBookshelf: false)
+            }
         } else {
             let chapterURL = locator?.chapterURL ?? ""
             let chapterTitle = locator?.chapterTitle ?? String(localized: "正文")
@@ -3154,7 +3145,8 @@ struct RootView: View {
     }
 
     /// 根视图层面的听书 / 有声书全屏播放页绑定：本地阅读器覆盖期间让出 cover，
-    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）。
+    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）；
+    /// 有声书播放页另在发现详情 sheet 关闭前不呈现（见 AudioPlayerPresentationPolicy）。
     private var readAloudFullPlayerBinding: Binding<Bool> {
         Binding(
             get: { readAloudSession.isFullPlayerPresented && !localReaderPresentation.isActive
@@ -3167,8 +3159,15 @@ struct RootView: View {
 
     private var audioBookFullPlayerBinding: Binding<Bool> {
         Binding(
-            get: { audioBookSession.isFullPlayerPresented && !localReaderPresentation.isActive
-                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            get: {
+                AudioPlayerPresentationPolicy.shouldPresentFullPlayer(
+                    isFullPlayerPresented: audioBookSession.isFullPlayerPresented,
+                    hasDiscoverDetail: discoverDetailBook != nil,
+                    isLocalReaderActive: localReaderPresentation.isActive,
+                    hasHistoryLocalReader: historyLocalReader != nil,
+                    isHistoryLocalOpening: historyLocalOpeningBookID != nil
+                )
+            },
             set: { presented in
                 if !presented { audioBookSession.isFullPlayerPresented = false }
             }
@@ -3531,6 +3530,47 @@ struct StableViewModelHost<Model: ObservableObject, Content: View>: View {
     var body: some View { content(model) }
 }
 
+/// 路由 / 深链 / 小组件 / 启动续读打开在架书时，先等「开书前阅读类型识别」完成再选阅读器，
+/// 与书架点击共用 `BookshelfViewModel.resolveMediaTypeBeforeOpening`；已识别过的书直接渲染，不等。
+private struct ReaderRouteHost<Content: View>: View {
+    @ObservedObject var viewModel: BookshelfViewModel
+    let item: BookshelfItemViewData
+    let content: (BookshelfItemViewData) -> Content
+    @State private var resolvedItem: BookshelfItemViewData?
+
+    init(
+        viewModel: BookshelfViewModel,
+        item: BookshelfItemViewData,
+        @ViewBuilder content: @escaping (BookshelfItemViewData) -> Content
+    ) {
+        self.viewModel = viewModel
+        self.item = item
+        self.content = content
+    }
+
+    var body: some View {
+        let needsResolution = viewModel.needsMediaTypeResolution(for: item)
+        Group {
+            if let resolvedItem, resolvedItem.bookID == item.bookID {
+                content(resolvedItem)
+            } else if needsResolution {
+                Color.clear
+            } else {
+                content(item)
+            }
+        }
+        .task(id: "\(item.bookID)::\(needsResolution)") {
+            guard needsResolution else {
+                if resolvedItem?.bookID == item.bookID { resolvedItem = nil }
+                return
+            }
+            let resolved = await viewModel.resolveMediaTypeBeforeOpening(item)
+            guard !Task.isCancelled else { return }
+            resolvedItem = resolved
+        }
+    }
+}
+
 /// 书架保存的是书源别名；与请求执行路径一样解析出书源（网页兜底地址、Cookie 分区），再打开原生播放页。
 private struct BookshelfVideoReaderView: View {
     let item: BookshelfItemViewData
@@ -3858,7 +3898,7 @@ private enum LegacyTabBarVisibilityRegistry {
     }
 }
 
-private extension UIView {
+extension UIView {
     var nearestTabBarController: UITabBarController? {
         var view: UIView? = self
         while let currentView = view {

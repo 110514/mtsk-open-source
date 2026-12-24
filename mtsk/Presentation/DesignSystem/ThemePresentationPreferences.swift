@@ -1,5 +1,50 @@
 import CoreFoundation
 import Foundation
+import SwiftUI
+
+/// 全应用外观模式：适用于所有自适应日夜的主题（经典、纸墨、灯下、夜阑及自适应导入主题）。
+/// 固定单色导入主题保留其系统状态栏明暗，避免文字不可读。
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system, day, night
+    static let defaultsKey = "app.appearance"
+    static let legacyYelanDefaultsKey = "yelan.appearance"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return String(localized: "跟随系统")
+        case .day: return String(localized: "日间")
+        case .night: return String(localized: "夜间")
+        }
+    }
+    var colorScheme: ColorScheme? {
+        switch self { case .system: return nil; case .day: return .light; case .night: return .dark }
+    }
+    static func stored(_ rawValue: String) -> Self { Self(rawValue: rawValue) ?? .system }
+
+    static func resolvedColorScheme(for theme: AppTheme, rawValue: String) -> ColorScheme? {
+        if let fixed = theme.fixedColorSchemeForSystemChrome {
+            return fixed
+        }
+        return stored(rawValue).colorScheme
+    }
+
+    @discardableResult
+    static func migrateLegacyYelanIfNeeded(
+        resolvedThemePresetID: String,
+        in defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard defaults.object(forKey: legacyYelanDefaultsKey) != nil else { return false }
+        defer { defaults.removeObject(forKey: legacyYelanDefaultsKey) }
+        guard defaults.object(forKey: defaultsKey) == nil,
+              resolvedThemePresetID == AppTheme.yelanID,
+              let legacyRaw = defaults.string(forKey: legacyYelanDefaultsKey),
+              let legacy = Self(rawValue: legacyRaw) else {
+            return false
+        }
+        defaults.set(legacy.rawValue, forKey: defaultsKey)
+        return true
+    }
+}
 
 /// 发现页首屏展示模式。
 enum DiscoverDisplayMode: String, CaseIterable, Sendable, Equatable {

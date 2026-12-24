@@ -365,9 +365,10 @@ enum AppSegmentedStyle: Equatable, Sendable {
     case readerChrome
 }
 
-/// 全 App 统一轻量分段控件：胶囊轨道 + 弹簧滑动滑块。
-/// 不依赖 iOS 26 原生 Liquid Glass 离屏折射，全机型保持满帧且全页面视觉与动效一致；
-/// 自动遵循系统「减弱动态效果」与触觉反馈开关。
+/// 全 App 统一分段控件入口。
+/// 全版本（iOS 15–26+）统一使用系统原生 `Picker(...).pickerStyle(.segmented)`：
+/// iOS 26+ 自动获得原生 Liquid Glass 液态透镜与连续拖动交互，iOS 15–25 沿用系统 `UISegmentedControl`。
+/// 保留 `style`、`height`、`segmentAccessibilityIdentifier`、`providesSelectionFeedback` 参数以兼容既有调用方。
 struct AppSegmentedControl<Value: Hashable>: View {
     let options: [(value: Value, title: String)]
     @Binding var selection: Value
@@ -377,123 +378,16 @@ struct AppSegmentedControl<Value: Hashable>: View {
     var segmentAccessibilityIdentifier: ((Value) -> String)? = nil
     var providesSelectionFeedback = true
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-
-    private static var selectionSpring: Animation {
-        Animation.spring(response: 0.28, dampingFraction: 0.84)
-    }
-
-    private var trackFill: Color {
-        switch style {
-        case .surface:
-            return InkPaper.fill
-        case .readerChrome:
-            return ReadingChromeStyle.onChrome(colorScheme == .dark ? 0.08 : 0.07)
-        }
-    }
-
-    private var thumbFill: Color {
-        switch style {
-        case .surface:
-            return InkPaper.surface
-        case .readerChrome:
-            return colorScheme == .dark ? ReadingChromeStyle.onChrome(0.20) : Color.white.opacity(0.92)
-        }
-    }
-
-    private var thumbRim: Color {
-        switch style {
-        case .surface:
-            return colorScheme == .dark ? Color.white.opacity(0.08) : Color.clear
-        case .readerChrome:
-            return colorScheme == .dark ? ReadingChromeStyle.onChrome(0.12) : Color.black.opacity(0.06)
-        }
-    }
-
-    private func textColor(isSelected: Bool) -> Color {
-        switch style {
-        case .surface:
-            return isSelected ? InkPaper.ink : InkPaper.inkSecondary
-        case .readerChrome:
-            return ReadingChromeStyle.onChrome(isSelected ? 0.96 : 0.58)
-        }
-    }
-
     var body: some View {
-        HStack(spacing: 0) {
+        Picker("", selection: $selection) {
             ForEach(options, id: \.value) { option in
-                segment(option)
+                Text(option.title)
+                    .tag(option.value)
             }
         }
-        .frame(height: height)
-        .background {
-            GeometryReader { proxy in
-                let count = options.count
-                let segmentWidth = count > 0 ? proxy.size.width / CGFloat(count) : 0
-                let selectedIndex = options.firstIndex { $0.value == selection }
-                ZStack(alignment: .topLeading) {
-                    Capsule(style: .continuous).fill(trackFill)
-                    if let selectedIndex {
-                        Capsule(style: .continuous)
-                            .fill(thumbFill)
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(thumbRim, lineWidth: 0.5)
-                            )
-                            .shadow(
-                                color: colorScheme == .light ? .black.opacity(0.10) : .clear,
-                                radius: 5, x: 0, y: 2
-                            )
-                            .shadow(
-                                color: colorScheme == .light ? .black.opacity(0.05) : .clear,
-                                radius: 1, x: 0, y: 0.5
-                            )
-                            .frame(width: max(0, segmentWidth - 6), height: max(0, proxy.size.height - 6))
-                            .offset(x: segmentWidth * CGFloat(selectedIndex) + 3, y: 3)
-                            .animation(reduceMotion ? nil : Self.selectionSpring, value: selectedIndex)
-                    }
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
+        .pickerStyle(.segmented)
+        .labelsHidden()
         .optionalAccessibilityIdentifier(accessibilityIdentifier)
-    }
-
-    private func segment(_ option: (value: Value, title: String)) -> some View {
-        let isSelected = option.value == selection
-        let fontSize: CGFloat = height <= 32 ? 13 : (style == .readerChrome ? 13.5 : 14)
-        return Button {
-            guard !isSelected else { return }
-            if providesSelectionFeedback { AppHaptics.selection() }
-            withAnimation(reduceMotion ? nil : Self.selectionSpring) {
-                selection = option.value
-            }
-        } label: {
-            segmentTitle(option.title, size: fontSize, isSelected: isSelected)
-                .foregroundStyle(textColor(isSelected: isSelected))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel(option.title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .optionalAccessibilityIdentifier(segmentAccessibilityIdentifier?(option.value))
-    }
-
-    @ViewBuilder
-    private func segmentTitle(_ title: String, size: CGFloat, isSelected: Bool) -> some View {
-        switch style {
-        case .surface:
-            Text(title)
-                .appFont(size: size, weight: isSelected ? .semibold : .medium)
-        case .readerChrome:
-            Text(title)
-                .appChromeFont(size: size, weight: isSelected ? .semibold : .regular)
-        }
     }
 }
 
@@ -581,7 +475,10 @@ struct InkDrawerPushEffect: ViewModifier {
                 .overlay(Color.black.opacity(0.12 * progress).allowsHitTesting(false))
                 .clipShape(RoundedRectangle(cornerRadius: 30 * progress, style: .continuous))
                 .shadow(color: .black.opacity(0.28 * progress), radius: 28, x: -6, y: 0)
-                .scaleEffect(scale, anchor: .leading)
+                // 以左上角为锚点：左缘贴住抽屉边，顶缘原地不动，只有右缘和下缘向内收。
+                // 不能用 `.leading`（左中）：纵向以页面中线缩放，抽屉拉开途中整页会向下沉一段
+                // （灯下主题页面透明、山水底固定，下沉最明显）。
+                .scaleEffect(scale, anchor: .topLeading)
         } else {
             content
         }

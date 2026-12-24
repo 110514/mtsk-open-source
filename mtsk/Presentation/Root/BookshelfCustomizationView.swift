@@ -18,8 +18,14 @@ struct BookshelfCustomizationView: View {
             .padding(.vertical, 8)
             .background(ShelfCustomizationTheme.canvas)
             .accessibilityIdentifier("bookshelf.customization.mode")
-            ShelfLayoutEditorView(mode: mode)
-                .id(mode)
+            ShelfLayoutEditorView(mode: mode) { appliedMode in
+                // 应用后书架自动切换到当前编辑的模式，避免回到书架仍是另一种展示方式。
+                switch appliedMode {
+                case .list: displayModeRaw = BookshelfDisplayMode.list.rawValue
+                case .cover: displayModeRaw = BookshelfDisplayMode.cover.rawValue
+                }
+            }
+            .id(mode)
         }
         .background(ShelfCustomizationTheme.canvas.ignoresSafeArea())
         .onAppear {
@@ -34,6 +40,7 @@ struct BookshelfCustomizationView: View {
 /// 编辑器持有独立草稿。两个入口都只在「应用」时写入书架和个人样式。
 private struct ShelfLayoutEditorView: View {
     let mode: ShelfCustomizationMode
+    let onApply: (ShelfCustomizationMode) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var draft = ShelfLayoutLibrary()
@@ -186,19 +193,15 @@ private struct ShelfLayoutEditorView: View {
                 selected: selected, select: select
             )
             ShelfCustomizationHairline()
-            Text("点预览里的字段文字可选中；白框内为当前实际网格，每行 \(draft.current.booksPerRow) 本。")
-                .font(.caption)
-                .foregroundStyle(ShelfCustomizationTheme.secondaryText)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
         }
         .background(ShelfLayoutPreview.backgroundColor)
     }
 
     private func coverPreviewSamples(booksPerRow: Int) -> [ShelfPreviewSample] {
         let order = [sample] + ShelfPreviewSample.allCases.filter { $0 != sample }
-        let count = booksPerRow <= 1 ? 2 : (booksPerRow == 2 ? 4 : 6)
+        // 预览只展示一行，卡片数 = 当前每行书籍量（与真实网格列数一致），整体缩放到固定高度预算内。
+        let count = min(max(booksPerRow, BookshelfRowCustomizationConfiguration.booksPerRowRange.lowerBound),
+                        BookshelfRowCustomizationConfiguration.booksPerRowRange.upperBound)
         return (0..<count).map { order[$0 % order.count] }
     }
 
@@ -361,7 +364,7 @@ private struct ShelfLayoutEditorView: View {
     }
 
     private func styleCard(_ choice: ShelfStyleChoice, active: Bool) -> some View {
-        VStack(spacing: 7) {
+        VStack(spacing: mode == .cover ? 3 : 7) {
             if mode == .cover {
                 ShelfCoverLayoutThumbnail(configuration: choice.configuration)
             } else {
@@ -369,7 +372,7 @@ private struct ShelfLayoutEditorView: View {
             }
             Text(choice.title).font(.subheadline.weight(.medium)).lineLimit(1)
         }
-        .padding(.vertical, 11)
+        .padding(.vertical, mode == .cover ? 7 : 11)
         .padding(.horizontal, mode == .cover ? 4 : 6)
         .frame(maxWidth: .infinity)
         .foregroundStyle(active ? ShelfCustomizationTheme.accent : ShelfCustomizationTheme.text)
@@ -683,6 +686,7 @@ private struct ShelfLayoutEditorView: View {
         draft.saved = store.library.saved
         styleBaseline = draft.current
         AppHaptics.success()
+        onApply(mode)
         dismiss()
     }
 }

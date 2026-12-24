@@ -60,6 +60,64 @@ struct LocalBookDetailSnapshotTests {
         #expect(clearedBook.detailModel.category == "TXT")
     }
 
+    @Test func updateInfoUpdatesTitleAndRejectsBlankTitle() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = makeBook()
+        try JSONEncoder().encode([book]).write(to: root.appendingPathComponent("library.json"))
+
+        let worker = LocalBookLibraryWorker(rootURL: root)
+        let updated = try await worker.updateInfo(
+            id: book.id,
+            title: "  新书名  ",
+            author: "  新作者  ",
+            tags: ["仙侠", "仙侠", " 完结 "],
+            introduction: "手动填写的简介"
+        )
+        let saved = try #require(updated.first)
+        #expect(saved.title == "新书名")
+        #expect(saved.author == "新作者")
+        #expect(saved.tags == ["仙侠", "完结"])
+        #expect(saved.introduction == "手动填写的简介")
+
+        do {
+            _ = try await worker.updateInfo(id: book.id, title: "   ", author: "新作者", tags: nil, introduction: nil)
+            Issue.record("Expected blank title to throw")
+        } catch {
+            #expect(error.localizedDescription.contains("书名不能为空"))
+        }
+
+        let cleared = try await worker.updateInfo(id: book.id, title: "新书名", author: "", tags: nil, introduction: " \n")
+        let clearedBook = try #require(cleared.first)
+        #expect(clearedBook.title == "新书名")
+        #expect(clearedBook.author == "")
+        #expect(clearedBook.tags == nil)
+        #expect(clearedBook.introduction == nil)
+    }
+
+    @Test func infoEditorPreservesUntouchedMultiWordTagsAndAllowsPunctuationEditing() async throws {
+        let original = ["Science Fiction", "科幻"]
+        let initial = original.joined(separator: "、")
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: initial, initialInput: initial, original: original) == original)
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: "\(initial)、悬疑", initialInput: initial, original: original) == ["Science Fiction", "科幻", "悬疑"])
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: "   ", initialInput: initial, original: original) == nil)
+
+        var book = makeBook()
+        book.tags = original
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try JSONEncoder().encode([book]).write(to: root.appendingPathComponent("library.json"))
+
+        let worker = LocalBookLibraryWorker(rootURL: root)
+        let keptTags = LocalBookInfoEditorSheet.resolvedTags(input: initial, initialInput: initial, original: book.tags)
+        let updated = try await worker.updateInfo(id: book.id, title: "仅改书名", author: book.author, tags: keptTags, introduction: book.introduction)
+        let saved = try #require(updated.first)
+        #expect(saved.title == "仅改书名")
+        #expect(saved.tags == ["Science Fiction", "科幻"])
+    }
+
     @Test @MainActor func coverMatchSavesTogetherAndKeepsMissingFields() async throws {
         var book = makeBook()
         book.introduction = "原简介"
@@ -84,6 +142,46 @@ struct LocalBookDetailSnapshotTests {
         #expect(saved.author == "新作者")
         #expect(saved.tags == ["玄幻", "冒险"])
         #expect(saved.introduction == "原简介")
+    }
+
+    @Test func infoCandidatesKeepCoverlessItemsAndPrioritizeIntroductions() {
+        let coverlessWithIntro = SearchBookItem(
+            sourceID: "src-a", sourceName: "书源 A", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://a.example/1",
+            url: nil, cover: nil, desc: "这是一段完整的书源简介。", category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverlessNoIntro = SearchBookItem(
+            sourceID: "src-b", sourceName: "书源 B", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://b.example/1",
+            url: nil, cover: nil, desc: nil, category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverOnly = SearchBookItem(
+            sourceID: "src-c", sourceName: "书源 C", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://c.example/1",
+            url: nil, cover: "https://c.example/cover.jpg", desc: nil, category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverMode = SearchBookCoversUseCase.makeCoverCandidates(
+            from: [coverlessWithIntro, coverlessNoIntro, coverOnly],
+            preferredTitle: "示例小说",
+            preferredAuthor: "张三",
+            includeDifferentAuthor: false,
+            requiresCover: true
+        )
+        #expect(coverMode.map(\.sourceID) == ["src-c"])
+
+        let infoMode = SearchBookCoversUseCase.makeCoverCandidates(
+            from: [coverlessNoIntro, coverlessWithIntro, coverOnly],
+            preferredTitle: "示例小说",
+            preferredAuthor: "张三",
+            includeDifferentAuthor: false,
+            requiresCover: false
+        )
+        #expect(infoMode.count == 3)
+        #expect(infoMode.first?.sourceID == "src-a")
+        #expect(infoMode.first?.rawCoverURL == "")
     }
 
     @Test func introductionSurvivesReloadAndCanBeCleared() async throws {

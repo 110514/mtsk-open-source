@@ -173,7 +173,73 @@ struct LegadoHTTPTTSRule: Codable, Equatable, Sendable {
         if let jsLib, !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             fragments.append(jsLib)
         }
-        return fragments.contains { Self.scriptReferencesRuntimeVoice($0) }
+        if fragments.contains(where: { Self.scriptReferencesRuntimeVoice($0) }) {
+            return true
+        }
+        // Indirect reads: a helper defined in loginUrl/loginCheckJs may
+        // be the only place the runtime `voice` is read, but only when
+        // the synthesis script actually pulls that helper in (e.g.
+        // `eval(source.loginUrl)`). Login scripts run in the login /
+        // response-check flow, not synthesis, so merely mentioning
+        // `voice` there must not mark a fixed rule as switchable.
+        let helpers: [(script: String?, entryPoints: [String])] = [
+            (loginUrl, ["loginUrl", "getLoginJs"]),
+            (loginCheckJs, ["loginCheckJs"])
+        ]
+        for helper in helpers {
+            guard let script = helper.script,
+                  !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  fragments.contains(where: { Self.scriptReferencesAnyIdentifier($0, helper.entryPoints) })
+            else { continue }
+            if Self.scriptReferencesRuntimeVoice(script) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True when `script` mentions any of `names` as an identifier
+    /// outside string literals and comments (property access such as
+    /// `source.loginUrl` counts; a quoted "loginUrl" does not).
+    private static func scriptReferencesAnyIdentifier(_ script: String, _ names: [String]) -> Bool {
+        let wanted = Set(names)
+        let chars = Array(script)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
+                i += 2
+                while i < chars.count && chars[i] != "\n" && chars[i] != "\r" { i += 1 }
+                continue
+            }
+            if ch == "/" && i + 1 < chars.count && chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i = min(chars.count, i + 2)
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                let quote = ch
+                i += 1
+                while i < chars.count {
+                    if chars[i] == "\\" { i += 2; continue }
+                    if chars[i] == quote { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if isJSIdentifierStart(ch) {
+                let start = i
+                i += 1
+                while i < chars.count && isJSIdentifierPart(chars[i]) { i += 1 }
+                if wanted.contains(String(chars[start..<i])) {
+                    return true
+                }
+                continue
+            }
+            i += 1
+        }
+        return false
     }
 
     private static func extractDynamicScriptFragments(from raw: String) -> [String] {
@@ -707,8 +773,12 @@ struct TTSVoicePackConfig: Codable, Equatable, Sendable {
         self.offlinePack = offlinePack
     }
 
-    /// True when switching `profile.voice` actually changes synthesis output.
-    /// For HTTP TTS rules, the rule template/script must reference the runtime `voice` variable.
+    /// True when switching `profile.voice` actually changes synthesis
+    /// output. For HTTP TTS rules the rule must read the runtime `voice`
+    /// variable (directly, via jsLib, or via a loginUrl/loginCheckJs
+    /// helper the synthesis script actually pulls in); a fixed rule
+    /// that merely declares `availableVoices`
+    /// must not show a picker that changes nothing.
     var supportsVoiceSelection: Bool {
         guard !availableVoices.isEmpty else { return false }
         if let httpRule {

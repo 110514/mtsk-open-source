@@ -333,13 +333,21 @@ enum ConfigTransferService {
             guard let object = defaults.object(forKey: item.key),
                   let value = ConfigTransferValue(rawObject: object),
                   value.kind == item.kind else {
-                if item.key == DiscoverDisplayModePreference.discoverModeStorageKey,
-                   defaults.object(forKey: item.key) == nil,
-                   let legacy = DiscoverDisplayModePreference.legacyBoolValue(in: defaults) {
-                    return ConfigTransferEntry(
-                        switchKey: item.key,
-                        value: .string(legacy ? DiscoverDisplayModePreference.curated.rawValue : DiscoverDisplayModePreference.list.rawValue)
-                    )
+                if defaults.object(forKey: item.key) == nil {
+                    if let legacy = AppSettingLegacyNormalizer.mappings.first(where: { $0.canonicalKey == item.key }),
+                       let rawObject = defaults.object(forKey: legacy.legacyKey),
+                       let val = ConfigTransferValue(rawObject: rawObject),
+                       (legacy.legacyKind == .bool && (val.kind == .bool || val.kind == .string))
+                           || (legacy.legacyKind == .string && val.kind == .string),
+                       let mapped = legacy.mapValue(val.encodedString) {
+                        return ConfigTransferEntry(
+                            switchKey: item.key,
+                            value: .string(mapped)
+                        )
+                    }
+                    if let legacyValue = legacyHomeDockValue(for: item, in: defaults) {
+                        return ConfigTransferEntry(switchKey: item.key, value: legacyValue)
+                    }
                 }
                 return nil
             }
@@ -359,6 +367,57 @@ enum ConfigTransferService {
             return number >= 0
         default:
             return true
+        }
+    }
+
+    /// 旧自绘悬浮导航栏偏好（已由原生标签栏替代）导出时归一成当前键；
+    /// 停靠位置、自动收缩没有新对应项，不导出。
+    private static func legacyHomeDockValue(
+        for item: ConfigTransferSwitch,
+        in defaults: UserDefaults
+    ) -> ConfigTransferValue? {
+        guard defaults.object(forKey: item.key) == nil else { return nil }
+        switch item.key {
+        case HomeDockConfiguration.dockConfigStorageKey:
+            guard item.kind == .string,
+                  let raw = defaults.object(forKey: HomeDockLegacyPreferences.orderKey) as? String,
+                  HomeDockLegacyPreferences.isValidLegacyOrder(raw),
+                  let json = HomeDockLegacyPreferences.configuration(fromLegacyOrder: raw).encodedJSONString() else {
+                return nil
+            }
+            return .string(json)
+        case HomeDockSettings.showsTextKey:
+            guard item.kind == .bool,
+                  let raw = defaults.object(forKey: HomeDockLegacyPreferences.displayModeKey) as? Int,
+                  (0...1).contains(raw) else { return nil }
+            return .bool(HomeDockLegacyPreferences.showsText(fromLegacyDisplayMode: raw))
+        default:
+            return nil
+        }
+    }
+
+    /// 旧 `.mtskconfig` 里的旧自绘导航栏键 → 当前键取值；非法值返回 nil 由调用方拒绝整包。
+    private static func legacyHomeDockTransferValue(
+        for entry: ConfigTransferEntry,
+        canonicalKey: String
+    ) -> ConfigTransferValue? {
+        switch entry.key {
+        case HomeDockLegacyPreferences.orderKey:
+            guard entry.kind == .string,
+                  canonicalKey == HomeDockConfiguration.dockConfigStorageKey,
+                  HomeDockLegacyPreferences.isValidLegacyOrder(entry.value),
+                  let json = HomeDockLegacyPreferences.configuration(fromLegacyOrder: entry.value).encodedJSONString() else {
+                return nil
+            }
+            return .string(json)
+        case HomeDockLegacyPreferences.displayModeKey:
+            guard entry.kind == .int,
+                  canonicalKey == HomeDockSettings.showsTextKey,
+                  let raw = Int(entry.value),
+                  (0...1).contains(raw) else { return nil }
+            return .bool(HomeDockLegacyPreferences.showsText(fromLegacyDisplayMode: raw))
+        default:
+            return nil
         }
     }
 
@@ -382,27 +441,36 @@ enum ConfigTransferService {
         var accepted: [(item: ConfigTransferSwitch, value: ConfigTransferValue)] = []
         var ignored: [String] = []
         var seen = Set<String>()
-        let hasCanonicalDiscoverMode = package.entries.contains {
-            $0.key == DiscoverDisplayModePreference.discoverModeStorageKey
-        }
+        let presentKeys = Set(package.entries.map(\.key))
 
         for entry in package.entries {
-            if entry.key == DiscoverDisplayModePreference.legacyBoolKey {
-                if hasCanonicalDiscoverMode { continue }
-                guard let item = ConfigTransferCatalog.switchesByKey[DiscoverDisplayModePreference.discoverModeStorageKey] else {
+            if let legacy = AppSettingLegacyNormalizer.mapping(forLegacyKey: entry.key) {
+                if presentKeys.contains(legacy.canonicalKey) { continue }
+                guard let item = ConfigTransferCatalog.switchesByKey[legacy.canonicalKey] else {
                     ignored.append(entry.key)
                     continue
                 }
                 guard seen.insert(entry.key).inserted else { continue }
-                guard entry.kind == .bool,
-                      case .bool(let prefersCurated) = entry.decodedValue() else {
+                guard entry.kind.rawValue == legacy.legacyKind.rawValue,
+                      let decoded = entry.decodedValue(),
+                      let mapped = legacy.mapValue(decoded.encodedString) else {
                     throw ConfigTransferError.invalidValue(key: entry.key, title: item.title)
                 }
-                let normalized: ConfigTransferValue = .string(
-                    prefersCurated ? DiscoverDisplayModePreference.curated.rawValue : DiscoverDisplayModePreference.list.rawValue
-                )
                 if seen.insert(item.key).inserted {
-                    accepted.append((item, normalized))
+                    accepted.append((item, .string(mapped)))
+                }
+                continue
+            }
+            if let legacyCanonicalKey = HomeDockLegacyPreferences.canonicalKey(forLegacyTransferKey: entry.key) {
+                if presentKeys.contains(legacyCanonicalKey) { continue }
+                guard seen.insert(entry.key).inserted else { continue }
+                guard let item = ConfigTransferCatalog.switchesByKey[legacyCanonicalKey],
+                      let value = legacyHomeDockTransferValue(for: entry, canonicalKey: legacyCanonicalKey) else {
+                    let title = ConfigTransferCatalog.switchesByKey[legacyCanonicalKey]?.title ?? entry.key
+                    throw ConfigTransferError.invalidValue(key: entry.key, title: title)
+                }
+                if seen.insert(item.key).inserted {
+                    accepted.append((item, value))
                 }
                 continue
             }
@@ -542,14 +610,14 @@ enum ConfigTransferService {
                 continue
             }
             let current = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
-            let isDiscoverMode = entry.item.key == DiscoverDisplayModePreference.discoverModeStorageKey
-            let legacyKey = DiscoverDisplayModePreference.legacyBoolKey
-            let hasLegacy = isDiscoverMode && defaults.object(forKey: legacyKey) != nil
+            let legacyKey = AppSettingLegacyNormalizer.legacyKey(forCanonicalKey: entry.item.key)
+                ?? HomeDockLegacyPreferences.legacyTransferKey(forCanonicalKey: entry.item.key)
+            let hasLegacy = legacyKey.map { defaults.object(forKey: $0) != nil } ?? false
             let currentLegacy = hasLegacy
-                ? defaults.object(forKey: legacyKey).flatMap(ConfigTransferValue.init(rawObject:))
+                ? legacyKey.flatMap { defaults.object(forKey: $0).flatMap(ConfigTransferValue.init(rawObject:)) }
                 : nil
             if current == entry.value {
-                if hasLegacy {
+                if let legacyKey, hasLegacy {
                     if let currentLegacy { undo[legacyKey] = currentLegacy }
                     defaults.removeObject(forKey: legacyKey)
                     written += 1
@@ -560,7 +628,7 @@ enum ConfigTransferService {
             }
             undo[entry.item.key] = current
             entry.value.write(to: defaults, forKey: entry.item.key)
-            if hasLegacy {
+            if let legacyKey, hasLegacy {
                 if let currentLegacy { undo[legacyKey] = currentLegacy }
                 defaults.removeObject(forKey: legacyKey)
             }
@@ -630,8 +698,12 @@ enum ConfigTransferService {
                 changed += 1
             }
         }
-        if defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) != nil {
-            defaults.removeObject(forKey: DiscoverDisplayModePreference.legacyBoolKey)
+        for mapping in AppSettingLegacyNormalizer.mappings where defaults.object(forKey: mapping.legacyKey) != nil {
+            defaults.removeObject(forKey: mapping.legacyKey)
+            changed += 1
+        }
+        for key in HomeDockLegacyPreferences.allKeys where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
             changed += 1
         }
         defaults.synchronize()

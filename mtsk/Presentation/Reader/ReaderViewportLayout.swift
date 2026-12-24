@@ -211,6 +211,18 @@ struct ReaderViewportLayout: Equatable {
         currentWindowSafeAreaInsetsIfAvailable() ?? .zero
     }
 
+    static func mergedSafeAreaInsets(
+        _ viewportInsets: EdgeInsets,
+        windowInsets: UIEdgeInsets = currentWindowSafeAreaInsets()
+    ) -> UIEdgeInsets {
+        UIEdgeInsets(
+            top: max(viewportInsets.top, windowInsets.top),
+            left: max(viewportInsets.leading, windowInsets.left),
+            bottom: max(viewportInsets.bottom, windowInsets.bottom),
+            right: max(viewportInsets.trailing, windowInsets.right)
+        )
+    }
+
     static func currentWindowVerticalSafeAreaIfAvailable() -> BackupVerticalSafeArea? {
         currentWindowSafeAreaInsetsIfAvailable().map {
             BackupVerticalSafeArea(top: $0.top, bottom: $0.bottom)
@@ -310,6 +322,37 @@ struct ReaderViewportLayout: Equatable {
         ).body.height
     }
 
+    /// 相对水平安全区域的页眉/页脚左右边距：正值向内收，负值向外延伸，并在总宽不足时按比例压缩正向边距。
+    static func resolvedHorizontalWidgetInsets(
+        containerWidth: CGFloat,
+        leading: CGFloat,
+        trailing: CGFloat
+    ) -> (leading: CGFloat, trailing: CGFloat) {
+        let minimumWidgetWidth = min(max(0, containerWidth), max(80, min(120, containerWidth * 0.5)))
+        var l = leading.isFinite ? leading : 0
+        var r = trailing.isFinite ? trailing : 0
+        let width = containerWidth - l - r
+        if width < minimumWidgetWidth {
+            let overflow = minimumWidgetWidth - width
+            let positiveSum = max(0, l) + max(0, r)
+            if positiveSum > 0 {
+                let scale = max(0, positiveSum - overflow) / positiveSum
+                if l > 0 { l *= scale }
+                if r > 0 { r *= scale }
+            }
+        }
+        return (l, r)
+    }
+
+    static func resolvedFooterWidth(containerWidth: CGFloat, widgetInsets: ReaderPageWidgetInsets) -> CGFloat {
+        let (widgetLeft, widgetRight) = resolvedHorizontalWidgetInsets(
+            containerWidth: containerWidth,
+            leading: widgetInsets.left,
+            trailing: widgetInsets.right
+        )
+        return max(0, containerWidth - widgetLeft - widgetRight)
+    }
+
     init(bounds: CGRect, safeAreaInsets: UIEdgeInsets, horizontalPadding: CGFloat,
          topMargin: CGFloat, bottomMargin: CGFloat, widgetInsets: ReaderPageWidgetInsets,
          visibility: ReaderPageInfoVisibility, allowsDoubleColumn: Bool, fontSize: CGFloat,
@@ -322,31 +365,17 @@ struct ReaderViewportLayout: Equatable {
         let titleTop = Self.resolvedTitleTop(widgetInsets.titleTop, safeAreaTop: safeAreaInsets.top)
         let footerBottom = Self.resolvedFooterBottom(widgetInsets.bottom, safeAreaBottom: safeAreaInsets.bottom)
 
-        // 左右边距以 0 为基准：正值向内收，负值向屏幕外延伸（由页面边界裁剪）。
-        // 仍保护最小可用宽度：仅在总宽度不足时按比例压缩正向边距，负值保持原值。
-        let minimumWidgetWidth = min(max(0, bounds.width), max(80, min(120, bounds.width * 0.5)))
-        func resolvedHorizontalInsets(leading: CGFloat, trailing: CGFloat) -> (leading: CGFloat, trailing: CGFloat) {
-            var l = leading.isFinite ? leading : 0
-            var r = trailing.isFinite ? trailing : 0
-            let width = bounds.width - l - r
-            if width < minimumWidgetWidth {
-                let overflow = minimumWidgetWidth - width
-                let positiveSum = max(0, l) + max(0, r)
-                if positiveSum > 0 {
-                    let scale = max(0, positiveSum - overflow) / positiveSum
-                    if l > 0 { l *= scale }
-                    if r > 0 { r *= scale }
-                }
-            }
-            return (l, r)
-        }
-        let (widgetLeft, widgetRight) = resolvedHorizontalInsets(
-            leading: widgetInsets.left, trailing: widgetInsets.right
+        let (widgetLeft, widgetRight) = Self.resolvedHorizontalWidgetInsets(
+            containerWidth: bounds.width,
+            leading: widgetInsets.left,
+            trailing: widgetInsets.right
         )
         let footerWidth = max(0, bounds.width - widgetLeft - widgetRight)
 
-        let (titleLeft, titleRight) = resolvedHorizontalInsets(
-            leading: widgetInsets.titleLeft, trailing: widgetInsets.titleRight
+        let (titleLeft, titleRight) = Self.resolvedHorizontalWidgetInsets(
+            containerWidth: bounds.width,
+            leading: widgetInsets.titleLeft,
+            trailing: widgetInsets.titleRight
         )
         let titleWidth = max(0, bounds.width - titleLeft - titleRight)
 

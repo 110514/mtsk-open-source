@@ -128,7 +128,7 @@ public struct ReaderSwipeActionContext: Equatable, Sendable {
     public var isBookmarked: Bool
     public var isDarkMode: Bool
     public var isMenuVisible: Bool
-    /// 松手执行「朗读/听书」会直接暂停当前朗读时为 true（如本地阅读器正在朗读本书）。
+    /// 松手执行「朗读/听书」会直接暂停当前朗读时为 true。
     public var willPauseReadAloud: Bool
     /// 当前本书处于朗读会话中（如在线阅读器松手将打开听书面板）。
     public var isReadAloudActive: Bool

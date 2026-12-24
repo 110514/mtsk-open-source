@@ -98,6 +98,7 @@ struct AppSettingDescriptor: Sendable {
 enum AppSettingRegistry {
     private static let discoverModes: Set<String> = ["followTheme", "list", "curated"]
     private static let resumeCardModes: Set<String> = ["followTheme", "show", "hide"]
+    private static let appearanceModes: Set<String> = ["system", "day", "night"]
 
     static let all: [AppSettingDescriptor] = [
         // 当前排版（currentLayout）
@@ -179,7 +180,7 @@ enum AppSettingRegistry {
         // 外观与漫画设置（comicAndAppearanceSettings）
         .init("app.skin", .string, owner: .comicAndAppearanceSettings),
         .init("drawer.menu.configuration.v1", .string, owner: .comicAndAppearanceSettings),
-        .init("yelan.appearance", .string, owner: .comicAndAppearanceSettings),
+        .init("app.appearance", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(appearanceModes)),
         .init("app.haptics.enabled", .bool, owner: .comicAndAppearanceSettings),
         .init("cr_pageType", .string, owner: .comicAndAppearanceSettings),
         .init("comic_prefetchingEnabled", .bool, owner: .comicAndAppearanceSettings),
@@ -359,16 +360,56 @@ enum BackupPreferenceCodec {
     }
 }
 
-/// 跨渠道共用的旧设置键归一（目前为 `discover.prefersCurated` → `discover.displayMode`）。
+/// 跨渠道共用的旧设置键归一（`discover.prefersCurated` → `discover.displayMode`，`yelan.appearance` → `app.appearance`）。
 enum AppSettingLegacyNormalizer {
+    struct Mapping: Sendable {
+        let legacyKey: String
+        let canonicalKey: String
+        let legacyKind: BackupSettingKind
+        let mapValue: @Sendable (String) -> String?
+    }
+
     static let legacyDiscoverCuratedKey = "discover.prefersCurated"
     static let canonicalDiscoverModeKey = "discover.displayMode"
+    static let legacyYelanAppearanceKey = "yelan.appearance"
+    static let canonicalAppAppearanceKey = "app.appearance"
+
+    static let mappings: [Mapping] = [
+        Mapping(
+            legacyKey: legacyDiscoverCuratedKey,
+            canonicalKey: canonicalDiscoverModeKey,
+            legacyKind: .bool,
+            mapValue: discoverModeValue(fromLegacyRaw:)
+        ),
+        Mapping(
+            legacyKey: legacyYelanAppearanceKey,
+            canonicalKey: canonicalAppAppearanceKey,
+            legacyKind: .string,
+            mapValue: appearanceModeValue(from:)
+        )
+    ]
+
+    static func mapping(forLegacyKey key: String) -> Mapping? {
+        mappings.first { $0.legacyKey == key }
+    }
+
+    static func legacyKey(forCanonicalKey key: String) -> String? {
+        mappings.first { $0.canonicalKey == key }?.legacyKey
+    }
 
     /// 规范化旧布尔偏好；无法识别时返回 `nil`。
     static func discoverModeValue(fromLegacyRaw raw: String) -> String? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "true", "1", "yes": return "curated"
         case "false", "0", "no": return "list"
+        default: return nil
+        }
+    }
+
+    /// 严格校验外观模式枚举（`system` / `day` / `night`）；不裁剪空白，非法值返回 `nil`。
+    static func appearanceModeValue(from raw: String) -> String? {
+        switch raw {
+        case "system", "day", "night": return raw
         default: return nil
         }
     }

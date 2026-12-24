@@ -1789,6 +1789,14 @@ final class CookieManager: @unchecked Sendable {
 
     // MARK: - Persistence
 
+    /// 仅在旧版 UserDefaults 迁移键确实存在时才删除。
+    /// `UserDefaults.removeObject(forKey:)` 即使键不存在也会广播 `UserDefaults.didChangeNotification`，
+    /// 在 `cookiePersistenceQueue` 上频繁触发会唤醒主线程观察者，并带来跨队列互等风险。
+    private func removeLegacyUserDefaultsValueIfPresent(forKey key: String) {
+        guard userDefaults.object(forKey: key) != nil else { return }
+        userDefaults.removeObject(forKey: key)
+    }
+
     private static let storageKey = "mtsk.cookie.store"
     private static let opaqueCookiesStorageKey = "mtsk.opaque.cookie.store"
     private static let loginHeadersStorageKey = "mtsk.login.headers"
@@ -1872,7 +1880,7 @@ final class CookieManager: @unchecked Sendable {
                 }
                 return (false, previousLegacyData, previousPartitionData)
             }
-            userDefaults.removeObject(forKey: Self.storageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.storageKey)
             persistedLegacyData = v1Data
         }
 
@@ -1913,7 +1921,7 @@ final class CookieManager: @unchecked Sendable {
                 makeCookiePartitionLocked(key)?.setCookie(cookie)
                 cookieStorage.setCookie(cookie)
             }
-            userDefaults.removeObject(forKey: Self.storageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.storageKey)
             return
         }
 
@@ -1944,7 +1952,7 @@ final class CookieManager: @unchecked Sendable {
             }
         }
         if decodedSecureCookies != nil {
-            userDefaults.removeObject(forKey: Self.storageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.storageKey)
         } else {
             let payload = buildCookiePersistPayloadLocked()
             _ = persistCookiePayload(
@@ -1969,7 +1977,7 @@ final class CookieManager: @unchecked Sendable {
             return false
         }
         if didPersist {
-            userDefaults.removeObject(forKey: Self.opaqueCookiesStorageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.opaqueCookiesStorageKey)
         }
         return didPersist
     }
@@ -1981,7 +1989,7 @@ final class CookieManager: @unchecked Sendable {
         if let data = secureStore.data(for: SensitiveCredentialAccount.opaqueCookies.rawValue),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             opaqueCookies = object
-            userDefaults.removeObject(forKey: Self.opaqueCookiesStorageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.opaqueCookiesStorageKey)
             return
         }
 
@@ -2101,7 +2109,7 @@ final class CookieManager: @unchecked Sendable {
             return false
         }
         if didPersist {
-            userDefaults.removeObject(forKey: legacyKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: legacyKey)
         }
         return didPersist
     }
@@ -2123,7 +2131,7 @@ final class CookieManager: @unchecked Sendable {
     ) -> [String: [String: String]] {
         if let data = secureStore.data(for: account.rawValue),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] {
-            userDefaults.removeObject(forKey: legacyKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: legacyKey)
             return object
         }
 
@@ -2132,7 +2140,7 @@ final class CookieManager: @unchecked Sendable {
             return [:]
         }
         if persistLoginState(object, account: account, legacyKey: legacyKey) {
-            userDefaults.removeObject(forKey: legacyKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: legacyKey)
         }
         return object
     }
@@ -2154,7 +2162,7 @@ final class CookieManager: @unchecked Sendable {
             return [:]
         }
         if persistLoginState(headers, account: .loginHeaders, legacyKey: Self.loginHeadersStorageKey) {
-            userDefaults.removeObject(forKey: Self.loginHeadersStorageKey)
+            removeLegacyUserDefaultsValueIfPresent(forKey: Self.loginHeadersStorageKey)
         }
         return headers
     }
@@ -2225,10 +2233,10 @@ final class CookieManager: @unchecked Sendable {
             self.isAsyncPersistWorkScheduled = false
             self.cookieStateLock.unlock()
         }
-        userDefaults.removeObject(forKey: Self.storageKey)
-        userDefaults.removeObject(forKey: Self.opaqueCookiesStorageKey)
-        userDefaults.removeObject(forKey: Self.loginHeadersStorageKey)
-        userDefaults.removeObject(forKey: Self.loginInfoStorageKey)
+        removeLegacyUserDefaultsValueIfPresent(forKey: Self.storageKey)
+        removeLegacyUserDefaultsValueIfPresent(forKey: Self.opaqueCookiesStorageKey)
+        removeLegacyUserDefaultsValueIfPresent(forKey: Self.loginHeadersStorageKey)
+        removeLegacyUserDefaultsValueIfPresent(forKey: Self.loginInfoStorageKey)
     }
 
     /// Apply cookies from cookie store to a URLRequest

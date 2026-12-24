@@ -8,6 +8,13 @@ enum BookshelfDrawerPolicy {
         return min(max(windowWidth - classicVisibleStrip, 300), 470)
     }
 
+    /// 抽屉拉开进度（0 收起 … 1 全开）：书架页推挤、圆角阴影与抽屉视差共用这一口径。
+    /// 窗口宽度未就绪（`menuWidth == 0`）时返回 0。
+    static func progress(offset: CGFloat, menuWidth: CGFloat) -> CGFloat {
+        guard menuWidth > 0 else { return 0 }
+        return min(max(offset / menuWidth, 0), 1)
+    }
+
     /// 手势方向锁定结果：一旦判定为 `.horizontal` 或 `.vertical`，同一次触摸内不再翻转，
     /// 避免竖向滚动中途手指弧线偏移把抽屉或书籍左滑突然拽出来。
     enum AxisDecision: Equatable {

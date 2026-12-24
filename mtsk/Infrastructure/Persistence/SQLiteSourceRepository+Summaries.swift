@@ -1,11 +1,15 @@
 import Foundation
 
 extension SQLiteSourceRepository {
+    /// 与 `fetchSource(alias:)` 同一套精确优先顺序：同站多源共享 `source_url` 时，
+    /// 不能让另一行的 `list_metadata` 决定当前书的书源默认类型（阅读模式分流会跟着错）。
     func fetchSourceType(alias: String) async throws -> String? {
         let rows = try await database.query("""
             SELECT list_metadata FROM sources
-            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? LIMIT 1;
-            """, bindings: [.text(alias), .text(alias), .text(alias), .text(alias)])
+            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ?
+            ORDER BY CASE WHEN alias = ? THEN 0 WHEN id = ? THEN 1 WHEN book_source_url = ? THEN 2 ELSE 3 END
+            LIMIT 1;
+            """, bindings: Array(repeating: .text(alias), count: 7))
         guard let row = rows.first else { return nil }
         if let metadata = try? JSONDecoder().decode(SourceSummary.Metadata.self,
             from: Data(row.string("list_metadata").utf8)) { return metadata.sourceType }

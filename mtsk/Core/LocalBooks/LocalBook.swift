@@ -25,6 +25,8 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     var navigation: [Chapter]
     var txtChapterPattern: String? = nil
     var txtChapterTitleReplacement: String? = nil
+    var txtEncodingName: String? = nil
+    var txtCatalogVersion: Int? = nil
     let coverPath: String?
     var customCoverPath: String? = nil
     var introduction: String? = nil

@@ -262,7 +262,8 @@ private struct ReaderScreen: View {
     @State private var textNavigation = ReaderTextNavigation()
     /// 阅读统计 PR2：这次打开阅读器对应的计时会话；onAppear 开始，onDisappear 结束，
     /// scenePhase 切后台/回前台只暂停/恢复，不结束整个会话（翻回来接着算同一段阅读）。
-    @State private var readingSessionHandle: ReadingSessionTracker.Handle?
+    @State private var readingSession = ReadingSessionCoordinator(mediaType: .text)
+    @State private var isReaderVisible = false
     @State private var catalogReversed = false
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
@@ -799,11 +800,12 @@ private struct ReaderScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .readerSafeAreaObservation(insets: $viewportSafeAreaInsets, hasMeasured: $hasMeasuredViewport, stabilizesChanges: AppSkinBehavior.active.readerStabilizesSafeArea)
         .sheet(isPresented: $showsBookSearch, onDismiss: { bookSearchInitialQuery = "" }) {
-            ReaderBookSearchSheet(requests: { try await viewModel.completeBookRequests() }, fetch: { request in
-                try await fetchReaderChapter(request).readerDisplayableText
-            }, onSelect: { chapter in
+            ReaderBookSearchSheet(requests: { try await viewModel.completeBookRequests() }, searchChapter: { request, term in
+                let body = try await fetchReaderChapter(request).readerDisplayableText
+                return ReaderBookSearchMatch.make(chapter: request.chapter, in: body, for: term)
+            }, onSelect: { match in
                 showsBookSearch = false
-                jumpFromCatalogOverlay(chapter)
+                jumpFromCatalogOverlay(match.chapter)
             }, initialQuery: bookSearchInitialQuery)
             .id("\(viewModel.bookID)|\(bookSearchInitialQuery)")
             .preferredColorScheme(readerPreferredColorScheme)
@@ -1007,8 +1009,12 @@ private struct ReaderScreen: View {
             await updateConvertedPageWindowCandidates()
         }
         .onDisappear {
-            // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
-            guard typographyEditorSession == nil else { return }
+            // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时暂停计时但不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
+            guard typographyEditorSession == nil else {
+                readingSession.pause()
+                return
+            }
+            isReaderVisible = false
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             exportTask?.cancel()
@@ -1019,10 +1025,7 @@ private struct ReaderScreen: View {
             dismissRecap()
             progressCommitTask?.cancel()
             progressCommitTask = nil
-            if let handle = readingSessionHandle {
-                readingSessionHandle = nil
-                Task { await ReadingSessionTracker.shared.end(handle) }
-            }
+            readingSession.end()
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
             toastTask?.cancel()
@@ -1050,14 +1053,14 @@ private struct ReaderScreen: View {
             viewModel.stopAutoSave()
             brightnessController.deactivate()
             #if canImport(UIKit)
-            UIApplication.shared.isIdleTimerDisabled = false
             UIDevice.current.isBatteryMonitoringEnabled = false
             #endif
         }
         .readerAutoReadLifecycle(
             session: autoReadSession,
             keepScreenOn: keepScreenOn,
-            turnPageType: readerPreferences.turnPageType
+            turnPageType: readerPreferences.turnPageType,
+            isSuspended: typographyEditorSession != nil
         )
         .readerOnChange(of: viewModel.bookID) { newBookID in
             clearChapterCacheBatch()
@@ -1069,14 +1072,8 @@ private struct ReaderScreen: View {
             }
             readAloudTrackedBookID = newBookID
             migrateReadAloudAfterBookChange(from: oldBookID, to: newBookID)
-            // 阅读统计 PR2：同一页面内换到另一本书（非换源），旧书的计时到此为止，新书重新计时。
-            if let handle = readingSessionHandle {
-                readingSessionHandle = nil
-                Task { await ReadingSessionTracker.shared.end(handle) }
-            }
-            readingSessionHandle = ReadingSessionTracker.shared.begin(
-                bookID: newBookID, bookTitle: viewModel.bookTitle, mediaType: .text
-            )
+            // 阅读统计 PR2：同一页面内换到另一本书（非换源），由协调器收尾旧书并按新书就绪状态重新计时。
+            syncOnlineReadingSession()
         }
         .readerOnChange(of: viewModel.currentChapter.id) { _ in
             logReaderEvent("chapterChanged title=\(viewModel.currentChapter.title) index=\(viewModel.chapterIndex)")
@@ -1119,9 +1116,9 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: scenePhase) { phase in
             brightnessController.handleScenePhaseChange(phase)
+            syncOnlineReadingSession(phase: phase)
             if phase == .active {
                 viewModel.resumeAutomaticChapterWork()
-                if let handle = readingSessionHandle { ReadingSessionTracker.shared.resume(handle) }
                 return
             }
             if phase == .background {
@@ -1129,11 +1126,22 @@ private struct ReaderScreen: View {
                 sourceSwitchCancellationMessage = "已暂停换源，请返回后重新选择书源"
                 sourceSwitchTask?.cancel()
             }
-            if let handle = readingSessionHandle { Task { await ReadingSessionTracker.shared.pause(handle) } }
             guard phase == .inactive || phase == .background else { return }
             logReaderEvent("scenePhase=\(phase.readerLogName) flushProgress+pausePrefetch page=\(currentPage + 1)/\(max(totalPages, 1))")
             viewModel.pauseAutomaticChapterWorkForBackground()
             flushVisibleProgressInBackground(reason: "scenePhase")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            readingSession.pause()
+        }
+        .readerOnChange(of: isCurrentContentReadyForReadingSession) { _ in
+            syncOnlineReadingSession()
+        }
+        .readerOnChange(of: blockingIssue != nil) { _ in
+            syncOnlineReadingSession()
+        }
+        .readerOnChange(of: typographyEditorSession != nil) { _ in
+            syncOnlineReadingSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             viewModel.handleChapterCacheMemoryPressure()
@@ -1171,18 +1179,14 @@ private struct ReaderScreen: View {
             ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded()
             didRequestReaderExit = false
             #if canImport(UIKit)
-            UIApplication.shared.isIdleTimerDisabled = keepScreenOn
             UIDevice.current.isBatteryMonitoringEnabled = true
             #endif
             refreshBatteryInfo()
             brightnessController.activate(scenePhase: scenePhase)
             syncBookmarkState()
             viewModel.startAutoSave(intervalSeconds: 30)
-            if readingSessionHandle == nil {
-                readingSessionHandle = ReadingSessionTracker.shared.begin(
-                    bookID: viewModel.bookID, bookTitle: viewModel.bookTitle, mediaType: .text
-                )
-            }
+            isReaderVisible = true
+            syncOnlineReadingSession()
             if readAloudTrackedBookID == nil { readAloudTrackedBookID = viewModel.bookID }
             Task {
                 await ReaderChapterPageCache.shared.removeAllExcept(bookID: viewModel.bookID)
@@ -1670,6 +1674,8 @@ private struct ReaderScreen: View {
             AppHaptics.light()
         }
         didRequestReaderExit = true
+        isReaderVisible = false
+        readingSession.end()
         logReaderEvent("exitRequest reason=\(reason)")
         viewModel.cancelReaderLoads()
         // 与返回按钮完全一致：由当前导航宿主退回本阅读页的调用方。
@@ -1895,7 +1901,10 @@ private struct ReaderScreen: View {
     private var dynamicFooterClearance: CGFloat {
         let safeBottom = readerSafeAreaBottomInset
         let footerBottom = ReaderViewportLayout.resolvedFooterBottom(widgetInsets.bottom, safeAreaBottom: safeBottom)
-        let footerWidth = max(0, windowMetrics.width - widgetInsets.left - widgetInsets.right)
+        let footerWidth = ReaderViewportLayout.resolvedFooterWidth(
+            containerWidth: windowMetrics.width,
+            widgetInsets: widgetInsets
+        )
         let footerHeight = ReaderViewportLayout.resolvedFooterHeight(
             for: pageInfoVisibility,
             availableWidth: footerWidth,
@@ -2055,29 +2064,14 @@ private struct ReaderScreen: View {
             switch renderedPanel {
             case .catalog:
                 ReaderCatalogSwipeDismissContainer(
-                    session: catalogSession,
+                    session: $catalogSession,
+                    isInteractiveDismissing: $isCatalogInteractiveDismissing,
                     isGesturePaused: isCatalogGesturePaused,
                     paperColor: readerBackgroundColor,
-                    onInteractiveDismissActiveChanged: { isCatalogInteractiveDismissing = $0 },
-                    onOpenCompleted: { sessionID, endpoint in
-                        _ = catalogSession.completeOpen(sessionID: sessionID, endpoint: endpoint)
-                    },
-                    onInteractiveDismissBegan: { sessionID in
-                        catalogSession.beginInteractiveDismiss(sessionID: sessionID)
-                    },
-                    onInteractiveDismissCancelled: { sessionID, endpoint in
-                        _ = catalogSession.cancelInteractiveDismiss(sessionID: sessionID, endpoint: endpoint)
-                    },
                     onInteractiveDismissCommit: { _ in
                         commitInteractiveCatalogDismissToReading()
                     },
-                    onExitCompleted: { sessionID, closeToken, endpoint in
-                        completeCatalogExitFromAnimator(
-                            sessionID: sessionID,
-                            closeToken: closeToken,
-                            endpoint: endpoint
-                        )
-                    }
+                    onExitCompleted: completeCatalogExitFromAnimator
                 ) {
                     catalogFullScreenOverlay
                         .environmentObject(container)
@@ -2433,27 +2427,11 @@ private struct ReaderScreen: View {
 
             ReaderSettingsDivider()
 
-            HStack(spacing: 0) {
-                toolbarTextButton("常亮", isSelected: keepScreenOn) {
-                    keepScreenOn.toggle()
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("自动深色", isSelected: autoDarkMode) {
-                    autoDarkMode.toggle()
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("隐藏小横条", isSelected: autoHideHomeIndicator) {
-                    autoHideHomeIndicator.toggle()
-                }
-                if viewModel.catalogNotice != nil {
-                    ReaderSettingsVerticalDivider()
-                    toolbarTextButton("重试目录", isSelected: false) {
-                        Task { _ = await viewModel.reloadCatalog() }
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
+            ReaderMoreQuickToggleRow(
+                preferences: readerPreferences,
+                trailingTitle: viewModel.catalogNotice != nil ? "重试目录" : nil,
+                onTrailingAction: { Task { _ = await viewModel.reloadCatalog() } }
+            )
         }
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
@@ -2607,13 +2585,13 @@ private struct ReaderScreen: View {
     private var readerReviewsToolbarPanel: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                toolbarTextButton("刷新段评", isSelected: false) {
+                ReaderToolbarTextButton(title: "刷新段评", isSelected: false) {
                     viewModel.loadChapterReviews()
                 }
                 ReaderSettingsVerticalDivider()
-                toolbarTextButton("段评来源", isSelected: false) { showsReviewSources = true }
+                ReaderToolbarTextButton(title: "段评来源", isSelected: false) { showsReviewSources = true }
                 ReaderSettingsVerticalDivider()
-                toolbarTextButton("更多", isSelected: false) {
+                ReaderToolbarTextButton(title: "更多", isSelected: false) {
                     openPanel(.tools)
                 }
             }
@@ -2746,10 +2724,6 @@ private struct ReaderScreen: View {
         .accessibilityIdentifier(identifier)
     }
 
-
-    private func toolbarTextButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        ReaderToolbarTextButton(title: title, isSelected: isSelected, action: action)
-    }
 
     private var currentCatalogChapterID: String? {
         CatalogReadingPosition.chapterID(
@@ -5440,7 +5414,6 @@ private struct ReaderScreen: View {
         closeToken: Int,
         endpoint: ReaderCatalogTransitionEndpoint
     ) {
-        isCatalogInteractiveDismissing = false
         if panelState.completeCatalogExit(
             sessionID: sessionID,
             closeToken: closeToken,
@@ -5802,12 +5775,7 @@ private struct ReaderScreen: View {
 
     #if canImport(UIKit)
     private var activeWindowSafeAreaInsets: UIEdgeInsets {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let physical = (scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.flatMap(\.windows).first)?.safeAreaInsets ?? .zero
-        return UIEdgeInsets(top: max(viewportSafeAreaInsets.top, physical.top),
-                            left: max(viewportSafeAreaInsets.leading, physical.left),
-                            bottom: max(viewportSafeAreaInsets.bottom, physical.bottom),
-                            right: max(viewportSafeAreaInsets.trailing, physical.right))
+        ReaderViewportLayout.mergedSafeAreaInsets(viewportSafeAreaInsets)
     }
 
     private static var currentWindowScreen: UIScreen? {
@@ -5921,37 +5889,39 @@ private struct ReaderScreen: View {
         handleReadAloudSpeechPositionChange(readAloudSession.activeSpeechPosition)
     }
 
+    private var isCurrentContentReadyForReadingSession: Bool {
+        viewModel.content.map(isDisplayedContentReady(for:)) == true
+    }
+
+    private func canTrackOnlineReadingSession(phase: ScenePhase? = nil) -> Bool {
+        ReadingSessionPolicy.canTrack(
+            isSceneActive: (phase ?? scenePhase) == .active,
+            isViewVisible: isReaderVisible && typographyEditorSession == nil,
+            isClosing: didRequestReaderExit,
+            hasBlockingError: blockingIssue != nil,
+            hasReadableContent: isCurrentContentReadyForReadingSession
+        )
+    }
+
+    private func syncOnlineReadingSession(phase: ScenePhase? = nil) {
+        readingSession.sync(
+            bookID: viewModel.bookID,
+            bookTitle: viewModel.bookTitle,
+            canTrack: canTrackOnlineReadingSession(phase: phase)
+        )
+    }
+
     /// 自由翻看时的底部胶囊（对标番茄小说的“原进度 | 从本页听”）：
     /// 左边回到正在朗读的位置并继续跟随，右边从当前看到的这一页重新开始听。
     private var returnToSpeechButton: some View {
-        GeometryReader { proxy in
-            // 竖直方向与页脚（时间/电量 ↔ 进度）同一行：页脚中心距屏幕底边
-            // = max(挂件底边距, 安全区 + 4) + 页脚高度的一半，与 ReaderViewportLayout 同一公式，
-            // 这样不同机型（刘海 / Home 键 / iPad）都落在页脚那一行的正中。
-            let safeBottom = proxy.safeAreaInsets.bottom
-            let footerBottom = ReaderViewportLayout.resolvedFooterBottom(widgetInsets.bottom, safeAreaBottom: safeBottom)
-            let footerWidth = max(0, proxy.size.width - widgetInsets.left - widgetInsets.right)
-            let dynamicFooterHeight = ReaderViewportLayout.resolvedFooterHeight(
-                for: pageInfoVisibility,
-                availableWidth: footerWidth,
-                snapshot: pageInfoSnapshot,
-                sampleProgressText: progressDisplayText
-            )
-            let effectiveFooterHeight = dynamicFooterHeight > 0 ? dynamicFooterHeight : ReaderViewportLayout.footerHeight
-            let footerCenterFromBottom = footerBottom + effectiveFooterHeight / 2
-            let capsuleHeight: CGFloat = 32
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                ReaderReturnToSpeechCapsule(
-                    onReturn: returnToReadAloudPosition,
-                    onListenFromHere: listenFromCurrentPage
-                )
-                .padding(.bottom, max(footerCenterFromBottom - capsuleHeight / 2, 2))
-            }
-            .frame(maxWidth: .infinity)
-            .ignoresSafeArea()
-        }
-        .transition(.opacity)
+        ReaderReturnToSpeechCapsule(
+            widgetInsets: widgetInsets,
+            visibility: pageInfoVisibility,
+            snapshot: pageInfoSnapshot,
+            sampleProgressText: progressDisplayText,
+            onReturn: returnToReadAloudPosition,
+            onListenFromHere: listenFromCurrentPage
+        )
     }
 
     /// 听书入口。这本书选过模式和服务且服务仍可用时直接开播（与设置页点「开始朗读」的效果相同：
@@ -6969,41 +6939,30 @@ private struct ReaderCatalogJumpLoadingPage: View {
     }
 
     var body: some View {
-        ZStack {
-            backgroundColor
-                .ignoresSafeArea()
-            ReaderThemeTextureView(theme: theme)
-                .ignoresSafeArea()
-
+        ReaderCatalogJumpSurface(theme: theme, backgroundColor: backgroundColor) {
             switch phase {
             case .loading(let title, let showsChrome), .waitingForFirstFrame(let title, let showsChrome):
                 if showsChrome {
-                    VStack(spacing: AppSpacing.standard) {
-                        ProgressView()
-                            .tint(textColor)
-                        Text("正在加载《\(title)》")
-                            .appChromeFont(size: 14, weight: .medium)
-                            .foregroundStyle(textColor)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                        HStack(spacing: 12) {
-                            if canSwitchSource {
-                                loadingActionButton(
-                                    title: "换源",
-                                    identifier: "reader.catalog.jump.switchSource",
-                                    action: { onAction(.switchSource) }
-                                )
-                            }
-                            loadingActionButton(
-                                title: "取消",
-                                identifier: "reader.catalog.jump.cancel",
-                                action: onCancel
+                    ReaderCatalogJumpWaitingView(
+                        message: "正在加载《\(title)》",
+                        textColor: textColor,
+                        accessibilityIdentifier: "reader.catalog.jump.loading"
+                    ) {
+                        if canSwitchSource {
+                            ReaderCatalogJumpActionButton(
+                                title: "换源",
+                                textColor: textColor,
+                                identifier: "reader.catalog.jump.switchSource",
+                                action: { onAction(.switchSource) }
                             )
                         }
+                        ReaderCatalogJumpActionButton(
+                            title: "取消",
+                            textColor: textColor,
+                            identifier: "reader.catalog.jump.cancel",
+                            action: onCancel
+                        )
                     }
-                    .padding(.horizontal, AppSpacing.large)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("reader.catalog.jump.loading")
                 }
 
             case .failed(let title, let message):
@@ -7024,28 +6983,5 @@ private struct ReaderCatalogJumpLoadingPage: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func loadingActionButton(
-        title: String,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .appChromeFont(size: 13, weight: .medium)
-                .foregroundStyle(textColor)
-                .lineLimit(1)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(textColor.opacity(0.3), lineWidth: 1)
-                )
-                .contentShape(Capsule(style: .continuous))
-        }
-        .buttonStyle(AppPressableButtonStyle())
-        .accessibilityIdentifier(identifier)
     }
 }

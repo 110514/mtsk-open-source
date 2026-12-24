@@ -44,6 +44,17 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
                 XCTFail("Home dock did not render on iOS 26+ (white screen or new home UI regression)")
                 return
             }
+            // 底栏单独出现时首页仍可能是空白页。验证可交互的顶栏、书架及夹具书籍。
+            let shelf = app.scrollViews["bookshelf.scroll"].firstMatch
+            XCTAssertTrue(shelf.waitForExistence(timeout: 10))
+            let menu = app.buttons["root.drawer.button"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            XCTAssertTrue(menu.isHittable, "书架菜单不可点击")
+            let book = shelf.descendants(matching: .any)
+                .matching(NSPredicate(format: "identifier BEGINSWITH 'bookshelf.local.'")).firstMatch
+            XCTAssertTrue(book.waitForExistence(timeout: 15), "首屏没有显示本地测试书")
+            menu.tap()
+            XCTAssertTrue(app.buttons["drawer.editMenu.button"].firstMatch.waitForExistence(timeout: 5))
             return
         }
 
@@ -57,7 +68,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         )
     }
 
-    /// 全新书架界面打开时，底部 Dock 必须渲染出全部入口且不崩溃。
+    /// 全新书架界面打开时，底部 Dock 必须渲染出默认入口且不崩溃（「添加书籍」是候选功能，默认关闭）。
     @MainActor
     func testHomeDockRendersAllTabsWithoutCrash() throws {
         XCTAssertTrue(
@@ -76,20 +87,77 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             return
         }
 
-        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.search", "home.dock.add"] {
+        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.stats", "home.dock.search"] {
             XCTAssertTrue(
-                app.descendants(matching: .any)[identifier].firstMatch.exists,
+                app.buttons[identifier].firstMatch.waitForExistence(timeout: 5),
                 "Missing dock item: \(identifier)"
             )
         }
+        XCTAssertFalse(app.buttons["home.dock.add"].firstMatch.exists, "添加书籍默认应关闭")
     }
 
-    /// Dock 是否已渲染：只认 Dock 容器 `home.dock`（HomeDockView 根节点，
-    /// `.accessibilityElement(children: .contain)` + `accessibilityIdentifier("home.dock")`）。
-    /// 不再回退到入口按钮：iOS 26+ 上容器标识缺失本身就是回归，必须让用例失败并留截图。
+    @MainActor
+    func testNativeDockDragAndSearchReturnToSelectedPage() throws {
+        guard systemSupportsHomeDock else { throw XCTSkip("需要 iOS 26+ 的系统标签栏") }
+        XCTAssertTrue(waitForHomeDock())
+        let shelf = app.buttons["home.dock.bookshelf"].firstMatch
+        let discover = app.buttons["home.dock.discover"].firstMatch
+        let search = app.buttons["home.dock.search"].firstMatch
+        XCTAssertTrue(shelf.waitForExistence(timeout: 5))
+        XCTAssertTrue(discover.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        shelf.press(forDuration: 0.3, thenDragTo: discover)
+        let discoverPage = app.scrollViews["discover.scroll"].firstMatch
+        XCTAssertTrue(discoverPage.waitForExistence(timeout: 8))
+        XCTAssertTrue(discover.isSelected)
+        search.tap()
+        let back = app.buttons["search.back.button"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        back.tap()
+        XCTAssertTrue(discoverPage.waitForExistence(timeout: 8))
+        XCTAssertTrue(discover.isSelected, "搜索返回应保留原标签")
+        shelf.tap()
+        XCTAssertTrue(app.buttons["root.drawer.button"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testNativeDockCustomOrderAndImportKeepBookshelfSelected() throws {
+        guard systemSupportsHomeDock else { throw XCTSkip("需要 iOS 26+ 的系统标签栏") }
+        app.terminate()
+        let items = #"[{"id":"discover","isEnabled":true},{"id":"shelf","isEnabled":true},{"id":"importBooks","isEnabled":true}]"#
+        app.launchArguments += ["-ui.homeDock.items.v2", items, "-home.showReadingStatsTab", "0",
+                                "-ui.homeDock.searchIndependent.v1", "0", "-ui.homeDock.showsText.v1", "0"]
+        app.launchInSimplifiedChinese()
+        XCTAssertTrue(waitForHomeDock())
+        let shelf = app.buttons["home.dock.bookshelf"].firstMatch
+        let discover = app.buttons["home.dock.discover"].firstMatch
+        let add = app.buttons["home.dock.add"].firstMatch
+        let search = app.buttons["home.dock.search"].firstMatch
+        XCTAssertTrue(discover.waitForExistence(timeout: 5))
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["home.dock.stats"].firstMatch.exists)
+        XCTAssertLessThan(discover.frame.midX, shelf.frame.midX)
+        XCTAssertLessThan(shelf.frame.midX, add.frame.midX)
+        XCTAssertLessThan(add.frame.midX, search.frame.midX)
+        XCTAssertTrue(shelf.isSelected)
+        add.tap()
+        XCTAssertTrue(app.buttons["导入书籍或书源"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["WiFi 传书与字体"].firstMatch.exists)
+        // 点菜单外部关闭，检查没有切到空的动作页，也没有自动触发导入。
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+        let menu = app.buttons["root.drawer.button"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        XCTAssertTrue(menu.isHittable)
+        XCTAssertTrue(shelf.isSelected)
+    }
+
+    /// 直接检查系统栏和书架按钮，避免把容器标识当作底栏已渲染的证据。
     @MainActor
     private func waitForHomeDock(timeout: TimeInterval = 25) -> Bool {
-        app.descendants(matching: .any)["home.dock"].firstMatch.waitForExistence(timeout: timeout)
+        let bar = app.tabBars.firstMatch
+        return bar.waitForExistence(timeout: timeout)
+            && bar.buttons["home.dock.bookshelf"].firstMatch.waitForExistence(timeout: 5)
     }
 
     /// 当前系统是否支持新首页（底部 Dock）：与 App 侧 `HomeDockSettings.systemSupportsNewUI` 一致。

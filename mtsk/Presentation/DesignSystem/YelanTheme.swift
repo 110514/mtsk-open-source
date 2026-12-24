@@ -23,24 +23,6 @@ extension AppTheme {
     )
 }
 
-/// 夜阑的明暗：可跟随系统，也可在外观设置中固定日间 / 夜间。
-enum YelanAppearance: String, CaseIterable, Identifiable {
-    case system, day, night
-    static let defaultsKey = "yelan.appearance"
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .system: return String(localized: "跟随系统")
-        case .day: return String(localized: "日间")
-        case .night: return String(localized: "夜间")
-        }
-    }
-    var colorScheme: ColorScheme? {
-        switch self { case .system: return nil; case .day: return .light; case .night: return .dark }
-    }
-    static func stored(_ rawValue: String) -> Self { Self(rawValue: rawValue) ?? .system }
-}
-
 enum YelanStyle {
     /// 朱砂：日夜同色，只用在标签、当前章、进度线、更新红点。
     static let accent = adaptive(0xDB593C, 0xDB593C)

@@ -246,7 +246,7 @@ struct CatalogPageView: View {
                     )
                 }
             }
-            .ignoresSafeArea(edges: isReaderFullscreen ? .bottom : [])
+            .ignoresSafeArea(edges: .bottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

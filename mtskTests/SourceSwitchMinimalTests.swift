@@ -869,4 +869,93 @@ private extension SourceSwitchMinimalTests {
             commitPreparedSourceSwitchUseCase: commitSpy
         )
     }
+
+    func testChapterURLIdentityRetainsRequestOptions() {
+        // Strict identity keeps request-semantic options: same path with
+        // different POST bodies is a different chapter/catalog page.
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}",
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=2\"}"
+        ))
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1.html,{\"type\":\"qdreader\"}",
+            "https://example.com/book/1.html"
+        ))
+        XCTAssertTrue(chapterURLMatches(
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}",
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}"
+        ))
+        // A comma inside the URL itself is not an options suffix.
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1,2.html",
+            "https://example.com/book/1.html"
+        ))
+    }
+
+    func testLegacyProgressFallbackRequiresUnambiguousChapter() {
+        let only = ChapterItem(
+            sourceID: "origin", title: "第一章",
+            url: "https://example.com/book/1.html,{\"type\":\"qdreader\"}", index: 0)
+        let snapshot = ChapterCatalogSnapshot(chapters: [only])
+        // Legacy progress lost the suffix: unambiguous, so it relocates.
+        XCTAssertEqual(
+            snapshot.firstProgressMatch(url: "https://example.com/book/1.html", title: "", includingEmptyURL: false)?.url,
+            only.url
+        )
+        XCTAssertEqual(snapshot.legacyProgressURLMatch("https://example.com/book/1.html")?.url, only.url)
+
+        // Same path distinguished only by POST body: stripped identity is
+        // ambiguous, legacy fallback must not guess.
+        let page1 = ChapterItem(
+            sourceID: "origin", title: "目录一",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=1\"}", index: 0)
+        let page2 = ChapterItem(
+            sourceID: "origin", title: "目录二",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=2\"}", index: 1)
+        let ambiguous = ChapterCatalogSnapshot(chapters: [page1, page2])
+        XCTAssertNil(ambiguous.legacyProgressURLMatch("https://example.com/catalog"))
+        XCTAssertNil(ambiguous.firstProgressMatch(url: "https://example.com/catalog", title: "", includingEmptyURL: false))
+        // Catalog pagination: page=2 on the same path is not a known
+        // chapter just because page=1 was seen.
+        let next = ChapterListPaginationResolver.nextURL(
+            from: [page2.url],
+            currentURL: page1.url,
+            visited: [ChapterListPaginationResolver.visitedKey(for: page1.url)],
+            knownChapterURLs: [normalizedChapterURLMatchText(page1.url)]
+        )
+        XCTAssertEqual(next, page2.url)
+        // Strict progress still matches its own page exactly.
+        XCTAssertEqual(
+            ambiguous.firstProgressMatch(url: page2.url, title: "", includingEmptyURL: false)?.url,
+            page2.url
+        )
+    }
+
+    func testLegacyProgressFallbackRejectsRetainedDifferentOptions() {
+        // Saved progress retains complete options for page=1, but the
+        // refreshed catalog only has the same path with page=2. The
+        // stripped key is unique here, yet this is a different request,
+        // not legacy progress that lost its suffix: no fallback match,
+        // so ReaderStore keeps the current reading position.
+        let page2 = ChapterItem(
+            sourceID: "origin", title: "目录二",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=2\"}", index: 0)
+        let snapshot = ChapterCatalogSnapshot(chapters: [page2])
+        let savedPage1 = "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=1\"}"
+        XCTAssertNil(snapshot.legacyProgressURLMatch(savedPage1))
+        XCTAssertNil(snapshot.firstProgressMatch(url: savedPage1, title: "", includingEmptyURL: false))
+        // Same for a retained type-only suffix that no longer matches.
+        let typed = ChapterItem(
+            sourceID: "origin", title: "第一章",
+            url: "https://example.com/book/1.html,{\"type\":\"other\"}", index: 0)
+        let typedSnapshot = ChapterCatalogSnapshot(chapters: [typed])
+        XCTAssertNil(typedSnapshot.legacyProgressURLMatch(
+            "https://example.com/book/1.html,{\"type\":\"qdreader\"}"))
+        // Progress that really lost the suffix still relocates.
+        XCTAssertEqual(
+            snapshot.legacyProgressURLMatch("https://example.com/catalog")?.url,
+            page2.url
+        )
+    }
+
 }

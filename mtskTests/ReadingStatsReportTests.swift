@@ -620,10 +620,10 @@ extension ReadingStatsReportTests {
         try Data("not-a-pdf".utf8).write(to: corruptPDFURL)
         XCTAssertNil(PDFDocument(url: corruptPDFURL))
 
-        var coordinator = LocalBookReadingSessionCoordinator()
+        var coordinator = ReadingSessionCoordinator(mediaType: .local)
 
         // 1) Corrupt / unreadable PDF stays on loadingError view for 120s -> must record 0s.
-        let corruptCanTrack = LocalBookReadingSessionPolicy.canTrack(
+        let corruptCanTrack = ReadingSessionPolicy.canTrack(
             isSceneActive: true,
             isViewVisible: true,
             isClosing: false,
@@ -656,7 +656,7 @@ extension ReadingStatsReportTests {
         XCTAssertEqual(validDoc.pageCount, 1)
 
         // Initial load starts actively tracking for 90s.
-        let validCanTrack = LocalBookReadingSessionPolicy.canTrack(
+        let validCanTrack = ReadingSessionPolicy.canTrack(
             isSceneActive: true,
             isViewVisible: true,
             isClosing: false,
@@ -677,7 +677,7 @@ extension ReadingStatsReportTests {
         coordinator.sync(
             bookID: "local-book::valid-pdf",
             bookTitle: "正常 PDF",
-            canTrack: LocalBookReadingSessionPolicy.canTrack(
+            canTrack: ReadingSessionPolicy.canTrack(
                 isSceneActive: true,
                 isViewVisible: true,
                 isClosing: false,
@@ -705,5 +705,89 @@ extension ReadingStatsReportTests {
         XCTAssertEqual(booksAfterValid.count, 1)
         XCTAssertEqual(booksAfterValid.first?.bookID, "local-book::valid-pdf")
         XCTAssertEqual(booksAfterValid.first?.seconds, 120)
+    }
+
+    func testReadingSessionCoordinatorOnlineAndComicLifecycle() async throws {
+        let (repository, cleanup) = makeTemporarySQLiteRepository()
+        defer { cleanup() }
+        let calendar = makeTestCalendar()
+        var currentTime = makeDate(year: 2026, month: 12, day: 16, hour: 10, minute: 0, calendar: calendar)
+        let todayKey = ReadingSessionTiming.dayKey(for: currentTime, calendar: calendar)
+
+        let tracker = ReadingSessionTracker(
+            nowProvider: { currentTime },
+            idleThreshold: ReadingSessionTiming.defaultIdleThreshold,
+            tickInterval: 3600,
+            calendar: calendar
+        )
+        tracker.configure(repository: repository)
+
+        // 1) 在线文字：未就绪不计、阻塞/排版/后台暂停、朗读压制去重、换书自动收尾。
+        var online = ReadingSessionCoordinator(mediaType: .text)
+        online.sync(
+            bookID: "online::book-a",
+            bookTitle: "书 A",
+            canTrack: ReadingSessionPolicy.canTrack(isSceneActive: true, isViewVisible: true, hasReadableContent: false),
+            tracker: tracker
+        )
+        currentTime = currentTime.addingTimeInterval(60)
+        await tracker.flushAllRunning()
+        XCTAssertEqual(tracker.sessionCount, 0)
+
+        online.sync(bookID: "online::book-a", bookTitle: "书 A", canTrack: true, tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(50)
+        await tracker.flushAllRunning()
+
+        for canTrack in [
+            ReadingSessionPolicy.canTrack(isSceneActive: true, isViewVisible: true, hasBlockingError: true, hasReadableContent: true),
+            ReadingSessionPolicy.canTrack(isSceneActive: true, isViewVisible: false, hasReadableContent: true),
+            ReadingSessionPolicy.canTrack(isSceneActive: false, isViewVisible: true, hasReadableContent: true),
+        ] {
+            online.sync(bookID: "online::book-a", bookTitle: "书 A", canTrack: canTrack, tracker: tracker)
+            currentTime = currentTime.addingTimeInterval(20)
+            await tracker.flushAllRunning()
+        }
+
+        online.sync(bookID: "online::book-a", bookTitle: "书 A", canTrack: true, tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(40)
+        let speechHandle = tracker.begin(bookID: "online::book-a", bookTitle: "书 A", mediaType: .readAloud)
+        if let textHandle = online.handle {
+            XCTAssertTrue(tracker.isSuppressed(textHandle))
+        }
+        currentTime = currentTime.addingTimeInterval(30)
+        await tracker.flushAllRunning()
+
+        online.pause(tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(20)
+        await tracker.end(speechHandle)
+
+        online.sync(bookID: "online::book-b", bookTitle: "书 B", canTrack: true, tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(25)
+        await online.endAndWait(tracker: tracker)
+
+        // 2) 漫画：换源冻结暂停、空页面立即 end 清零、空白 bookID 不建会话、换书切分。
+        var comic = ReadingSessionCoordinator(mediaType: .comic)
+        comic.sync(bookID: "comic::a", bookTitle: "漫画 A", canTrack: true, tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(40)
+        comic.pause(tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(30)
+        comic.end(tracker: tracker)
+        XCTAssertEqual(tracker.sessionCount, 0)
+
+        comic.sync(bookID: "   ", bookTitle: "空", canTrack: true, tracker: tracker)
+        XCTAssertEqual(tracker.sessionCount, 0)
+        comic.sync(bookID: "comic::b", bookTitle: "漫画 B", canTrack: true, tracker: tracker)
+        currentTime = currentTime.addingTimeInterval(20)
+        await comic.endAndWait(tracker: tracker)
+
+        let dailyTotals = try await repository.fetchDailyTotals(dayKeys: [todayKey])
+        let bookTotals = try await repository.fetchBookTotals(dayKeys: [todayKey], limit: 10)
+        let secondsByBook = Dictionary(uniqueKeysWithValues: bookTotals.map { ($0.bookID, $0.seconds) })
+        // 书 A：50 + 40 (视觉) + 30 + 20 (朗读) = 140；书 B：25；漫画 A：40；漫画 B：20；总计 225。
+        XCTAssertEqual(secondsByBook["online::book-a"], 140)
+        XCTAssertEqual(secondsByBook["online::book-b"], 25)
+        XCTAssertEqual(secondsByBook["comic::a"], 40)
+        XCTAssertEqual(secondsByBook["comic::b"], 20)
+        XCTAssertEqual(dailyTotals[todayKey], 225)
     }
 }

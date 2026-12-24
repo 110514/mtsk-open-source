@@ -592,6 +592,47 @@ final class BackupImportCompatibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testFullBackupNormalizesLegacyYelanAppearanceAndCleansLegacyKey() throws {
+        let legacyValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "yelan.appearance", kind: .string, value: "night")
+        ])
+        XCTAssertEqual(legacyValidated, [
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: "night")
+        ])
+
+        let precedenceValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "yelan.appearance", kind: .string, value: "night"),
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: "day")
+        ])
+        XCTAssertEqual(precedenceValidated, [
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: "day")
+        ])
+
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "yelan.appearance", kind: .string, value: "invalid")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: "invalid")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "yelan.appearance", kind: .string, value: " night ")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: " night ")
+        ]))
+
+        let suite = "LegacyAppearanceBackup.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("day", forKey: "yelan.appearance")
+        _ = try MeViewModel.applyBackupSettings([
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: "night")
+        ], userDefaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: "app.appearance"), "night")
+        XCTAssertNil(defaults.object(forKey: "yelan.appearance"))
+    }
+
+    @MainActor
     func testBackupRoundTripsFollowsSystemReduceMotionAndLegacyDefaultsToTrue() throws {
         let key = ReaderPreferencesStore.followsSystemReduceMotionKey
         let sourceSuite = "BackupReduceMotion.source.\(UUID().uuidString)"

@@ -326,9 +326,8 @@ struct DrawerSidebar: View {
 
     var topSpacerHeight: CGFloat {
         #if canImport(UIKit)
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.flatMap(\.windows).first
-        return (window?.safeAreaInsets.top ?? 20) + AppControlMetrics.homeBarHeight
+        let safeAreaTop = WindowMetrics.currentSafeAreaInsetsIfAvailable?.top ?? 20
+        return safeAreaTop + AppControlMetrics.homeBarHeight
         #else
         return 20 + AppControlMetrics.homeBarHeight
         #endif

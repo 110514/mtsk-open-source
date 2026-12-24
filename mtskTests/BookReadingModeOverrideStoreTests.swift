@@ -580,6 +580,118 @@ final class BookReadingModeOverrideStoreTests: XCTestCase {
             "comic"
         )
     }
+
+    @MainActor
+    func testAliasScriptDeclaredTypeCopiesKnownKindToShelfLookupURLs() throws {
+        let suiteName = "reading-mode-alias-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = BookRuntimeKindStore(
+            defaults: defaults,
+            overrideStore: BookReadingModeOverrideStore(defaults: defaults),
+            confirmedStore: ConfirmedBookContentKindStore(defaults: defaults)
+        )
+        let sourceID = "agg-catalog-comic"
+        let shelfDetailURL = "https://example.com/book/42"
+        let shelfCatalogURL = "https://example.com/catalog/42"
+        let bookID = "\(sourceID)::\(shelfDetailURL)"
+        // 目录脚本把漫画类型记在它自己请求的目录地址与重定向后的详情地址上；
+        // 书架行的详情地址与已缓存目录地址都查不到。
+        store.record(
+            sourceType: "comic",
+            sourceID: sourceID,
+            urls: ["https://catalog.example.com/api/toc?id=42", "https://www.example.com/book/42/"]
+        )
+        XCTAssertNil(store.sourceType(sourceID: sourceID, bookID: bookID, urls: [shelfDetailURL, shelfCatalogURL]))
+
+        // 书架打开前带上详情与目录候选地址探测：命中后应补挂到书架的查询地址上，书架上才认得是漫画。
+        let probeURLs: [String?] = [
+            shelfDetailURL, shelfCatalogURL, "https://catalog.example.com/api/toc?id=42", nil
+        ]
+        XCTAssertEqual(store.aliasScriptDeclaredType(sourceID: sourceID, urls: probeURLs), "comic")
+        XCTAssertEqual(
+            store.sourceType(sourceID: sourceID, bookID: bookID, urls: [shelfDetailURL, shelfCatalogURL]),
+            "comic"
+        )
+
+        // 没有脚本声明时不写入任何东西，也不把手动覆盖写进脚本声明表。
+        XCTAssertNil(store.aliasScriptDeclaredType(sourceID: "other-source", urls: [shelfDetailURL]))
+    }
+
+    func testDeclaresBookTypeCoversCatalogScriptsAndJSSources() throws {
+        let base: [String: Any] = ["bookSourceUrl": "https://example.com", "bookSourceName": "测试源"]
+        func legado(adding extra: [String: Any]) throws -> LegadoBookSource {
+            try LegadoSourceAdapter.decodeLegadoSource(from: base.merging(extra) { _, new in new })
+        }
+
+        // 声明式目录规则直接写 book.type
+        XCTAssertTrue(BookMediaTypeAutoResolver.declaresBookType(in: try legado(adding: [
+            "ruleToc": ["chapterList": "@js: book.type = 64; result"]
+        ])))
+        // 目录前置脚本用 setType 声明类型（规则原文里没有 book.type 字面量）
+        XCTAssertTrue(BookMediaTypeAutoResolver.declaresBookType(in: try legado(adding: [
+            "ruleToc": ["chapterList": "class.toc@li", "preUpdateJs": "book.setType(64)"]
+        ])))
+        // 单文件 JS 源：目录函数里按书设置 book.type
+        XCTAssertTrue(BookMediaTypeAutoResolver.declaresBookType(in: try legado(adding: [
+            "mainJs": "function getChapters(book) { book.type = 64; return [] }"
+        ])))
+        // 普通文字源不命中，不为它发起类型探测请求
+        XCTAssertFalse(BookMediaTypeAutoResolver.declaresBookType(in: try legado(adding: [
+            "ruleToc": ["chapterList": "class.toc@li"]
+        ])))
+    }
+
+    @MainActor
+    func testDeclaredTextIsPersistedOnlyWhenSourceDefaultIsNotText() throws {
+        let suiteName = "reading-mode-declared-text-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = BookRuntimeKindStore(
+            defaults: defaults,
+            overrideStore: BookReadingModeOverrideStore(defaults: defaults),
+            confirmedStore: ConfirmedBookContentKindStore(defaults: defaults)
+        )
+        let sourceID = "comic-default-mixed"
+        let textURL = "https://example.com/book/text-1"
+        let comicURL = "https://example.com/book/comic-2"
+        // 书源默认漫画：按书声明为文字的书必须落表，才能压过书源默认类型
+        store.record(sourceType: "text", sourceID: sourceID, urls: [textURL], sourceDefaultType: "comic")
+        XCTAssertEqual(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [textURL]), "text")
+        XCTAssertEqual(
+            store.resolvedDestinationKind(sourceID: sourceID, urls: [textURL], fallbackSourceType: "comic"),
+            .text
+        )
+        // 补挂别名时复制已存的文字声明，不能按“文字不落表”把它删掉
+        XCTAssertEqual(store.aliasScriptDeclaredType(sourceID: sourceID, urls: [textURL, comicURL]), "text")
+        XCTAssertEqual(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [comicURL]), "text")
+
+        // 书源默认文字时，文字仍不落表（避免文字结果挤占有限记录）
+        let textDefaultURL = "https://example.com/book/text-2"
+        store.record(sourceType: "text", sourceID: "text-default", urls: [textDefaultURL], sourceDefaultType: "text")
+        XCTAssertNil(store.scriptDeclaredSourceType(sourceID: "text-default", urls: [textDefaultURL]))
+
+        // 不带书源默认类型的旧调用保持“文字删除”语义
+        store.record(sourceType: "text", sourceID: sourceID, urls: [textURL])
+        XCTAssertNil(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [textURL]))
+    }
+
+    func testXBSSourceTypeAliasesNormalizeToCanonicalKinds() throws {
+        func sourceType(_ rawType: String) throws -> String {
+            let json = #"{"sourceName":"测试源","sourceUrl":"https://example.com","sourceType":"\#(rawType)"}"#
+            return try XCTUnwrap(XBSSource(rawJSON: json)).sourceType
+        }
+        XCTAssertEqual(try sourceType("2"), "comic")
+        XCTAssertEqual(try sourceType("image"), "comic")
+        XCTAssertEqual(try sourceType("manga"), "comic")
+        XCTAssertEqual(try sourceType("1"), "audio")
+        XCTAssertEqual(try sourceType("tts"), "audio")
+        XCTAssertEqual(try sourceType("4"), "video")
+        XCTAssertEqual(try sourceType("0"), "text")
+        XCTAssertEqual(try sourceType("text"), "text")
+    }
 }
 
 private actor DelayedSourceTypeLookup {

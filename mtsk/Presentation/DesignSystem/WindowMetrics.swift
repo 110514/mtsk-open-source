@@ -62,11 +62,8 @@ struct WindowMetrics: Equatable {
     @MainActor
     static var current: WindowMetrics {
         #if canImport(UIKit)
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let scene = scenes.first(where: { $0.activationState == .foregroundActive })
-            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
-            ?? scenes.first
-        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first,
+        let scene = currentScene
+        if let window = currentWindow(in: scene),
            window.bounds.width > 0, window.bounds.height > 0 {
             return WindowMetrics(size: window.bounds.size)
         }
@@ -79,6 +76,40 @@ struct WindowMetrics: Equatable {
         #endif
         return .fallback
     }
+
+    /// 当前前台场景主窗口的安全区（状态栏、Home Indicator 等）；窗口尚未挂载或 bounds 为空时返回 nil。
+    @MainActor
+    static var currentSafeAreaInsetsIfAvailable: UIEdgeInsets? {
+        #if canImport(UIKit)
+        guard let window = currentWindow(in: currentScene),
+              window.bounds.width > 0, window.bounds.height > 0 else { return nil }
+        return window.safeAreaInsets
+        #else
+        return nil
+        #endif
+    }
+
+    /// 当前前台场景主窗口的安全区；窗口尚未挂载时为 `.zero`。
+    @MainActor
+    static var currentSafeAreaInsets: UIEdgeInsets {
+        currentSafeAreaInsetsIfAvailable ?? .zero
+    }
+
+    #if canImport(UIKit)
+    /// 当前前台场景：优先前台活跃，其次非活跃，最后取任意场景。
+    @MainActor
+    private static var currentScene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+    }
+
+    @MainActor
+    private static func currentWindow(in scene: UIWindowScene?) -> UIWindow? {
+        scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+    }
+    #endif
 }
 
 private struct WindowMetricsKey: EnvironmentKey {

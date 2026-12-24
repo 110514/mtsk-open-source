@@ -41,10 +41,14 @@ final class BookshelfRowCustomizationStore: ObservableObject {
         self.draftKey = draftKey
         self.defaultLibrary = defaultLibrary
         self.library = Self.load(from: defaults, storageKey: storageKey, defaultLibrary: defaultLibrary)
+        // 不能使用 `queue: .main`：后台线程（如 `cookiePersistenceQueue`）写入 UserDefaults 时，
+        // `_CFXNotificationPost` 会用 `-[NSOperation waitUntilFinished]` 同步等待主线程执行该回调；
+        // 若主线程正在同步等待该后台队列，会形成 AB-BA 死锁触发看门狗强杀。
+        // 回调内部已通过 `Task { @MainActor ... }` 切回主执行域刷新状态。
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: defaults,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.reloadFromDefaultsIfNeeded()

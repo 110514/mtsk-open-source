@@ -551,6 +551,29 @@ func chapterURLMatches(_ lhs: String?, _ rhs: String?) -> Bool {
     return !normalizedLHS.isEmpty && normalizedLHS == normalizedRHS
 }
 
+/// True when the URL still carries a Legado options suffix. Legacy
+/// progress that lost its suffix has none; a URL that retains complete
+/// options must only ever match strictly, never via the stripped key.
+func chapterURLHasURLOptions(_ value: String?) -> Bool {
+    guard let raw = trimmedNonEmptyString(value) else { return false }
+    return LegadoURLOptionSplitter.splitRawURLOptions(raw).options != nil
+}
+
+/// Identity with Legado URL options removed. Only for matching legacy
+/// progress that was persisted after the options suffix was stripped;
+/// callers must require an unambiguous (single) candidate, because
+/// same-path chapters distinguished only by request options collapse
+/// to the same key here.
+func legacyStrippedChapterURLMatchText(_ value: String?) -> String {
+    guard let raw = trimmedNonEmptyString(value) else { return "" }
+    return normalizedChapterURLMatchText(LegadoURLOptionSplitter.splitRawURLOptions(raw).url)
+}
+
+/// Strict chapter identity. Legado URL options are part of the identity:
+/// the same path with different options (POST method/body, headers, js…)
+/// can be a different chapter or catalog page, so they must not be dropped
+/// here. Legacy progress stored without the options suffix is handled by
+/// the unambiguous fallback in `ChapterCatalogSnapshot.firstProgressMatch`.
 func normalizedChapterURLMatchText(_ value: String?) -> String {
     guard let trimmed = trimmedNonEmptyString(value) else { return "" }
     guard var components = URLComponents(string: trimmed) else {

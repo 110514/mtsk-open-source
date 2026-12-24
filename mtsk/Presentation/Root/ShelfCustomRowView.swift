@@ -107,6 +107,29 @@ enum ShelfCoverTextMetrics {
         return min(max(itemWidth / referenceWidth, scaleRange.lowerBound), scaleRange.upperBound)
     }
 
+    /// 3 列基准块宽：字段字号、行距与分隔按块宽相对它缩放（0.90×–1.75×），
+    /// 真实书架卡片与编辑器预览共用同一基准。
+    static func referenceWidth(viewportWidth: CGFloat, appearance: ShelfCoverAppearanceKind,
+                               size: DynamicTypeSize) -> CGFloat {
+        BookshelfCoverGridLayout.resolve(
+            viewportWidth: viewportWidth, appearance: appearance,
+            isAccessibilitySize: size.isAccessibilitySize, booksPerRow: 3
+        ).itemWidth
+    }
+
+    /// 自动按 3 列基准取基准块宽的书封文字区排版。
+    @MainActor
+    static func presentation(
+        viewportWidth: CGFloat, appearance: ShelfCoverAppearanceKind, itemWidth: CGFloat,
+        size: DynamicTypeSize, configuration: BookshelfRowCustomizationConfiguration, values: ShelfCustomRowValues
+    ) -> ShelfRowPresentation {
+        presentation(
+            itemWidth: itemWidth,
+            referenceWidth: referenceWidth(viewportWidth: viewportWidth, appearance: appearance, size: size),
+            size: size, configuration: configuration, values: values
+        )
+    }
+
     @MainActor
     static func presentation(
         itemWidth: CGFloat, referenceWidth: CGFloat, size: DynamicTypeSize,

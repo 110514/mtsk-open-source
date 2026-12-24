@@ -575,4 +575,59 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertLessThan(b, 0.2)
     }
     #endif
+
+    func testAppearanceModeAppliesAcrossBuiltinsAndRespectsFixedImportedTheme() throws {
+        for theme in AppTheme.builtins {
+            XCTAssertNil(AppAppearanceMode.resolvedColorScheme(for: theme, rawValue: AppAppearanceMode.system.rawValue), theme.id)
+            XCTAssertEqual(AppAppearanceMode.resolvedColorScheme(for: theme, rawValue: AppAppearanceMode.day.rawValue), .light, theme.id)
+            XCTAssertEqual(AppAppearanceMode.resolvedColorScheme(for: theme, rawValue: AppAppearanceMode.night.rawValue), .dark, theme.id)
+            XCTAssertNil(AppAppearanceMode.resolvedColorScheme(for: theme, rawValue: "invalid"), theme.id)
+        }
+
+        let fixedDarkData = Data(
+            ##"{"schemaVersion":2,"id":"test.fixed-dark","name":"固定暗色","version":"1.0.0","base":"refined","colors":{"inkCanvas":"#121212","inkSurface":"#202020","pageCanvas":"#121212"}}"##.utf8
+        )
+        let fixedDarkTheme = try ThemeManifest.parse(fixedDarkData).theme
+        XCTAssertEqual(AppAppearanceMode.resolvedColorScheme(for: fixedDarkTheme, rawValue: AppAppearanceMode.day.rawValue), .dark)
+        XCTAssertEqual(AppAppearanceMode.resolvedColorScheme(for: fixedDarkTheme, rawValue: AppAppearanceMode.system.rawValue), .dark)
+    }
+
+    func testLegacyYelanAppearanceMigrationAndSkinSwitchPreservation() throws {
+        let suite = "AppAppearanceMigration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previous = AppTheme.current
+        defer {
+            AppTheme.current = previous
+            InkPaperAppearance.apply()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        // 非夜阑主题启动时：一次性清理旧键，不写入全局外观，避免后续切到夜阑再重启时突然生效。
+        defaults.set("night", forKey: AppAppearanceMode.legacyYelanDefaultsKey)
+        XCTAssertFalse(AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: AppTheme.refined.id, in: defaults))
+        XCTAssertNil(defaults.string(forKey: AppAppearanceMode.defaultsKey))
+        XCTAssertNil(defaults.object(forKey: AppAppearanceMode.legacyYelanDefaultsKey))
+        XCTAssertFalse(AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: AppTheme.yelanID, in: defaults))
+        XCTAssertNil(defaults.string(forKey: AppAppearanceMode.defaultsKey))
+
+        // 夜阑主题启动且无新键时：一次性迁移旧键并删除旧键。
+        defaults.set("night", forKey: AppAppearanceMode.legacyYelanDefaultsKey)
+        XCTAssertTrue(AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: AppTheme.yelanID, in: defaults))
+        XCTAssertEqual(defaults.string(forKey: AppAppearanceMode.defaultsKey), AppAppearanceMode.night.rawValue)
+        XCTAssertNil(defaults.object(forKey: AppAppearanceMode.legacyYelanDefaultsKey))
+        XCTAssertFalse(AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: AppTheme.yelanID, in: defaults))
+
+        // 已有新键时：绝不覆盖用户设置，但仍清理残留旧键。
+        defaults.set(AppAppearanceMode.day.rawValue, forKey: AppAppearanceMode.defaultsKey)
+        defaults.set("night", forKey: AppAppearanceMode.legacyYelanDefaultsKey)
+        XCTAssertFalse(AppAppearanceMode.migrateLegacyYelanIfNeeded(resolvedThemePresetID: AppTheme.yelanID, in: defaults))
+        XCTAssertEqual(defaults.string(forKey: AppAppearanceMode.defaultsKey), AppAppearanceMode.day.rawValue)
+        XCTAssertNil(defaults.object(forKey: AppAppearanceMode.legacyYelanDefaultsKey))
+
+        let store = AppSkinStore(defaults: defaults, notifications: NotificationCenter())
+        for theme in AppTheme.builtins {
+            try store.apply(themeID: theme.id)
+            XCTAssertEqual(defaults.string(forKey: AppAppearanceMode.defaultsKey), AppAppearanceMode.day.rawValue, theme.id)
+        }
+    }
 }

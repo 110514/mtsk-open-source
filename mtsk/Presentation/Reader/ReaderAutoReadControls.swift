@@ -74,29 +74,63 @@ struct ReaderAutoReadControls: View {
     }
 }
 
+/// 局部常亮状态记录：保留进入阅读页前的系统常亮值，并在离开时仅当未被其他页面接管修改才恢复。
+struct ReaderIdleTimerState: Equatable {
+    private(set) var previousValue: Bool?
+    private(set) var lastWrittenValue: Bool?
+
+    mutating func apply(keepScreenOn: Bool, isAdvancing: Bool, currentSystemValue: Bool) -> Bool {
+        if previousValue == nil {
+            previousValue = currentSystemValue
+        }
+        let target = ReaderAutoReadSession.shouldDisableIdleTimer(
+            keepScreenOn: keepScreenOn,
+            isAdvancing: isAdvancing
+        )
+        lastWrittenValue = target
+        return target
+    }
+
+    mutating func restoreIfUnchanged(currentSystemValue: Bool) -> Bool? {
+        let previous = previousValue
+        let lastWritten = lastWrittenValue
+        previousValue = nil
+        lastWrittenValue = nil
+        guard let previous, let lastWritten, currentSystemValue == lastWritten else {
+            return nil
+        }
+        return previous
+    }
+}
+
 private struct ReaderAutoReadLifecycleModifier: ViewModifier {
     @ObservedObject var session: ReaderAutoReadSession
     let keepScreenOn: Bool
     let turnPageType: Int
+    let isSuspended: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @State private var idleTimerState = ReaderIdleTimerState()
 
     func body(content: Content) -> some View {
         content
-            .onChangeCompat(of: keepScreenOn) { value in
+            .onAppear {
+                applyIdleTimer()
+            }
+            .onDisappear {
+                guard !isSuspended else { return }
                 #if canImport(UIKit)
-                UIApplication.shared.isIdleTimerDisabled = ReaderAutoReadSession.shouldDisableIdleTimer(
-                    keepScreenOn: value,
-                    isAdvancing: session.phase.isAdvancing
-                )
+                if let restored = idleTimerState.restoreIfUnchanged(
+                    currentSystemValue: UIApplication.shared.isIdleTimerDisabled
+                ) {
+                    UIApplication.shared.isIdleTimerDisabled = restored
+                }
                 #endif
             }
-            .onChangeCompat(of: session.phase.isAdvancing) { advancing in
-                #if canImport(UIKit)
-                UIApplication.shared.isIdleTimerDisabled = ReaderAutoReadSession.shouldDisableIdleTimer(
-                    keepScreenOn: keepScreenOn,
-                    isAdvancing: advancing
-                )
-                #endif
+            .onChangeCompat(of: keepScreenOn) { _ in
+                applyIdleTimer()
+            }
+            .onChangeCompat(of: session.phase.isAdvancing) { _ in
+                applyIdleTimer()
             }
             .onChangeCompat(of: turnPageType) { newType in
                 session.readingModeChanged(to: newType)
@@ -107,21 +141,33 @@ private struct ReaderAutoReadLifecycleModifier: ViewModifier {
                 }
             }
     }
+
+    private func applyIdleTimer() {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = idleTimerState.apply(
+            keepScreenOn: keepScreenOn,
+            isAdvancing: session.phase.isAdvancing,
+            currentSystemValue: UIApplication.shared.isIdleTimerDisabled
+        )
+        #endif
+    }
 }
 
 extension View {
-    /// 统一接线自动阅读共享生命周期（常亮、翻页模式切换、失活暂停）。
-    /// 页面自身的 `onAppear` / `onDisappear` 亮屏恢复与阅读进度保存仍由调用方维护。
+    /// 统一接线自动阅读共享生命周期（常亮及进入前状态恢复、翻页模式切换、失活暂停）。
+    /// `isSuspended` 为 true（例如弹出全屏排版编辑器触发底层 onDisappear）时不恢复常亮。
     func readerAutoReadLifecycle(
         session: ReaderAutoReadSession,
         keepScreenOn: Bool,
-        turnPageType: Int
+        turnPageType: Int,
+        isSuspended: Bool = false
     ) -> some View {
         modifier(
             ReaderAutoReadLifecycleModifier(
                 session: session,
                 keepScreenOn: keepScreenOn,
-                turnPageType: turnPageType
+                turnPageType: turnPageType,
+                isSuspended: isSuspended
             )
         )
     }

@@ -243,8 +243,36 @@ struct BackupLocalBookShelfMetadataRecord: Codable, Equatable, Sendable {
     let introduction: String?
     let txtChapterPattern: String?
     let txtChapterTitleReplacement: String?
+    let txtEncodingName: String?
+    let txtCatalogVersion: Int?
     let fanjianMode: Int?
     let customCoverArchivePath: String?
+
+    init(
+        id: String,
+        title: String,
+        author: String,
+        tags: [String]?,
+        introduction: String?,
+        txtChapterPattern: String?,
+        txtChapterTitleReplacement: String?,
+        txtEncodingName: String? = nil,
+        txtCatalogVersion: Int? = nil,
+        fanjianMode: Int?,
+        customCoverArchivePath: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.author = author
+        self.tags = tags
+        self.introduction = introduction
+        self.txtChapterPattern = txtChapterPattern
+        self.txtChapterTitleReplacement = txtChapterTitleReplacement
+        self.txtEncodingName = txtEncodingName
+        self.txtCatalogVersion = txtCatalogVersion
+        self.fanjianMode = fanjianMode
+        self.customCoverArchivePath = customCoverArchivePath
+    }
 }
 
 struct BackupBookshelfPayload: Codable, Equatable, Sendable {

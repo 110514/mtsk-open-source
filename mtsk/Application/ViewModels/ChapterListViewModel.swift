@@ -298,7 +298,7 @@ final class ChapterListViewModel: ObservableObject {
                 title: detail.displayTitle,
                 author: detail.author,
                 currentSourceID: detail.sourceID,
-                expectedSourceType: sourceType,
+                expectedSourceType: effectiveSourceType,
                 forceRefresh: forceRefresh,
                 onProgress: { [weak self] progress in
                     guard let self, self.sourceSearchID == searchID else { return }
@@ -350,7 +350,7 @@ final class ChapterListViewModel: ObservableObject {
             title: detail.displayTitle,
             author: detail.author,
             currentSourceID: detail.sourceID,
-            expectedSourceType: sourceType,
+            expectedSourceType: effectiveSourceType,
             expectedBookKey: key,
             currentBookKey: { [weak self] in
                 guard let self else { return nil }
@@ -429,7 +429,7 @@ final class ChapterListViewModel: ObservableObject {
                 currentChapterIndex: progress?.locator?.chapterIndex ?? currentChapter?.index,
                 currentOffset: progress?.offset ?? 0.0,
                 precheckContent: false,
-                expectedSourceType: sourceType
+                expectedSourceType: effectiveSourceType
             )
 
             let preparedCatalog = try await ChapterCatalogSnapshot.prepare(chapters: prepared.targetChapters)
