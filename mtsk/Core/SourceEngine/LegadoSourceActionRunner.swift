@@ -113,7 +113,15 @@ enum LegadoContentPostProcessor {
         return output
     }
 
-    static func accessWallKind(in text: String) -> LegadoAccessWallKind? {
+    /// 正文已足够长时，文中出现「登录后 / 付费章节」等词更可能是剧情或作者的话，
+    /// 不是登录/付费墙。真墙面通常只有短提示；低于此长度仍按原规则拦截。
+    static let accessWallLongContentThreshold = 500
+
+    static func accessWallKind(in text: String, readableContent: String? = nil) -> LegadoAccessWallKind? {
+        if let readableContent,
+           readableCharacterCount(in: readableContent) >= accessWallLongContentThreshold {
+            return nil
+        }
         let compact = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
@@ -144,6 +152,19 @@ enum LegadoContentPostProcessor {
             return .payment
         }
         return nil
+    }
+
+    /// 只数读者能看到的字：去掉标签（含图片 data URI 等属性）和空白，
+    /// 避免评论卡的 SVG 数据把短墙面撑成长正文。
+    static func readableCharacterCount(in text: String) -> Int {
+        let withoutTags = text.replacingOccurrences(
+            of: "<[^>]+>",
+            with: "",
+            options: .regularExpression
+        )
+        return withoutTags
+            .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+            .count
     }
 
     private static func replacementEntity(for token: String) -> String? {
@@ -1992,7 +2013,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         requestBuilder: LegadoRequestBuilder
     ) async -> ReaderError? {
         let combined = "\(cleanContent)\n\(rawContent)"
-        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined) else {
+        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined, readableContent: cleanContent) else {
             return nil
         }
         let actionBaseURL = finalURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? finalURL! : inputURL
