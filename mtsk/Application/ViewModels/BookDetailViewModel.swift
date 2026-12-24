@@ -654,6 +654,18 @@ final class BookDetailViewModel: ObservableObject {
         syncLocalBookSnapshot()
     }
 
+    func updateLocalBookInfo(title: String, author: String, tags: [String]?, introduction: String?) async throws {
+        guard let localLibrary, let localBook else { throw LocalBookImportError.invalid("书籍已不存在。") }
+        try await localLibrary.updateInfo(
+            id: localBook.id,
+            title: title,
+            author: author,
+            tags: tags,
+            introduction: introduction
+        )
+        syncLocalBookSnapshot()
+    }
+
     /// 在线书把用户修改的简介保存在书架扩展资料中；清空后记录为空串，不再回退到书源简介。
     func updateOnlineIntroduction(_ text: String) async throws {
         guard !isLocalBook else { throw LocalBookImportError.invalid("当前书籍不是在线书。") }
@@ -667,7 +679,7 @@ final class BookDetailViewModel: ObservableObject {
         bookExtra = updated
     }
 
-    func applyMatchedLocalCover(_ data: Data, from item: SearchBookItem) async throws {
+    func applyMatchedLocalInfo(from item: SearchBookItem, coverData: Data?) async throws {
         let detail: BookDetailModel?
         do {
             let result = try await fetchBookDetailUseCase.execute(
@@ -695,9 +707,13 @@ final class BookDetailViewModel: ObservableObject {
             category: firstNonEmpty([detail?.category, item.category]),
             introduction: firstNonEmpty([detail?.desc, item.desc])
         ) else {
-            throw LocalBookImportError.invalid("未获取到书籍信息，请选择其他封面或关闭「匹配信息」。")
+            throw LocalBookImportError.invalid(
+                coverData == nil
+                    ? "未获取到可用的书名、作者或简介信息，请选择其他结果。"
+                    : "未获取到书籍信息，请选择其他封面或关闭「匹配信息」。"
+            )
         }
-        try await editLocalBook(title: info.title, coverData: data, matchedInfo: info)
+        try await editLocalBook(title: info.title, coverData: coverData, removeCustomCover: false, matchedInfo: info)
     }
 
     private func editLocalBook(title: String?, coverData: Data?, removeCustomCover: Bool = false,
@@ -1457,6 +1473,14 @@ final class BookDetailViewModel: ObservableObject {
                   self.currentSourceID == sourceID,
                   self.currentStoredReadingModeOverride() == expectedMode else {
                 return
+            }
+            // 目录脚本声明的类型可能只记在目录/重定向后的详情地址上：补挂到书籍自己的详情地址，
+            // 加入书架后书架行按详情地址查也能认出漫画/听书/视频。
+            if let detail = self.detail {
+                self.runtimeKindStore.aliasScriptDeclaredType(
+                    sourceID: sourceID,
+                    urls: [detail.chapterListUrl, detail.url, self.item.detailUrl, self.item.url]
+                )
             }
             if resolved != self.currentSourceType {
                 self.currentSourceType = resolved
