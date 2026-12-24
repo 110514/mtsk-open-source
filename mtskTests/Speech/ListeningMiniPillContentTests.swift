@@ -34,9 +34,18 @@ struct ListeningMiniPillContentTests {
         #expect(content.displayChapterLabel == "序章")
     }
 
-    @Test func fallsBackToOrdinalWhenTitleMissing() {
-        #expect(makeContent(chapterTitle: "", chapterOrdinal: 12).displayChapterLabel == "第 12 章")
-        #expect(makeContent(chapterTitle: "  \n ", chapterOrdinal: 12).displayChapterLabel == "第 12 章")
+    @Test func fallsBackToLocalizedOrdinalWhenTitleMissing() {
+        let zh = Locale(identifier: "zh-Hans")
+        let en = Locale(identifier: "en")
+        #expect(makeContent(chapterTitle: "", chapterOrdinal: 12).displayChapterLabel(locale: zh) == "第 12 章")
+        #expect(makeContent(chapterTitle: "  \n ", chapterOrdinal: 12).displayChapterLabel(locale: zh) == "第 12 章")
+        #expect(makeContent(chapterTitle: "", chapterOrdinal: 12).displayChapterLabel(locale: en) == "Chapter 12")
+        #expect(makeContent(chapterTitle: "  \n ", chapterOrdinal: 12).displayChapterLabel(locale: en) == "Chapter 12")
+    }
+
+    @Test func realTitleIgnoresLocale() {
+        let content = makeContent(chapterTitle: "第349章 我找到你的家人了", chapterOrdinal: 354)
+        #expect(content.displayChapterLabel(locale: Locale(identifier: "en")) == "第349章 我找到你的家人了")
     }
 
     @Test func trimsChapterTitleWhitespace() {

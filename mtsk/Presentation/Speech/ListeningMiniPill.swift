@@ -46,8 +46,16 @@ struct ListeningMiniPillContent {
     }
 
     var displayChapterLabel: String {
+        displayChapterLabel(locale: .current)
+    }
+
+    func displayChapterLabel(locale: Locale) -> String {
         let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "第 \(chapterOrdinal) 章" : trimmed
+        guard trimmed.isEmpty else { return trimmed }
+        // 空标题回退走现有本地化格式，英文界面显示 Chapter N，不退回中文。
+        var resource = LocalizedStringResource("第 \(chapterOrdinal) 章")
+        resource.locale = locale
+        return String(localized: resource)
     }
 }
 
