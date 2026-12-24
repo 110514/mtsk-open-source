@@ -46,3 +46,50 @@ struct QueueUnexpectedPauseRecoveryPolicyTests {
         #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
     }
 }
+
+@Suite("TTS queue recovery confirmation")
+struct QueueRecoveryConfirmationPolicyTests {
+
+    private func outcome(
+        isCurrentGeneration: Bool = true,
+        isSameQueueItem: Bool = true,
+        wantsPlayback: Bool = true,
+        isPaused: Bool = true,
+        isWaiting: Bool = false,
+        startPlaybackTime: TimeInterval = 0,
+        currentPlaybackTime: TimeInterval = 0
+    ) -> QueueRecoveryConfirmationOutcome {
+        QueueRecoveryConfirmationPolicy.outcome(
+            isCurrentGeneration: isCurrentGeneration,
+            isSameQueueItem: isSameQueueItem,
+            wantsPlayback: wantsPlayback,
+            isPaused: isPaused,
+            isWaiting: isWaiting,
+            startPlaybackTime: startPlaybackTime,
+            currentPlaybackTime: currentPlaybackTime
+        )
+    }
+
+    @Test func persistentPausedWithoutSecondNotificationSettlesPaused() {
+        #expect(outcome() == .settlePaused)
+        #expect(outcome(currentPlaybackTime: 0.1) == .settlePaused)
+    }
+
+    @Test func userPauseDuringConfirmationDoesNotNotifyAgain() {
+        #expect(outcome(wantsPlayback: false) == .stale)
+    }
+
+    @Test func normalWaitingBufferingIsNotSettled() {
+        #expect(outcome(isPaused: false, isWaiting: true) == .waiting)
+    }
+
+    @Test func progressedPlaybackIsNotSettled() {
+        #expect(outcome(isPaused: false, currentPlaybackTime: 1) == .progressed)
+        #expect(outcome(currentPlaybackTime: 0.5) == .progressed)
+    }
+
+    @Test func staleGenerationOrItemIsIgnored() {
+        #expect(outcome(isCurrentGeneration: false) == .stale)
+        #expect(outcome(isSameQueueItem: false) == .stale)
+    }
+}
