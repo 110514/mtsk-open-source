@@ -249,20 +249,25 @@ struct ReaderContentFilter: Sendable {
             return NSRange(location: start, length: max(0, end - start))
         }
 
-        func strippingPrefix(utf16Length: Int) -> FilteredTextResult {
+        func removing(utf16Range range: NSRange) -> FilteredTextResult {
             let totalLength = text.utf16.count
-            guard utf16Length > 0, utf16Length < totalLength else { return self }
-            let strippedText = (text as NSString).substring(from: utf16Length)
-            let edit = [OffsetEdit(range: NSRange(location: 0, length: utf16Length), replacementLength: 0)]
+            guard range.location >= 0,
+                  range.length > 0,
+                  NSMaxRange(range) <= totalLength,
+                  range.length < totalLength else {
+                return self
+            }
+            let updatedText = (text as NSString).replacingCharacters(in: range, with: "")
+            let edit = [OffsetEdit(range: range, replacementLength: 0)]
             var mappedAnchors = anchors
             if !mappedAnchors.isEmpty {
-                ReaderContentFilter.mapUTF16Offsets(&mappedAnchors, through: edit, resultingLength: strippedText.utf16.count)
-                let maxValidOffset = max(0, strippedText.utf16.count - 1)
+                ReaderContentFilter.mapUTF16Offsets(&mappedAnchors, through: edit, resultingLength: updatedText.utf16.count)
+                let maxValidOffset = max(0, updatedText.utf16.count - 1)
                 for (key, offset) in mappedAnchors {
                     mappedAnchors[key] = min(max(0, offset), maxValidOffset)
                 }
             }
-            var result = FilteredTextResult(text: strippedText, anchors: mappedAnchors)
+            var result = FilteredTextResult(text: updatedText, anchors: mappedAnchors)
             result.edits = edits + [edit]
             return result
         }

@@ -106,6 +106,7 @@ public extension MTSKReadPageViewControllerDelegate {
 public final class MTSKReadPageViewController: UIViewController, UIGestureRecognizerDelegate {
     public weak var delegate: MTSKReadPageViewControllerDelegate?
     var onInlineAction: ((String, String, String, String) -> Void)?
+    var inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     private let titleMediaButton = ReaderInlineMediaButton()
 
     public var pageModel: MTSKPageViewModel? {
@@ -522,6 +523,9 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
             titleMediaButton.media = nil
             textViewL.onInlineAction = nil
             textViewR.onInlineAction = nil
+            textViewL.inlineMediaViewFactory = nil
+            textViewR.inlineMediaViewFactory = nil
+            stopInlineMedia()
             progressLabel.text = nil
             textViewL.attributedString = nil
             textViewR.attributedString = nil
@@ -532,6 +536,11 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         let action: (String) -> Void = { [weak self] script in self?.onInlineAction?(script, model.sourceID, model.chapterURL, model.chapterTitle) }
         textViewL.onInlineAction = action
         textViewR.onInlineAction = action
+        let mediaFactory: (ReaderInlineMediaAttachment, CGRect) -> UIView? = { [weak self] attachment, frame in
+            self?.inlineMediaViewFactory?(attachment, frame, model.chapterURL)
+        }
+        textViewL.inlineMediaViewFactory = mediaFactory
+        textViewR.inlineMediaViewFactory = mediaFactory
         titleMediaButton.media = ReaderInlineMedia.titleAttachment(model.titleMediaSource)
         textViewL.attributedString = model.attributedString
         if isDoubleColumn, let rightText = model.secondaryAttributedString {
@@ -542,6 +551,11 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
         clearSelection()
         applyChromeContent()
+    }
+
+    func stopInlineMedia() {
+        textViewL.stopInlineMedia()
+        textViewR.stopInlineMedia()
     }
 
     /// 按 `pageInfoVisibility` 重建页内标题与页脚。
