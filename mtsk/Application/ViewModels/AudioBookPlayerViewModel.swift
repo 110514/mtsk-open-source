@@ -118,6 +118,8 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private weak var diagnosticLogger: AppLogger?
     private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private let backgroundKeepAlive: BackgroundPlaybackKeepAlive
@@ -159,10 +161,12 @@ final class AudioBookPlayerViewModel: ObservableObject {
         playerItemFactory: ((AVURLAsset) -> AVPlayerItem)? = nil,
         defaults: UserDefaults = .standard,
         playbackOwnership: PlaybackOwnership? = nil,
-        backgroundKeepAlive: BackgroundPlaybackKeepAlive = BackgroundPlaybackKeepAlive()
+        backgroundKeepAlive: BackgroundPlaybackKeepAlive = BackgroundPlaybackKeepAlive(),
+        diagnosticLogger: AppLogger? = nil
     ) {
         // 注入了播放器的（测试）用独立实例，避免并行用例互相让路。
         self.backgroundKeepAlive = backgroundKeepAlive
+        self.diagnosticLogger = diagnosticLogger
         self.playbackOwnership = playbackOwnership
             ?? (playerFactory == nil ? .shared : PlaybackOwnership(notificationCenter: NotificationCenter()))
         self.bookID = bookID
@@ -250,6 +254,10 @@ final class AudioBookPlayerViewModel: ObservableObject {
             NotificationCenter.default.removeObserver(interruptionObserver)
             self.interruptionObserver = nil
         }
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+            self.routeChangeObserver = nil
+        }
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
             self.backgroundObserver = nil
@@ -332,9 +340,11 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 case .began:
                     self.wasPlayingBeforeInterruption = self.wantsPlayback && (self.isPlaying || self.pendingResumeTime != nil || self.isRestoringPosition)
                     self.isInterrupted = true
+                    self.logDiagnostic("audioInterruptionBegan")
                     self.pausePlayback(preservingIntent: true)
                 case .ended:
                     self.isInterrupted = false
+                    self.logDiagnostic("audioInterruptionEnded")
                     let shouldResume = self.wasPlayingBeforeInterruption && self.wantsPlayback
                     self.wasPlayingBeforeInterruption = false
                     if let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt,
@@ -349,6 +359,35 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 }
             }
         }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                  reason == .oldDeviceUnavailable else {
+                return
+            }
+            Task { @MainActor in
+                // 耳机摘下/断连：暂停且不自动外放。路由消失常伴随中断开始，
+                // 但系统未必补发中断结束，清掉标志免得之后耳机续播被挡住。
+                self.isInterrupted = false
+                self.wasPlayingBeforeInterruption = false
+                self.logDiagnostic("audioRouteOldDeviceUnavailable")
+                self.pausePlayback()
+            }
+        }
+    }
+
+    private func logDiagnostic(_ event: String) {
+        diagnosticLogger?.logRuntime(
+            "[audioBook.\(event)] playing=\(isPlaying) wants=\(wantsPlayback) interrupted=\(isInterrupted)",
+            category: "reader",
+            level: .info
+        )
     }
 
     private func setupRemoteCommands() {
@@ -358,6 +397,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         }
         playbackOwnership.registerRemoteCommands(for: playbackClaim) { [weak self] command in
             guard let self else { return }
+            self.logDiagnostic("remoteCommand.\(command)")
             switch command {
             case .play: self.resumePlayback()
             case .pause: self.pausePlayback()
@@ -405,6 +445,14 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     private func resumePlayback() {
         guard !hasLeftPlayer else { return }
+        // 用户明确续播（耳机/锁屏/界面）优先于残留中断标志：路由消失触发的
+        // 中断可能没有结束通知，标志卡住会让续播被 startPlayerPlaybackAutomatically 挡掉。
+        if isInterrupted {
+            isInterrupted = false
+            wasPlayingBeforeInterruption = false
+            logDiagnostic("resumeClearedInterruption")
+        }
+        activateAudioSessionIfNeeded()
         if resumesAtNextChapter {
             resumesAtNextChapter = false
             playNext()
@@ -584,7 +632,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     func togglePlayPause() {
         if errorMessage == nil, wantsPlayback,
-           isPlaying || isLoadingURL || pendingResumeTime != nil || isRestoringPosition || isInterrupted {
+           isPlaying || isLoadingURL || pendingResumeTime != nil || isRestoringPosition {
             pausePlayback()
         } else {
             resumePlayback()

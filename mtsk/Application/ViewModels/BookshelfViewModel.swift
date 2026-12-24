@@ -49,6 +49,7 @@ final class BookshelfViewModel: ObservableObject {
     private var catalogRefreshTask: Task<BookshelfRefreshSummary, Never>?
     private var lastCatalogRefreshAt: Date?
 
+    private weak var appLogger: AppLogger?
     private let fetchBookshelfUseCase: FetchBookshelfUseCase
     private let searchBooksUseCase: SearchBooksUseCase
     private let fetchBookDetailUseCase: FetchBookDetailUseCase
@@ -73,7 +74,8 @@ final class BookshelfViewModel: ObservableObject {
         removeBookFromBookshelfUseCase: RemoveBookFromBookshelfUseCase,
         commitPreparedSourceSwitchUseCase: any CommitPreparedSourceSwitchUseCaseProtocol,
         bookExtraRepository: BookExtraRepositoryProtocol? = nil,
-        sourceRepository: SourceRepositoryProtocol? = nil
+        sourceRepository: SourceRepositoryProtocol? = nil,
+        appLogger: AppLogger? = nil
     ) {
         self.fetchBookshelfUseCase = fetchBookshelfUseCase
         self.searchBooksUseCase = searchBooksUseCase
@@ -86,6 +88,7 @@ final class BookshelfViewModel: ObservableObject {
         self.commitPreparedSourceSwitchUseCase = commitPreparedSourceSwitchUseCase
         self.bookExtraRepository = bookExtraRepository
         self.sourceRepository = sourceRepository
+        self.appLogger = appLogger
     }
 
     /// 请求重载书架（合并成串的请求）。`onLoaded` 在覆盖了这次请求的那次加载完成后调用。
@@ -232,16 +235,7 @@ final class BookshelfViewModel: ObservableObject {
         await resolver.detectScriptDeclaredTypeIfNeeded(
             sourceID: item.sourceID, bookID: item.bookID, urls: lookupURLs, chapterListURL: tocURL, bookContext: bookContext
         )
-        // 识别到的类型同步回书架行：角标 / 进度展示与后续开书共用这一份，不必每次重查。
-        guard let resolved = BookRuntimeKindStore.shared.sourceType(
-            sourceID: item.sourceID, bookID: item.bookID, urls: item.readingModeLookupURLs
-        ), resolved != item.sourceType else { return item }
-        if let index = books.firstIndex(where: { $0.bookID == item.bookID }) {
-            books[index].sourceType = resolved
-        }
-        var updated = item
-        updated.sourceType = resolved
-        return updated
+        return item
     }
 
     private func scriptBookContext(item: BookshelfItemViewData, detail: BookDetailModel?, tocURL: String) -> [String: String] {
@@ -428,7 +422,8 @@ final class BookshelfViewModel: ObservableObject {
             fetchChapterContentUseCase: fetchChapterContentUseCase,
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
-            isPersistedBookshelfEntry: isInBookshelf
+            isPersistedBookshelfEntry: isInBookshelf,
+            diagnosticLogger: appLogger
         )
     }
 

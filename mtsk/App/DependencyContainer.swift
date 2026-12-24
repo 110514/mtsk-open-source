@@ -160,7 +160,8 @@ final class DependencyContainer: ObservableObject {
             removeBookFromBookshelfUseCase: removeBookFromBookshelfUseCase,
             commitPreparedSourceSwitchUseCase: commitPreparedSourceSwitchUseCase,
             bookExtraRepository: bookExtraRepository,
-            sourceRepository: sourceRepository
+            sourceRepository: sourceRepository,
+            appLogger: logger
         )
     }
 
