@@ -46,6 +46,33 @@ enum AudioPlaybackMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 播放失败自动重取流的防循环状态：同一章只自动刷新一次。
+/// 签名播放地址过期时缓存命中会直接失败（自动下一章最常见），
+/// 手动重试的 forceRefresh 能救；这里把那一次自动化，第二次失败照常报错。
+/// 换章（或重新选章）才重置，readyToPlay 不重置，避免「能播一会儿又失败」反复刷新。
+struct AudioStreamAutoRefreshPolicy {
+    private(set) var refreshedChapterKey: String?
+
+    mutating func claimRefresh(
+        chapterKey: String,
+        wantsPlayback: Bool,
+        hasLeftPlayer: Bool,
+        yieldedToOtherPlayback: Bool,
+        isInterrupted: Bool
+    ) -> Bool {
+        guard wantsPlayback, !hasLeftPlayer, !yieldedToOtherPlayback, !isInterrupted else {
+            return false
+        }
+        guard refreshedChapterKey != chapterKey else { return false }
+        refreshedChapterKey = chapterKey
+        return true
+    }
+
+    mutating func reset() {
+        refreshedChapterKey = nil
+    }
+}
+
 @MainActor
 final class AudioBookPlayerViewModel: ObservableObject {
     @Published private(set) var chapters: [ChapterItem]
@@ -112,6 +139,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playerItemFactory: (AVURLAsset) -> AVPlayerItem
     private var playerItem: AVPlayerItem?
     private var requiresFreshStream = false
+    private var streamAutoRefresh = AudioStreamAutoRefreshPolicy()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var failedEndObserver: NSObjectProtocol?
@@ -546,6 +574,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         resumesAtNextChapter = false
         if (chapter.id == currentChapter.id || chapter.id == resolvedCurrentChapterID), player != nil {
             if restartingCurrent {
+                streamAutoRefresh.reset()
                 seek(to: AudioChapterSkipPolicy.interval(duration: duration, intro: skipIntroSeconds, outro: skipOutroSeconds)?.lowerBound ?? 0)
                 resumePlayback()
             }
@@ -556,6 +585,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         player = nil
         playerItem = nil
         requiresFreshStream = false
+        streamAutoRefresh.reset()
         pendingResumeTime = nil
         isRestoringPosition = false
         wantsPlayback = true
@@ -942,7 +972,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
                         self.playAudio(url: url, headers: headers, retryAsMP3: true)
                         return
                     }
-                    self.markPlaybackFailed(item.error?.localizedDescription ?? "音频加载失败")
+                    self.handlePlaybackFailure(item.error?.localizedDescription ?? "音频加载失败")
                 default:
                     break
                 }
@@ -1005,7 +1035,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
             let handleFailedEnd: @MainActor () -> Void = {
                 guard let self, let item, self.playerItem === item, !self.hasLeftPlayer else { return }
                 let failure = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error) ?? item.error
-                self.markPlaybackFailed(failure?.localizedDescription ?? "音频播放中断")
+                self.handlePlaybackFailure(failure?.localizedDescription ?? "音频播放中断")
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(handleFailedEnd)
@@ -1064,6 +1094,26 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 self.updateNowPlayingInfo()
                 self.startPlayerPlaybackAutomatically()
             }
+        }
+    }
+
+    /// 播放条目失败：先自动 forceRefresh 重取一次新地址（缓存的签名地址可能已过期），
+    /// 同一章第二次失败、或用户已暂停/离开/让路/被中断时才报错等手动重试。
+    private func handlePlaybackFailure(_ message: String) {
+        let chapterKey = currentChapter.sourceID + "|" + currentChapter.url
+        guard streamAutoRefresh.claimRefresh(
+            chapterKey: chapterKey,
+            wantsPlayback: wantsPlayback,
+            hasLeftPlayer: hasLeftPlayer,
+            yieldedToOtherPlayback: yieldedToOtherPlayback,
+            isInterrupted: isInterrupted
+        ) else {
+            markPlaybackFailed(message)
+            return
+        }
+        sustainBackgroundGapIfNeeded()
+        Task { [weak self] in
+            await self?.loadCurrentChapter(forceRefresh: true)
         }
     }
 
