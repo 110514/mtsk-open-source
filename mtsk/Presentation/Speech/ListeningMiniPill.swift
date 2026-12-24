@@ -21,6 +21,9 @@ enum ListeningPillEdge: String {
 struct ListeningMiniPillContent {
     var bookTitle: String
     var chapterOrdinal: Int
+    /// 真实章节标题（如「第349章 …」）。目录前面有版权页等条目时序号会比章号大，
+    /// 胶囊优先显示标题与播放页一致；标题为空才退回序号。
+    var chapterTitle: String = ""
     var sourceID: String
     var coverURL: String
     /// 与书架页同一张的本地封面文件（自定义/缓存），没有远程地址的本地书也靠它取图。
@@ -40,6 +43,11 @@ struct ListeningMiniPillContent {
     var displayTitle: String {
         let trimmed = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? String(localized: "听书") : trimmed
+    }
+
+    var displayChapterLabel: String {
+        let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "第 \(chapterOrdinal) 章" : trimmed
     }
 }
 
@@ -258,7 +266,7 @@ struct ListeningMiniPill: View {
                     .appChromeFont(size: 13, weight: .semibold)
                     .foregroundStyle(ReadingChromeStyle.onChrome(0.92))
                     .lineLimit(1)
-                Text("第 \(content.chapterOrdinal) 章")
+                Text(content.displayChapterLabel)
                     .appChromeFont(size: 11)
                     .monospacedDigit()
                     .foregroundStyle(ReadingChromeStyle.secondaryText)
@@ -269,7 +277,7 @@ struct ListeningMiniPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("《\(content.displayTitle)》第 \(content.chapterOrdinal) 章")
+        .accessibilityLabel("《\(content.displayTitle)》\(content.displayChapterLabel)")
         .accessibilityHint("打开听书播放页，拖向屏幕边缘可收起")
         .contextMenu {
             Button("收起听书悬浮窗", systemImage: "rectangle.compress.vertical") {
