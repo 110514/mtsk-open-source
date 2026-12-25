@@ -3222,8 +3222,19 @@ struct LocalBookReaderView: View {
     }
     private func turnAtEdge(_ step: Int) {
         let request = slideLoad.pending
-        let target = chapter + step
+        let baseChapter = (preferences.turnPageType == 3 && request == nil)
+            ? (lastVisibleLocalChapterIndex ?? chapter)
+            : chapter
+        let target = baseChapter + step
         guard (0..<chapterCount).contains(target) else { slideLoad.pending = nil; return }
+        if preferences.turnPageType == 3, request == nil {
+            let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
+            let mode = pdfDisplayMode
+            Task {
+                _ = await paging.prepareChapter(target, transform: transform, pdfDisplayMode: mode)
+            }
+            return
+        }
         request?.target = target
         changeChapter(step, lastPage: step < 0)
         // 本地书没有独立网络回调，加载失败会进入错误页，成功仍须等目标页落定。
@@ -3509,7 +3520,17 @@ struct LocalBookReaderView: View {
         for content: LocalBookPublicationChapter,
         chapterIndex: Int
     ) -> ReaderContentFilter.FilteredTextResult {
-        filteredLocalContent(text: content.text, anchors: content.anchors, chapterIndex: chapterIndex)
+        let snapshotRevision = ReaderContentFilterSnapshot.shared.currentRevision
+        let leadingTitle = deduplicatingLeadingTitle(for: chapterIndex)
+        let key = "\(localChapterContentRevision(content))|s\(snapshotRevision)|\(chapterIndex)|\(leadingTitle ?? "")"
+        return LocalBookFilteredContentResolver.resolveCached(
+            cacheKey: key,
+            text: content.text,
+            anchors: content.anchors,
+            filter: ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope),
+            allowsFilter: book.format != .pdf,
+            deduplicatingLeadingTitle: leadingTitle
+        )
     }
 
     private func filteredLocalContent(
