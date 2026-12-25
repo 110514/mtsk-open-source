@@ -243,8 +243,10 @@ final class CloudKitReadingSyncEngine: ObservableObject {
         if active && isEnabled { Task { await syncNow() } }
     }
 
+    var hasPendingSave: Bool { isEnabled && scheduler.hasPendingSave }
+
     var needsBackgroundFlush: Bool {
-        isEnabled && (scheduler.hasPendingSave || syncTask != nil)
+        hasPendingSave || (isEnabled && syncTask != nil)
     }
 
     func scheduleSync() {

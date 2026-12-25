@@ -163,15 +163,24 @@ struct mtskApp: App {
         }
     }
 
+    // 一次退后台可能有多个窗口通知、进度和笔记落库，共用一次后台执行机会。
+    @MainActor private static var flushingReadingSync = false
+
     @MainActor
     private static func flushReadingSyncIfNeeded() {
         let engine = CloudKitReadingSyncEngine.shared
-        guard engine.needsBackgroundFlush else { return }
+        guard engine.needsBackgroundFlush, !flushingReadingSync else { return }
+        flushingReadingSync = true
         let budget = BackgroundPlaybackKeepAlive()
         budget.begin(name: "mtsk.reading.sync")
         Task { @MainActor in
-            defer { budget.end() }
-            await engine.syncNow()
+            defer {
+                budget.end()
+                flushingReadingSync = false
+            }
+            repeat {
+                await engine.syncNow()
+            } while budget.isHolding && engine.hasPendingSave && UIApplication.shared.applicationState == .background
         }
     }
 
