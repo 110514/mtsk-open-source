@@ -11,6 +11,8 @@ struct SourceLoginStatusLabel: View {
     /// 顶栏用：只显示短文字，不带图标。
     var compact = false
     var iconOnly = false
+    /// 仅图标模式下叠加登录状态圆点（已登录绿点、登录失效警示点）。
+    var showsStatusDot = false
 
     @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
@@ -27,6 +29,16 @@ struct SourceLoginStatusLabel: View {
             if iconOnly {
                 Image(systemName: shown == .verified || shown == .savedUnverifiable
                       ? "person.crop.circle.fill" : "person.crop.circle")
+                    .overlay(alignment: .topTrailing) {
+                        if showsStatusDot, let dotKind = Self.statusDotKind(for: shown) {
+                            Circle()
+                                .fill(dotKind == .connected ? Color(.systemGreen) : InkPaper.danger)
+                                .frame(width: 7, height: 7)
+                                .overlay { Circle().strokeBorder(InkPaper.pageCanvas, lineWidth: 1.5) }
+                                .offset(x: 2, y: -2)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .accessibilityValue(shown.compactTitle(loggedOut: "未登录"))
             } else if compact {
                 Text(shown.compactTitle(loggedOut: "登录"))
@@ -64,7 +76,17 @@ struct SourceLoginStatusLabel: View {
             requestRejected = aliases.contains(source.alias)
         }
     }
+
+    static func statusDotKind(for status: SourceLoginDisplayStatus) -> SourceLoginStatusDotKind? {
+        switch status {
+        case .verified, .savedUnverifiable: return .connected
+        case .unverified: return .warning
+        case .loggedOut, .checking: return nil
+        }
+    }
 }
+
+enum SourceLoginStatusDotKind: Equatable, Sendable { case connected, warning }
 
 enum SourceLoginDisplayStatus: Equatable {
     case loggedOut
