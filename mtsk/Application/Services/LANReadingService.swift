@@ -48,8 +48,8 @@ final class LANReadingService: ObservableObject {
     @Published private(set) var customHost: String?
     @Published private(set) var customPort: UInt16?
 
-    private let container: DependencyContainer
     private let library: LocalBookLibrary
+    private let makeOnlineReading: @MainActor () -> LANOnlineReading?
     private var online: LANOnlineReading?
 
     private enum Registration {
@@ -81,9 +81,12 @@ final class LANReadingService: ObservableObject {
     private var lifecycleObservers: [NSObjectProtocol] = []
     #endif
 
-    init(container: DependencyContainer) {
-        self.container = container
-        library = container.localBookLibrary
+    init(
+        library: LocalBookLibrary,
+        makeOnlineReading: @escaping @MainActor () -> LANOnlineReading?
+    ) {
+        self.library = library
+        self.makeOnlineReading = makeOnlineReading
         customHost = UserDefaults.standard.string(forKey: Self.hostKey)
         if let saved = UserDefaults.standard.object(forKey: Self.portKey) as? Int {
             customPort = UInt16(exactly: saved)
@@ -113,7 +116,7 @@ final class LANReadingService: ObservableObject {
 
     /// Load the whole shelf and validate saved connection settings.
     func prepare() async {
-        if online == nil { online = LANOnlineReading(container: container) }
+        if online == nil { online = makeOnlineReading() }
         loading = true
         defer { loading = false }
         addresses = LocalWiFiTransferServer.localWiFiIPv4Addresses()
