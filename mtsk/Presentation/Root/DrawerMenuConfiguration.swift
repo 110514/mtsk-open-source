@@ -110,11 +110,13 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
 
     /// 候选菜单默认隐藏，在编辑页开启。
     static let candidateEntryIDs: Set<String> = [
-        DrawerMenuEntryID.readingStats,
         DrawerMenuEntryID.cacheManagement,
-        DrawerMenuEntryID.themeManager,
         DrawerMenuEntryID.wifiTransfer
     ]
+
+    /// 一次性版本迁移标记：升级历史已保存的侧滑菜单配置，默认开启「阅读统计」与「主题广场」；
+    /// 置位后即使用户后续主动关闭，重启也不会再次强制开启。
+    static let defaultToolsMigrationKey = "drawer.menu.migration.statsAndThemeDefault.v1"
 
     private(set) var sections: [Section]
 
@@ -195,6 +197,31 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         if let json = encodedJSONString() {
             defaults.set(json, forKey: Self.storageKey)
         }
+    }
+
+    /// 为升级前已持久化侧滑菜单的用户一次性开启「阅读统计」与「主题广场」。
+    /// 注意：不得调用 `.resolved(customGroups: [])`，否则会清除已保存的自定义书架分组顺序与开关。
+    @discardableResult
+    static func migrateDefaultToolsIfNeeded(in defaults: UserDefaults = .standard) -> Bool {
+        guard !defaults.bool(forKey: defaultToolsMigrationKey) else { return false }
+        defer { defaults.set(true, forKey: defaultToolsMigrationKey) }
+
+        guard let raw = defaults.string(forKey: storageKey),
+              let decoded = decode(raw) else {
+            return false
+        }
+        var migrated = DrawerMenuConfiguration(sections: decoded.sections)
+            .migratingLegacyToolOrder()
+        var changed = false
+        for entryID in [DrawerMenuEntryID.readingStats, DrawerMenuEntryID.themeManager]
+            where !migrated.isEnabled(entryID) {
+            if migrated.setEnabled(true, forEntryID: entryID) {
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        migrated.save(to: defaults)
+        return true
     }
 
     private func migratingLegacyToolOrder() -> DrawerMenuConfiguration {

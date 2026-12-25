@@ -8,11 +8,6 @@
 
 import SwiftUI
 
-enum ReadingStatsHomePreference {
-    static let key = "home.showReadingStatsTab"
-    static let defaultValue = true
-}
-
 struct ReadingStatsPage: View {
     @StateObject var viewModel: ReadingStatsViewModel
     var embedsInHome: Bool = false

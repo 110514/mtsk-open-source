@@ -124,10 +124,10 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
     func testNativeDockCustomOrderAndImportKeepBookshelfSelected() throws {
         guard systemSupportsHomeDock else { throw XCTSkip("需要 iOS 26+ 的系统标签栏") }
         app.terminate()
-        let items = #"[{"id":"discover","isEnabled":true},{"id":"shelf","isEnabled":true},{"id":"importBooks","isEnabled":true}]"#
+        let items = #"[{"id":"discover","isEnabled":true},{"id":"shelf","isEnabled":true},{"id":"importBooks","isEnabled":true},{"id":"stats","isEnabled":false},{"id":"settings","isEnabled":false}]"#
         // UserDefaults 按属性列表解析启动参数，JSON 数组必须作为字符串传入。
         let itemsArgument = String(decoding: try JSONEncoder().encode(items), as: UTF8.self)
-        app.launchArguments += ["-ui.homeDock.items.v2", itemsArgument, "-home.showReadingStatsTab", "0",
+        app.launchArguments += ["-ui.homeDock.items.v2", itemsArgument,
                                 "-ui.homeDock.searchIndependent.v1", "0", "-ui.homeDock.showsText.v1", "0"]
         app.launchInSimplifiedChinese()
         XCTAssertTrue(waitForHomeDock())
