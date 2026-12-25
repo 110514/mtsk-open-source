@@ -82,7 +82,13 @@ struct mtskApp: App {
         let container = DependencyContainer(
             databaseFilename: isUITesting ? testDatabaseFilename : "mtsk.sqlite",
             readingWidgets: widgets,
-            onReadingDataChange: { CloudKitReadingSyncEngine.shared.scheduleSync() }
+            onReadingDataChange: {
+                CloudKitReadingSyncEngine.shared.scheduleSync()
+                // 阅读器可能在 didEnterBackground 通知之后才完成最后一次落库。
+                if UIApplication.shared.applicationState == .background {
+                    Self.flushReadingSyncIfNeeded()
+                }
+            }
         )
         PerfTrace.markOnce("coldStart.containerReady")
         _container = StateObject(wrappedValue: container)
@@ -157,31 +163,58 @@ struct mtskApp: App {
         }
     }
 
+    // 一次退后台可能有多个窗口通知、进度和笔记落库，共用一次后台执行机会。
+    @MainActor private static var flushingReadingSync = false
+
+    @MainActor
+    private static func flushReadingSyncIfNeeded() {
+        let engine = CloudKitReadingSyncEngine.shared
+        guard engine.needsBackgroundFlush, !flushingReadingSync else { return }
+        flushingReadingSync = true
+        let budget = BackgroundPlaybackKeepAlive()
+        budget.begin(name: "mtsk.reading.sync")
+        Task { @MainActor in
+            defer {
+                budget.end()
+                flushingReadingSync = false
+            }
+            repeat {
+                await engine.syncNow()
+            } while budget.isHolding && engine.hasPendingSave && UIApplication.shared.applicationState == .background
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView(container: container)
                 // 新版只有朱砂一个强调色：系统控件（弹窗按钮、选择器、开关）不再散装蓝。
                 .tint(AppSkinPalette.active.optional(.appTint))
                 .providesWindowMetrics()
-                .environmentObject(container)
+                .appContainerEnvironment(container)
                 .environmentObject(container.sourceAuthCoordinator)
                 .task {
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                           !ProcessInfo.processInfo.arguments.contains("-ui-testing") else { return }
+                    if UIApplication.shared.applicationState == .active {
+                        CloudKitReadingSyncEngine.shared.setForeground(true)
+                    }
                     _ = await container.iCloudBackupController.automaticBackupIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                           !ProcessInfo.processInfo.arguments.contains("-ui-testing") else { return }
                     Task { _ = await container.iCloudBackupController.automaticBackupIfNeeded() }
-                    // CloudKit 多端同步 PR7：没有静默推送唤醒拉取，回到前台是最主要的拉取时机；
-                    // syncNow() 内部已经判断了 isEnabled，用户没打开开关时这里是空操作。
-                    Task { await CloudKitReadingSyncEngine.shared.syncNow() }
+                    CloudKitReadingSyncEngine.shared.setForeground(true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    CloudKitReadingSyncEngine.shared.setForeground(false)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
                     container.stopLANReadingIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    CloudKitReadingSyncEngine.shared.setForeground(false)
+                    Self.flushReadingSyncIfNeeded()
                     let cookieManager = container.cookieManager
                     let application = UIApplication.shared
                     var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid

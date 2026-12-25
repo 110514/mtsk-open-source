@@ -278,6 +278,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     private var boundaryPanGesture: UIPanGestureRecognizer?
     private var zoneTapGesture: UITapGestureRecognizer?
+    private var zoneTapDelegateProxy: ZoneTapGestureDelegate?
     private(set) var pageTurnPanGesture: UIPanGestureRecognizer?
     private var reducedMotionSwipeTracker = ReaderPageTurnPolicy.ReducedMotionSwipe.Tracker()
     private var lastAnimatesSwipes: Bool?
@@ -551,6 +552,16 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         // 九宫格点按挂在容器 view 上：翻页时页 VC 会被换下，挂在页 VC 上的
         // 点按手势会在动画中被取消，导致连续点按只有第一下有效。
         let zoneTap = UITapGestureRecognizer(target: self, action: #selector(handleZoneTap(_:)))
+        // zoneTap 不能直接用 self 作 delegate：下方 gestureRecognizerShouldBegin 对所有
+        // UITapGestureRecognizer 返回 false（用于禁掉 UIPageViewController 自带点按），
+        // 直接挂上会把 zoneTap 一并禁死。单独用代理只做 shouldReceive 过滤，避免点内嵌媒体/控制按钮变成翻页。
+        let zoneDelegate = ZoneTapGestureDelegate { [weak self] touch in
+            guard let self else { return false }
+            return !ReaderInlineMedia.isControlTouch(touch)
+                && !(self.currentVisiblePageVC?.isMenuTouch(touch) ?? false)
+        }
+        zoneTap.delegate = zoneDelegate
+        self.zoneTapDelegateProxy = zoneDelegate
         view.addGestureRecognizer(zoneTap)
         self.zoneTapGesture = zoneTap
     }
@@ -1346,6 +1357,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         let isAppActive = UIApplication.shared.applicationState == .active
         let safeAnimated = motionPolicy.resolvesAnimated(animated, isAppActive: isAppActive)
+        if let current = currentVisiblePageVC, current !== pageVC {
+            current.stopInlineMedia()
+        }
         if !safeAnimated || pageVC.view.superview == nil {
             // Reused pages must use the current viewport before presentation.
             pageVC.view.frame = view.bounds
@@ -1455,6 +1469,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     var onInlineAction: ((String, String, String, String) -> Void)?
+    var inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     var annotationProvider: ((MTSKPageViewModel) -> (left: [ReaderTextAnnotationItem], right: [ReaderTextAnnotationItem]))?
 
     func refreshAnnotations() {
@@ -1472,6 +1487,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     private func configurePageVC(_ vc: MTSKReadPageViewController, with model: MTSKPageViewModel) {
         vc.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
+        vc.inlineMediaViewFactory = { [weak self] attachment, frame, chapterURL in
+            self?.inlineMediaViewFactory?(attachment, frame, chapterURL)
+        }
         vc.themeBackgroundColor = themeBackgroundColor
         vc.themeBackgroundImage = themeBackgroundImage
         vc.themeTextColor = themeTextColor
@@ -1704,7 +1722,12 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             disarmTransitionWatchdog()
             schedulePendingPresentation()
         }
-        guard completed, let visibleVC = currentVisiblePageVC, let model = visibleVC.pageModel else { return }
+        guard completed else { return }
+        for case let previous as MTSKReadPageViewController in previousViewControllers
+        where previous !== currentVisiblePageVC {
+            previous.stopInlineMedia()
+        }
+        guard let visibleVC = currentVisiblePageVC, let model = visibleVC.pageModel else { return }
         promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
         reportPositionUnlessSuperseded(reason: .userNavigation)
         if pendingSpeakingPageIndex == self.currentPageIndex {
@@ -1739,5 +1762,19 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public func pageViewController(_ controller: MTSKReadPageViewController, didPerformAction context: ReaderSelectionActionContext) {
         pageDelegate?.pageContainer(self, didPerformAction: context)
+    }
+}
+
+/// 仅供 zoneTap 使用的轻量 delegate：只过滤触摸来源（控件、选区菜单），不拦截手势识别。
+private final class ZoneTapGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private let shouldReceiveTouch: (UITouch) -> Bool
+
+    init(shouldReceiveTouch: @escaping (UITouch) -> Bool) {
+        self.shouldReceiveTouch = shouldReceiveTouch
+        super.init()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        shouldReceiveTouch(touch)
     }
 }

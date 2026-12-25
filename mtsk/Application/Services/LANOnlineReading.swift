@@ -35,11 +35,16 @@ final class LANOnlineReading {
     private let filters = ContentProcessor()
     private let cleaner = ContentCleaner()
 
-    init(container: DependencyContainer) {
-        cache = container.cacheRepository
-        progress = container.progressRepository
-        fetchList = container.fetchChapterListUseCase
-        fetchContent = container.fetchChapterContentUseCase
+    init(
+        cache: SQLiteCacheRepository,
+        progress: SQLiteProgressRepository,
+        fetchList: FetchChapterListUseCase,
+        fetchContent: FetchChapterContentUseCase
+    ) {
+        self.cache = cache
+        self.progress = progress
+        self.fetchList = fetchList
+        self.fetchContent = fetchContent
     }
 
     func summaries() async -> [Summary] {

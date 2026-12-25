@@ -291,7 +291,8 @@ final class BookDetailViewModel: ObservableObject {
             fetchChapterContentUseCase: fetchChapterContentUseCase,
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
-            isPersistedBookshelfEntry: isInBookshelf
+            isPersistedBookshelfEntry: isInBookshelf,
+            diagnosticLogger: appLogger
         )
     }
 

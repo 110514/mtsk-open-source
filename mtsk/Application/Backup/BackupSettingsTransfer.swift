@@ -325,6 +325,13 @@ enum BackupSettingsTransfer {
         if ordinarySettings.contains(where: { $0.key == ReaderLongPressSelectionPreference.storageKey }) {
             userDefaults.removeObject(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
         }
+        let hasSelectedItemsSetting = incomingKeys.contains(ICloudBackupController.selectedItemsKey)
+        if !hasSelectedItemsSetting,
+           let legacyIncludeBooks = ordinarySettings.last(where: { $0.key == ICloudBackupController.includeBooksKey }) {
+            ICloudBackupController.applyLegacyIncludeLocalBooks(legacyIncludeBooks.value == "true", in: userDefaults)
+        } else if hasSelectedItemsSetting, !incomingKeys.contains(ICloudBackupController.includeBooksKey) {
+            ICloudBackupController.syncLegacyIncludeLocalBooksFromSelectedItems(in: userDefaults)
+        }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
         if let webDAVChangeResult,
            userDefaults === UserDefaults.standard,

@@ -427,7 +427,7 @@ private struct ReaderCatalogHostedRootView<Content: View>: View {
 
     var body: some View {
         content
-            .environmentObject(environment.container)
+            .appContainerEnvironment(environment.container)
             .environment(\.appSkin, environment.appSkin)
             .environment(\.colorScheme, environment.colorScheme)
             .environment(\.dynamicTypeSize, environment.dynamicTypeSize)

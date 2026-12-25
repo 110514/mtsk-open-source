@@ -102,10 +102,10 @@ struct DiscoverDataTests {
         }
         let items = [item("a"), item("b"), item("c"), item("d")]
         let stats = [
-            "a": ["comments": "28", "likes": "773"],
-            "b": ["comments": "2385", "likes": "173058"],
-            "c": ["likes": "bad"],
-            "d": ["comments": "5", "likes": "100"]
+            items[0].id: ["comments": "28", "likes": "773"],
+            items[1].id: ["comments": "2385", "likes": "173058"],
+            items[2].id: ["likes": "bad"],
+            items[3].id: ["comments": "5", "likes": "100"]
         ]
         let byComments = DiscoverMetricRanking.sorted(items: items, statistics: stats, metricKey: "comments")
         #expect(byComments.map(\.bookName) == ["b", "a", "d", "c"])

@@ -1,6 +1,11 @@
 import Foundation
 
 enum LocalBookFilteredContentResolver {
+    private struct LineSpan {
+        let nextStart: Int
+        let text: String
+    }
+
     static func resolve(
         text: String,
         anchors: [String: Int],
@@ -14,77 +19,99 @@ enum LocalBookFilteredContentResolver {
         } else {
             baseResult = ReaderContentFilter.FilteredTextResult(text: text, anchors: anchors)
         }
-        if let title = deduplicatingLeadingTitle {
-            let prefixLength = leadingTitlePrefixLength(in: baseResult.text, matching: title)
-            if prefixLength > 0 {
-                return baseResult.strippingPrefix(utf16Length: prefixLength)
-            }
+        if let title = deduplicatingLeadingTitle,
+           let range = leadingTitleRange(in: baseResult.text, matching: title) {
+            return baseResult.removing(utf16Range: range)
         }
         return baseResult
     }
 
-    static func leadingTitlePrefixLength(in text: String, matching chapterTitle: String) -> Int {
+    static func leadingTitleRange(in text: String, matching chapterTitle: String) -> NSRange? {
         let normalizedTitle = normalizedTitleText(chapterTitle)
-        guard !normalizedTitle.isEmpty, !text.isEmpty else { return 0 }
+        guard !normalizedTitle.isEmpty, !text.isEmpty else { return nil }
 
         let nsText = text as NSString
-        let totalLength = nsText.length
         var index = 0
+        var deleteStart = 0
+        var firstLine: LineSpan?
 
-        // 跳过开头的空行或纯空白行，定位首个非空行。
-        var lineStart = 0
-        var lineEnd = 0
-        var foundFirstLine = false
-        while index < totalLength {
-            let currentStart = index
-            while index < totalLength {
-                let unit = nsText.character(at: index)
-                if unit == 0x000A || unit == 0x000D { break }
-                index += 1
+        // 跳过开头的空行与独立成行的插图/附件占位符，定位首个有效文字行。
+        while let line = nextLine(in: nsText, from: index) {
+            index = line.nextStart
+            if line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
             }
-            let currentEnd = index
-            let lineText = nsText.substring(with: NSRange(location: currentStart, length: currentEnd - currentStart))
-            if !lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                lineStart = currentStart
-                lineEnd = currentEnd
-                foundFirstLine = true
+            if isStandaloneAttachmentPlaceholderLine(line.text) {
+                deleteStart = line.nextStart
+                continue
+            }
+            firstLine = line
+            break
+        }
+
+        guard let firstLine, !containsInlineMedia(firstLine.text) else { return nil }
+
+        let matchedEnd: Int
+        if normalizedTitleText(firstLine.text) == normalizedTitle {
+            matchedEnd = firstLine.nextStart
+        } else {
+            // 仅跨空白行取第二个有效文字行，避免删除夹在标题两行之间的附件。
+            var secondLine: LineSpan?
+            var probe = firstLine.nextStart
+            while let line = nextLine(in: nsText, from: probe) {
+                probe = line.nextStart
+                if line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+                secondLine = line
                 break
             }
-            index = advancePastLineBreak(in: nsText, from: currentEnd)
-        }
-
-        guard foundFirstLine else { return 0 }
-        let firstLine = nsText.substring(with: NSRange(location: lineStart, length: lineEnd - lineStart))
-        if firstLine.utf16.contains(0xFFFC) || firstLine.range(of: "<img", options: .caseInsensitive) != nil {
-            return 0
-        }
-        guard normalizedTitleText(firstLine) == normalizedTitle else {
-            return 0
-        }
-
-        var bodyStart = advancePastLineBreak(in: nsText, from: lineEnd)
-        while bodyStart < totalLength {
-            let currentStart = bodyStart
-            var cursor = bodyStart
-            while cursor < totalLength {
-                let unit = nsText.character(at: cursor)
-                if unit == 0x000A || unit == 0x000D { break }
-                cursor += 1
+            guard let secondLine,
+                  !containsInlineMedia(secondLine.text),
+                  normalizedTitleText(firstLine.text + secondLine.text) == normalizedTitle else {
+                return nil
             }
-            let lineText = nsText.substring(with: NSRange(location: currentStart, length: cursor - currentStart))
-            if !lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                break
-            }
-            bodyStart = advancePastLineBreak(in: nsText, from: cursor)
+            matchedEnd = secondLine.nextStart
         }
 
-        guard bodyStart > 0, bodyStart < totalLength else { return 0 }
-        for offset in 0..<bodyStart where nsText.character(at: offset) == 0xFFFC {
-            return 0
+        var bodyStart = matchedEnd
+        while let line = nextLine(in: nsText, from: bodyStart) {
+            if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return NSRange(location: deleteStart, length: bodyStart - deleteStart)
+            }
+            bodyStart = line.nextStart
         }
-        let remaining = nsText.substring(from: bodyStart)
-        guard !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
-        return bodyStart
+        return nil
+    }
+
+    private static func nextLine(in nsText: NSString, from start: Int) -> LineSpan? {
+        let totalLength = nsText.length
+        guard start < totalLength else { return nil }
+        var end = start
+        while end < totalLength {
+            let unit = nsText.character(at: end)
+            if unit == 0x000A || unit == 0x000D { break }
+            end += 1
+        }
+        let text = nsText.substring(with: NSRange(location: start, length: end - start))
+        let nextStart = advancePastLineBreak(in: nsText, from: end)
+        return LineSpan(nextStart: nextStart, text: text)
+    }
+
+    private static func isStandaloneAttachmentPlaceholderLine(_ line: String) -> Bool {
+        var hasPlaceholder = false
+        for scalar in line.unicodeScalars {
+            if scalar.value == 0xFFFC {
+                hasPlaceholder = true
+            } else if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return false
+            }
+        }
+        return hasPlaceholder
+    }
+
+    private static func containsInlineMedia(_ line: String) -> Bool {
+        line.utf16.contains(0xFFFC) || line.range(of: "<img", options: .caseInsensitive) != nil
     }
 
     private static func normalizedTitleText(_ raw: String) -> String {

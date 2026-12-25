@@ -89,6 +89,8 @@ struct LocalBackupItemDescriptor: Identifiable, Equatable, Sendable {
     let hasExactByteSize: Bool
     let isSelectable: Bool
     let unavailableReason: String?
+    /// `true` 表示读取失败或资产缺失导致不可导出（而非单纯当前无数据）。
+    let isErrorUnavailable: Bool
 
     init(
         id: LocalBackupItemID,
@@ -97,7 +99,8 @@ struct LocalBackupItemDescriptor: Identifiable, Equatable, Sendable {
         estimatedBytes: Int64 = 0,
         hasExactByteSize: Bool = false,
         isSelectable: Bool = true,
-        unavailableReason: String? = nil
+        unavailableReason: String? = nil,
+        isErrorUnavailable: Bool = false
     ) {
         self.id = id
         self.countText = countText
@@ -106,6 +109,7 @@ struct LocalBackupItemDescriptor: Identifiable, Equatable, Sendable {
         self.hasExactByteSize = hasExactByteSize
         self.isSelectable = isSelectable
         self.unavailableReason = unavailableReason
+        self.isErrorUnavailable = isErrorUnavailable
     }
 
     var effectiveDetail: String {
@@ -257,7 +261,7 @@ enum LocalBackupSettingPartition {
         case .stringArray:
             guard let data = setting.value.data(using: .utf8),
                   let values = try? JSONDecoder().decode([String].self, from: data) else { return false }
-            return values.count <= maxStringArrayCount
+            return values.count <= maxStringArrayCount && rule.accepts(stringArray: values)
         case .data:
             return Data(base64Encoded: setting.value) != nil
         }

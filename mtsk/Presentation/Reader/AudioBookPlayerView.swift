@@ -160,15 +160,16 @@ struct AudioBookPlayerView: View {
     }
 
     private func requestAuthLogin(reason: String) {
-        SourceAuthRecoveryLauncher.requestLoginAndResume(
+        let ticket = viewModel.makeAuthRecoveryTicket()
+        SourceAuthRecoveryLauncher.requestLoginAndResumeOutcome(
             sourceID: viewModel.currentChapter.sourceID,
             reason: reason,
             kind: .retryAudioPlayback,
             bookID: viewModel.bookID,
             chapterID: viewModel.currentChapter.id,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { authUnavailableMessage = $0 },
-            resume: { await viewModel.retryAfterAuthentication() }
+            resume: { await viewModel.retryAfterAuthentication(ticket: ticket) }
         )
     }
 

@@ -108,7 +108,7 @@ struct BookshelfSwipeRow<Content: View>: View {
             .contentShape(Rectangle())
             .onTapGesture { session.tap(onTap) }
             // UIKit 托管的独立 SwiftUI 根不会自动继承书架环境。每次生成行内容时都传入同一个容器。
-            .environmentObject(container)
+            .appContainerEnvironment(container)
         NativeShelfRow(session: session, rowHeight: rowHeight, isPinned: isPinned,
                        onPin: onPin, onDetail: onDetail, onDelete: onDelete, row: AnyView(book))
             .frame(maxWidth: .infinity)

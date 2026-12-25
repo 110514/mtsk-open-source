@@ -10,7 +10,6 @@
 
 import Combine
 import Foundation
-import UIKit
 
 @MainActor
 final class SourceCheckCoordinator: ObservableObject {
@@ -94,16 +93,20 @@ final class SourceCheckCoordinator: ObservableObject {
     /// 会耗尽后台 CPU 配额（系统以 CPU 超限直接杀进程）。已在跑的少量条目自然收尾。
     private func observeApplicationLifecycle() {
         let center = NotificationCenter.default
-        lifecycleObservers.append(center.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pauseForBackground() }
-        })
-        lifecycleObservers.append(center.addObserver(
-            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resumeFromBackground() }
-        })
+        if let backgroundName = AppLifecycleNotification.didEnterBackground {
+            lifecycleObservers.append(center.addObserver(
+                forName: backgroundName, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pauseForBackground() }
+            })
+        }
+        if let foregroundName = AppLifecycleNotification.willEnterForeground {
+            lifecycleObservers.append(center.addObserver(
+                forName: foregroundName, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeFromBackground() }
+            })
+        }
     }
 
     func pauseForBackground() {

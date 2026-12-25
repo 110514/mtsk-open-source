@@ -216,7 +216,7 @@ struct LocalBookArchiveTests {
             book: restored,
             directoryURL: library.rootURL.appendingPathComponent(bookID, isDirectory: true)
         ).chapter(at: chapterIndex).text as NSString
-        #expect(text.substring(from: try #require(restored.textOffset)).hasPrefix(marker))
+        #expect(text.substring(from: try #require(restored.textOffset)).hasPrefix(marker), "恢复场景 \(name)")
         return restored
     }
 
@@ -226,10 +226,11 @@ struct LocalBookArchiveTests {
         defer { try? FileManager.default.removeItem(at: base) }
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
 
-        let body1 = String(repeating: "第一段常规叙述内容用于凑足有效章节字数。", count: 5)
+        // 自动规则要求三章及以上时平均正文至少 100 字。
+        let body1 = String(repeating: "第一段常规叙述内容用于凑足有效章节字数。", count: 14)
         let marker = "第二段专属锚点句子用于核对恢复位置"
-        let body2 = marker + String(repeating: "第二段后续内容。", count: 5)
-        let body3 = String(repeating: "第三段收尾叙述内容用于凑足有效章节字数。", count: 5)
+        let body2 = marker + String(repeating: "第二段后续内容。", count: 14)
+        let body3 = String(repeating: "第三段收尾叙述内容用于凑足有效章节字数。", count: 14)
         let bracketText = """
         【第1章 标题1】
         \(body1)
@@ -258,7 +259,8 @@ struct LocalBookArchiveTests {
 
         // 2. 固定旧版含前导 U+00A0 伪标题、卷标与连续空格（txtChapterPattern == nil）→ 不误拆、不合卷标、不压空格
         let nbspText = "第一卷 起源\n第一章   开端\n第一段正文。\n\u{00A0}第二章 伪标题\n\(marker)\n"
-        let nbspOffset = ("第一章   开端\n第一段正文。\n\u{00A0}第二章 伪标题\n" as NSString).length
+        // 旧版目录标题保留连续空格，保存的位置则基于阅读器展示文本（压缩空格并去掉行首 NBSP）。
+        let nbspOffset = ("第一章 开端\n第一段正文。\n第二章 伪标题\n" as NSString).length
         let (nbspID, nbspZip) = try makeLegacyTXTArchive(
             in: base, name: "legacy-nbsp", title: "NBSP 兼容测试", txt: nbspText,
             chapters: [(path: "chapter-0.html", title: "第一章   开端", sourceUTF16Offset: 7)],

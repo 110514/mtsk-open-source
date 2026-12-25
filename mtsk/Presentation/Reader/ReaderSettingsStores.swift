@@ -805,10 +805,10 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         let decodedWidgetLeft = widgetLeft
         let decodedWidgetRight = widgetRight
         headerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .headerHorizontalFollowsBody) {
-            true
+            abs(decodedWidgetTitleLeft - decodedHorizontalPadding) < 0.01
         }
         footerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .footerHorizontalFollowsBody) {
-            true
+            abs(decodedWidgetLeft - decodedHorizontalPadding) < 0.01 && abs(decodedWidgetRight - decodedHorizontalPadding) < 0.01
         }
         headerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)) ?? nil) ?? false)
         footerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)) ?? nil) ?? false)
@@ -2094,9 +2094,13 @@ final class ReaderPreferencesStore: ObservableObject {
             to: ReaderTypographyLimits.widgetVerticalSpacing
         )
         let legacyGlobals = ReaderLayoutLegacyGlobalDefaults(defaults: defaults)
-        // 页眉 / 页脚左右边距跟随正文默认开启。
-        let headerFollowsBody = (defaults.object(forKey: Key.headerHorizontalFollowsBody) as? Bool) ?? true
-        let footerFollowsBody = (defaults.object(forKey: Key.footerHorizontalFollowsBody) as? Bool) ?? true
+        // 新安装跟随正文。旧版没有联动开关时，保留单独设置的边距。
+        let headerFollowsBody = (defaults.object(forKey: Key.headerHorizontalFollowsBody) as? Bool)
+            ?? (isLegacyPadPreset || defaults.object(forKey: Key.widgetTitleLeft) == nil
+                || abs(widgetTitleLeft - horizontalPadding) < 0.01)
+        let footerFollowsBody = (defaults.object(forKey: Key.footerHorizontalFollowsBody) as? Bool)
+            ?? (isLegacyPadPreset || ((defaults.object(forKey: Key.widgetLeft) == nil || abs(widgetLeft - horizontalPadding) < 0.01)
+                && (defaults.object(forKey: Key.widgetRight) == nil || abs(widgetRight - horizontalPadding) < 0.01)))
         let bodyTopMargin = ReaderTypographyLimits.clampedWidgetOffset((isLegacyPadPreset ? nil : marginResolution.topMargin) ?? preset.topMargin, to: ReaderTypographyLimits.topMargin)
         let bodyBottomMargin = ReaderTypographyLimits.clampedWidgetOffset((isLegacyPadPreset ? nil : marginResolution.bottomMargin) ?? preset.bottomMargin, to: ReaderTypographyLimits.bottomMargin)
         let headerVerticalFollowsBody = (defaults.object(forKey: Key.headerVerticalFollowsBody) as? Bool)

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import PDFKit
 import SwiftSoup
@@ -27,6 +28,18 @@ struct LocalBookPublicationChapter: Sendable {
         var id: String { path }
     }
 
+    struct MediaData: Identifiable, Equatable, Sendable {
+        enum Kind: String, Equatable, Sendable {
+            case audio
+            case video
+        }
+
+        let id: String
+        let kind: Kind
+        let relativePath: String
+        let title: String
+    }
+
     let index: Int
     let path: String
     let text: String
@@ -35,6 +48,7 @@ struct LocalBookPublicationChapter: Sendable {
     let footnotes: [String: FootnoteData]
     let tables: [String: TableData]
     let chapterImages: [ChapterImage]
+    let mediaItems: [String: MediaData]
     let pdfDisplayMode: LocalPDFDisplayMode
 
     func contentRevision(bookID: String, textTransform: Int, retry: Int) -> String {
@@ -51,6 +65,7 @@ struct LocalBookPublicationChapter: Sendable {
         footnotes: [String: FootnoteData] = [:],
         tables: [String: TableData] = [:],
         chapterImages: [ChapterImage] = [],
+        mediaItems: [String: MediaData] = [:],
         pdfDisplayMode: LocalPDFDisplayMode = .original
     ) {
         self.index = index
@@ -61,6 +76,7 @@ struct LocalBookPublicationChapter: Sendable {
         self.footnotes = footnotes
         self.tables = tables
         self.chapterImages = chapterImages
+        self.mediaItems = mediaItems
         self.pdfDisplayMode = pdfDisplayMode
     }
 }
@@ -108,6 +124,7 @@ actor LocalBookPublicationReader {
             footnotes: value.footnotes,
             tables: value.tables,
             chapterImages: value.chapterImages,
+            mediaItems: value.mediaItems,
             pdfDisplayMode: value.pdfDisplayMode
         )
     }
@@ -164,8 +181,16 @@ actor LocalBookPublicationReader {
     }
 
     private func touch(_ key: CacheKey) { recent.removeAll { $0 == key }; recent.append(key) }
-    private func imageTag(data: Data, action: String, alt: String, mimeType: String = "image/jpeg") -> String {
-        let options = (JSONSafeValue.string(from: ["click": action, "style": "full", "alt": alt]) ?? "{}").replacingOccurrences(of: ">", with: "\\u003e").replacingOccurrences(of: "<", with: "\\u003c")
+    private func imageTag(
+        data: Data,
+        action: String,
+        alt: String,
+        style: String = "full",
+        mimeType: String = "image/jpeg"
+    ) -> String {
+        let options = (JSONSafeValue.string(from: ["click": action, "style": style, "alt": alt]) ?? "{}")
+            .replacingOccurrences(of: ">", with: "\\u003e")
+            .replacingOccurrences(of: "<", with: "\\u003c")
         // Native media metadata stays outside the HTML attribute, matching the existing reader protocol.
         return "<img src=\"data:\(mimeType);base64,\(data.base64EncodedString()),\(options)\">"
     }
@@ -183,16 +208,46 @@ actor LocalBookPublicationReader {
         return bytes
     }
 
-    private static func hasLocalMediaSource(_ element: Element, relativeTo document: URL, in root: URL) throws -> Bool {
-        let primary = try element.attr("src")
-        let sources = primary.isEmpty
-            ? try element.children().array().filter { $0.tagName() == "source" }.map { try $0.attr("src") }
-            : [primary]
-        return sources.contains { source in
-            guard !source.isEmpty, let url = URL(string: source, relativeTo: document)?.absoluteURL,
-                  let localURL = try? LocalBookFiles.resource(url, in: root) else { return false }
-            return (try? localURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    // Synchronous extraction is intentional to keep iOS 15 compatibility and avoid actor re-entrancy inside `rawChapter`.
+    private func videoPosterThumbnail(at url: URL) -> Data? {
+        if let cached = rasterThumbnails.object(forKey: url as NSURL) { return cached as Data }
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 540)
+        guard let frame = try? generator.copyCGImage(at: .zero, actualTime: nil),
+              let bytes = UIImage(cgImage: frame).jpegData(compressionQuality: 0.8) else { return nil }
+        rasterThumbnails.setObject(bytes as NSData, forKey: url as NSURL, cost: bytes.count)
+        return bytes
+    }
+
+    private static let nativeMediaExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "m4a", "mp3", "aac", "wav", "aif", "aiff", "caf", "3gp"
+    ]
+
+    private static func svgEscaped(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func resolveLocalMediaSource(_ element: Element, relativeTo document: URL, in root: URL) throws -> LocalBookFiles.ResolvedResource? {
+        let primary = (try element.attr("src")).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childSources = try element.children().array()
+            .filter { $0.tagName().lowercased() == "source" }
+            .map { try $0.attr("src") }
+        let candidates = primary.isEmpty ? childSources : ([primary] + childSources)
+        let baseDir = document.deletingLastPathComponent()
+        let resolved = candidates.compactMap { raw in
+            try? LocalBookFiles.resolveHref(raw, relativeTo: baseDir, in: root)
         }
+        if let nativeMatch = resolved.first(where: {
+            nativeMediaExtensions.contains($0.url.pathExtension.lowercased())
+        }) {
+            return nativeMatch
+        }
+        return resolved.first
     }
 
     private func readDocument(at url: URL) throws -> Document {
@@ -269,6 +324,8 @@ actor LocalBookPublicationReader {
             return try readPackedTXT(index: index, path: path, range: range, root: root)
         }
         let url = try LocalBookFiles.resource(path, in: root)
+        let chapterDir = url.deletingLastPathComponent()
+        let resolvedChapterFile = url.standardizedFileURL.resolvingSymlinksInPath()
         let document = try readDocument(at: url)
         let indexedFootnotes = Self.extractFootnoteBodies(in: document)
         try document.select("[hidden],[aria-hidden=true]").remove()
@@ -282,6 +339,7 @@ actor LocalBookPublicationReader {
         var footnotes: [String: LocalBookPublicationChapter.FootnoteData] = [:]
         var tables: [String: LocalBookPublicationChapter.TableData] = [:]
         var chapterImages: [LocalBookPublicationChapter.ChapterImage] = []
+        var mediaItems: [String: LocalBookPublicationChapter.MediaData] = [:]
         var seenChapterImagePaths = Set<String>()
         func newline() { if !output.isEmpty, !output.hasSuffix("\n") { output += "\n" } }
         while let (node, exiting) = stack.popLast() {
@@ -293,38 +351,31 @@ actor LocalBookPublicationReader {
             let block = blocks.contains(tag)
             if exiting {
                 if tag == "a", let element, let href = try? element.attr("href"), !href.isEmpty,
-                   let destination = URL(string: href, relativeTo: url)?.absoluteURL, destination.isFileURL,
-                   destination.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") {
-                    let relative = String(destination.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
-                        + (destination.fragment.map { "#" + $0 } ?? "")
-                    _ = try LocalBookFiles.resource(relative, in: root)
-                    let isSameFile = destination.standardizedFileURL.path == url.standardizedFileURL.path
-                    let fragment = URLComponents(url: destination, resolvingAgainstBaseURL: true)?.fragment
+                   let destination = try? LocalBookFiles.resolveHref(href, relativeTo: chapterDir, documentFile: url, in: root) {
+                    let isSameFile = destination.url == resolvedChapterFile
+                    let fragment = destination.fragment
                     let explicitNoteref = Self.isFootnoteLink(element)
                     let localNote = isSameFile ? fragment.flatMap { indexedFootnotes[$0] } : nil
                     if let fragment, !fragment.isEmpty, localNote != nil || explicitNoteref {
                         let noteID = "fn-\(footnotes.count + 1)"
-                        let label = ((try? element.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let label = ((try? element.text()) ?? "").nonEmptySingleLine ?? ""
                         footnotes[noteID] = .init(
                             id: noteID,
                             title: label.isEmpty ? "注释" : label,
                             body: localNote?.body,
-                            targetPath: relative,
+                            targetPath: destination.storedPath,
                             canNavigate: localNote?.visible ?? true
                         )
                         if images {
                             let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='26' height='24'><rect x='1' y='3' width='24' height='18' rx='5' fill='none' stroke='currentColor' stroke-width='1.5'/><text x='13' y='16' text-anchor='middle' font-size='12' fill='currentColor'>注</text></svg>"
                             let description = label.isEmpty ? "查看注释" : "查看注释，" + label
-                            let options = (JSONSafeValue.string(from: ["click": "local-footnote:" + noteID, "style": "TEXT", "alt": description]) ?? "{}")
-                                .replacingOccurrences(of: ">", with: "\\u003e").replacingOccurrences(of: "<", with: "\\u003c")
-                            media += "<img src=\"data:image/svg+xml;base64,\(Data(svg.utf8).base64EncodedString()),\(options)\">"
+                            media += imageTag(data: Data(svg.utf8), action: "local-footnote:" + noteID, alt: description, style: "TEXT", mimeType: "image/svg+xml")
                         }
                         output += "\u{fffc}"
                     } else {
                         if images {
                             let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><text x='2' y='19' font-size='20'>↗</text></svg>"
-                            let options = JSONSafeValue.string(from: ["click": "local-link:" + relative, "style": "TEXT", "alt": "打开书内链接"]) ?? "{}"
-                            media += "<img src=\"data:image/svg+xml;base64,\(Data(svg.utf8).base64EncodedString()),\(options)\">"
+                            media += imageTag(data: Data(svg.utf8), action: "local-link:" + destination.storedPath, alt: "打开书内链接", style: "TEXT", mimeType: "image/svg+xml")
                         }
                         output += "\u{fffc}"
                     }
@@ -344,26 +395,51 @@ actor LocalBookPublicationReader {
                         let colCount = max(parsedTable.headers.count, parsedTable.rows.map(\.count).max() ?? 0)
                         let rowCount = parsedTable.rows.count + (parsedTable.headers.isEmpty ? 0 : 1)
                         let title = parsedTable.caption ?? "表格"
-                        let svgTitle = title
-                            .replacingOccurrences(of: "&", with: "&amp;")
-                            .replacingOccurrences(of: "<", with: "&lt;")
-                            .replacingOccurrences(of: ">", with: "&gt;")
+                        let svgTitle = Self.svgEscaped(title)
                         let dimensions = "\(rowCount)行 × \(colCount)列（点按查看）"
                         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='46'><rect x='1' y='1' width='318' height='44' rx='8' fill='none' stroke='currentColor' stroke-opacity='0.35' stroke-width='1.2'/><text x='16' y='28' font-size='14' fill='currentColor'>\(svgTitle) · \(dimensions)</text></svg>"
-                        let options = (JSONSafeValue.string(from: ["click": "local-table:" + parsedTable.id, "style": "full", "alt": "\(title) · \(dimensions)"]) ?? "{}")
-                            .replacingOccurrences(of: ">", with: "\\u003e").replacingOccurrences(of: "<", with: "\\u003c")
-                        media += "<img src=\"data:image/svg+xml;base64,\(Data(svg.utf8).base64EncodedString()),\(options)\">"
+                        media += imageTag(data: Data(svg.utf8), action: "local-table:" + parsedTable.id, alt: "\(title) · \(dimensions)", mimeType: "image/svg+xml")
                     }
                     // Traverse the cells as well so their text, links and anchors stay available to speech and selection.
                     output += "\u{fffc}"
                     newline()
                 }
-                if (tag == "audio" || tag == "video"), try Self.hasLocalMediaSource(element, relativeTo: url, in: root) {
+                if (tag == "audio" || tag == "video"),
+                   let resolvedMedia = try Self.resolveLocalMediaSource(element, relativeTo: url, in: root) {
                     newline()
+                    let kind: LocalBookPublicationChapter.MediaData.Kind = tag == "audio" ? .audio : .video
+                    let mediaID = "media-\(mediaItems.count + 1)"
+                    let title = ((try? element.attr("title"))?.nonEmptySingleLine)
+                        ?? ((try? element.attr("aria-label"))?.nonEmptySingleLine)
+                        ?? resolvedMedia.url.deletingPathExtension().lastPathComponent.nonEmptySingleLine
+                        ?? (kind == .audio ? "音频" : "视频")
+                    mediaItems[mediaID] = .init(id: mediaID, kind: kind, relativePath: resolvedMedia.storedPath, title: title)
                     if images {
-                        let label = tag == "audio" ? "在原书中播放音频" : "在原书中播放视频"
-                        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='40'><rect x='1' y='1' width='238' height='38' rx='6' fill='none' stroke='currentColor'/><path d='M14 11 L27 20 L14 29 Z' fill='currentColor'/><text x='35' y='25' font-size='14' fill='currentColor'>\(label)</text></svg>"
-                        media += imageTag(data: Data(svg.utf8), action: "local-epub-media", alt: label, mimeType: "image/svg+xml")
+                        let prefix = kind == .audio ? "播放音频" : "播放视频"
+                        let label = "\(prefix) · \(title)"
+                        let displayTitle = title.count > 16 ? String(title.prefix(16)) + "…" : title
+                        let svgLabel = Self.svgEscaped("\(prefix) · \(displayTitle)")
+                        if kind == .video {
+                            let declaredPoster = (try? element.attr("poster")) ?? ""
+                            let posterBytes: Data? = {
+                                if !declaredPoster.isEmpty,
+                                   let posterRes = try? LocalBookFiles.resolveHref(declaredPoster, relativeTo: chapterDir, in: root),
+                                   let bytes = rasterThumbnail(at: posterRes.url) {
+                                    return bytes
+                                }
+                                return videoPosterThumbnail(at: resolvedMedia.url)
+                            }()
+                            if let posterBytes, imageBytes + posterBytes.count <= 16 * 1024 * 1024 {
+                                imageBytes += posterBytes.count
+                                media += imageTag(data: posterBytes, action: "local-epub-media:\(mediaID)", alt: label, style: "full", mimeType: "image/jpeg")
+                            } else {
+                                let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='360'><rect width='640' height='360' rx='16' fill='#1C1C1E'/><circle cx='320' cy='168' r='44' fill='rgba(255,255,255,0.22)'/><path d='M308 148 L342 168 L308 188 Z' fill='#FFFFFF'/><text x='320' y='248' text-anchor='middle' font-size='22' fill='#FFFFFF'>\(svgLabel)</text></svg>"
+                                media += imageTag(data: Data(svg.utf8), action: "local-epub-media:\(mediaID)", alt: label, style: "full", mimeType: "image/svg+xml")
+                            }
+                        } else {
+                            let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='72'><rect x='1' y='1' width='318' height='70' rx='12' fill='none' stroke='currentColor' stroke-opacity='0.35' stroke-width='1.2'/><path d='M22 26 L36 36 L22 46 Z' fill='currentColor'/><text x='48' y='41' font-size='14' fill='currentColor'>\(svgLabel)</text></svg>"
+                            media += imageTag(data: Data(svg.utf8), action: "local-epub-media:\(mediaID)", alt: label, style: "full", mimeType: "image/svg+xml")
+                        }
                     }
                     output += "\u{fffc}"
                     newline()
@@ -376,24 +452,23 @@ actor LocalBookPublicationReader {
                         ? try [element.attr("xlink:href"), element.attr("href")].first { !$0.isEmpty } ?? ""
                         : try element.attr("src")
                     let alt = try element.attr("alt")
+                    guard let resolvedImage = try? LocalBookFiles.resolveHref(src, relativeTo: chapterDir, in: root) else {
+                        output += alt.isEmpty ? "[图片不可用]" : "[\(alt)]"; newline(); continue
+                    }
                     if images {
-                        guard let resource = URL(string: src, relativeTo: url)?.absoluteURL, resource.isFileURL,
-                              resource.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") else {
-                            output += alt.isEmpty ? "[图片不可用]" : "[\(alt)]"; newline(); continue
-                        }
-                        let relative = String(resource.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
-                        let safeURL = try LocalBookFiles.resource(relative, in: root)
-                        let imageSize = ((try FileManager.default.attributesOfItem(atPath: safeURL.path))[.size] as? NSNumber)?.intValue ?? Int.max
+                        let safeURL = resolvedImage.url
+                        let storedImagePath = resolvedImage.storedPath
+                        let imageSize = ((try? FileManager.default.attributesOfItem(atPath: safeURL.path))?[.size] as? NSNumber)?.intValue ?? Int.max
                         guard imageSize <= 32 * 1024 * 1024 else { throw LocalBookImportError.invalid("书籍插图过大，请使用原书页面查看。") }
-                        if seenChapterImagePaths.insert(relative).inserted {
-                            chapterImages.append(.init(path: relative, alt: alt))
+                        if seenChapterImagePaths.insert(storedImagePath).inserted {
+                            chapterImages.append(.init(path: storedImagePath, alt: alt))
                         }
+                        let imageAlt = alt.isEmpty ? "书籍插图，点按查看" : alt
                         if safeURL.pathExtension.lowercased() == "svg" {
                             let bytes = try Data(contentsOf: safeURL)
                             guard bytes.count <= 1_000_000, imageBytes + bytes.count <= 16 * 1024 * 1024 else { throw LocalBookImportError.invalid("本章矢量图片过大。") }
                             imageBytes += bytes.count
-                            let options = (JSONSafeValue.string(from: ["click": "local-image:" + relative, "style": "full", "alt": alt.isEmpty ? "书籍插图，点按查看" : alt]) ?? "{}").replacingOccurrences(of: ">", with: "\\u003e").replacingOccurrences(of: "<", with: "\\u003c")
-                            media += "<img src=\"data:image/svg+xml;base64,\(bytes.base64EncodedString()),\(options)\">"
+                            media += imageTag(data: bytes, action: "local-image:" + storedImagePath, alt: imageAlt, mimeType: "image/svg+xml")
                             output += "\u{fffc}"; newline(); continue
                         }
                         guard let bytes = rasterThumbnail(at: safeURL),
@@ -401,13 +476,7 @@ actor LocalBookPublicationReader {
                             throw LocalBookImportError.invalid("本章图片无法读取或过大，请使用原书页面查看。")
                         }
                         imageBytes += bytes.count
-                        media += imageTag(data: bytes, action: "local-image:" + relative, alt: alt.isEmpty ? "书籍插图，点按查看" : alt)
-                    } else {
-                        // Resolve availability identically so speech and display offsets remain aligned.
-                        guard let resource = URL(string: src, relativeTo: url)?.absoluteURL, resource.isFileURL,
-                              resource.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") else {
-                            output += alt.isEmpty ? "[图片不可用]" : "[\(alt)]"; newline(); continue
-                        }
+                        media += imageTag(data: bytes, action: "local-image:" + storedImagePath, alt: imageAlt)
                     }
                     output += "\u{fffc}"; newline(); continue
                 }
@@ -442,7 +511,8 @@ actor LocalBookPublicationReader {
             anchors: anchors,
             footnotes: footnotes,
             tables: tables,
-            chapterImages: chapterImages
+            chapterImages: chapterImages,
+            mediaItems: mediaItems
         )
     }
 

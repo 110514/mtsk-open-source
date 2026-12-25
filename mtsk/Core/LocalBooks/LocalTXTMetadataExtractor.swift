@@ -45,7 +45,7 @@ enum LocalTXTMetadataExtractor {
         options: [.caseInsensitive]
     )
     private static let trailingNoiseRegex = try? NSRegularExpression(
-        pattern: #"(?:[ \t　_\-—]+(?:已完结|完结|全本|精校版?|校对版?|无删减版?|完整版|全集|TXT下载|TXT|番外全))+(?:[ \t　]+\d{1,2})?$"#,
+        pattern: #"(?:[ \t　_\-—]+(?:已完结|完结|全本精校版?|全本|精校版?|校对版?|无删减版?|完整版|全集|TXT下载|TXT|番外全))+(?:[ \t　]+\d{1,2})?$"#,
         options: [.caseInsensitive]
     )
     private static let guillemetTitleRegex = try? NSRegularExpression(

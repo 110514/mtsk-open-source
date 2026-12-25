@@ -28,6 +28,7 @@ struct ReadAloudMiniPillBar: View {
             content: ListeningMiniPillContent(
                 bookTitle: sessionStore.bookTitle,
                 chapterOrdinal: sessionStore.displayChapterOrdinal,
+                chapterTitle: sessionStore.currentChapterTitle,
                 sourceID: sessionStore.foregroundSourceID ?? "",
                 coverURL: sessionStore.coverURL,
                 coverLocalPath: sessionStore.coverLocalPath,

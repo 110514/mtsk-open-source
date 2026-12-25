@@ -9,7 +9,6 @@ import AVFoundation
 import Combine
 import Foundation
 import MediaPlayer
-import UIKit
 
 enum AudioPlaybackMode: String, CaseIterable, Identifiable {
     case listEndStop = "顺序播放"
@@ -79,8 +78,6 @@ final class AudioBookPlayerViewModel: ObservableObject {
     @Published private(set) var sleepTimerOption: ReadAloudSleepTimerOption = .off
     @Published private(set) var sleepTimerRemainingSeconds: Int?
     private var sleepTimer: Timer?
-    /// 「播完本章」到点后停在章末；下次播放从下一章开始，不重播章末或已设为跳过的片尾。
-    private var resumesAtNextChapter = false
 
     let bookID: String
     let bookTitle: String
@@ -111,13 +108,14 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playerFactory: (AVPlayerItem) -> AVPlayer
     private let playerItemFactory: (AVURLAsset) -> AVPlayerItem
     private var playerItem: AVPlayerItem?
-    private var requiresFreshStream = false
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var failedEndObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private weak var diagnosticLogger: AppLogger?
     private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private let backgroundKeepAlive: BackgroundPlaybackKeepAlive
@@ -126,13 +124,8 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playbackOwnership: PlaybackOwnership
     private let playbackClaim = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
     private nonisolated(unsafe) var ownershipObserver: NSObjectProtocol?
-    /// 离开播放页后，在途的加载与 readyToPlay 回调都不能再自动起播。
-    private var hasLeftPlayer = false
-    /// 给朗读/视频让路后，缓冲完成等自动起播不能把出声权抢回来；用户再次点播放才清除。
-    private var yieldedToOtherPlayback = false
-    private var wantsPlayback = true
-    private var isInterrupted = false
-    private var wasPlayingBeforeInterruption = false
+    private var playbackState = AudioBookPlaybackStateMachine()
+    private var hasLeftPlayer: Bool { playbackState.hasLeftPlayer }
     private var isStarting = false
     private var hasReadResumeProgress = false
     private var pendingResumeTime: TimeInterval?
@@ -159,10 +152,12 @@ final class AudioBookPlayerViewModel: ObservableObject {
         playerItemFactory: ((AVURLAsset) -> AVPlayerItem)? = nil,
         defaults: UserDefaults = .standard,
         playbackOwnership: PlaybackOwnership? = nil,
-        backgroundKeepAlive: BackgroundPlaybackKeepAlive = BackgroundPlaybackKeepAlive()
+        backgroundKeepAlive: BackgroundPlaybackKeepAlive = BackgroundPlaybackKeepAlive(),
+        diagnosticLogger: AppLogger? = nil
     ) {
         // 注入了播放器的（测试）用独立实例，避免并行用例互相让路。
         self.backgroundKeepAlive = backgroundKeepAlive
+        self.diagnosticLogger = diagnosticLogger
         self.playbackOwnership = playbackOwnership
             ?? (playerFactory == nil ? .shared : PlaybackOwnership(notificationCenter: NotificationCenter()))
         self.bookID = bookID
@@ -188,26 +183,35 @@ final class AudioBookPlayerViewModel: ObservableObject {
         let claim = playbackClaim
         ownershipObserver = self.playbackOwnership.observeOtherClaims(excluding: { claim }) { [weak self] in
             guard let self else { return }
-            // 缓冲中被接管也要记住，否则 readyToPlay 会自动起播并抢回出声权。
-            self.yieldedToOtherPlayback = true
-            if self.isPlaying { self.pausePlayback() }
-        }
-        backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.noteEnteredBackgroundForPlayback()
+            // 缓冲中被接管也要同步收回播放意图，避免 readyToPlay 抢回出声权、
+            // togglePlayPause 首次点击误判为暂停，或退后台误持保活任务。
+            self.playbackState.yieldToOtherPlayback()
+            if self.isPlaying {
+                self.pausePlayback(preservingIntent: true)
+            } else {
+                self.releaseBackgroundGapSustain()
             }
         }
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.releaseBackgroundGapSustain()
+        if let backgroundName = AppLifecycleNotification.didEnterBackground {
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: backgroundName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.noteEnteredBackgroundForPlayback()
+                }
+            }
+        }
+        if let foregroundName = AppLifecycleNotification.willEnterForeground {
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: foregroundName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.releaseBackgroundGapSustain()
+                }
             }
         }
     }
@@ -228,14 +232,11 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     /// 结束播放会话并交还锁屏按键与音频会话。
     func leave() {
-        hasLeftPlayer = true
+        playbackState.leave()
         artworkTask?.cancel()
         artworkTask = nil
         nowPlayingArtwork = nil
-        wantsPlayback = false
         invalidateSleepTimer()
-        resumesAtNextChapter = false
-        wasPlayingBeforeInterruption = false
         loadTask?.cancel()
         loadTask = nil
         isLoadingURL = false
@@ -249,6 +250,10 @@ final class AudioBookPlayerViewModel: ObservableObject {
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
             self.interruptionObserver = nil
+        }
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+            self.routeChangeObserver = nil
         }
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
@@ -330,34 +335,68 @@ final class AudioBookPlayerViewModel: ObservableObject {
             Task { @MainActor in
                 switch type {
                 case .began:
-                    self.wasPlayingBeforeInterruption = self.wantsPlayback && (self.isPlaying || self.pendingResumeTime != nil || self.isRestoringPosition)
-                    self.isInterrupted = true
+                    self.playbackState.interruptionBegan(
+                        isEffectivelyPlaying: self.isPlaying || self.pendingResumeTime != nil || self.isRestoringPosition
+                    )
+                    self.logDiagnostic("audioInterruptionBegan")
                     self.pausePlayback(preservingIntent: true)
                 case .ended:
-                    self.isInterrupted = false
-                    let shouldResume = self.wasPlayingBeforeInterruption && self.wantsPlayback
-                    self.wasPlayingBeforeInterruption = false
-                    if let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt,
-                       AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume),
-                       shouldResume {
+                    let shouldResumeOption = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt)
+                        .map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+                    let action = self.playbackState.interruptionEnded(shouldResumeOption: shouldResumeOption)
+                    self.logDiagnostic("audioInterruptionEnded")
+                    switch action {
+                    case .resume:
                         self.startPlayerPlaybackAutomatically()
-                    } else {
-                        self.wantsPlayback = false
+                    case .stop:
+                        break
+                    case .ignore:
+                        // 迟到结算已显式处理的中断：不改新播放意图。
+                        break
                     }
                 @unknown default:
                     break
                 }
             }
         }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                  reason == .oldDeviceUnavailable else {
+                return
+            }
+            Task { @MainActor in
+                // 耳机摘下/断连：暂停且不自动外放。路由消失常伴随中断开始，
+                // 但系统未必补发中断结束，清掉标志免得之后耳机续播被挡住。
+                self.playbackState.routeUnavailable()
+                self.logDiagnostic("audioRouteOldDeviceUnavailable")
+                self.pausePlayback(preservingIntent: true)
+            }
+        }
+    }
+
+    private func logDiagnostic(_ event: String) {
+        diagnosticLogger?.logRuntime(
+            "[audioBook.\(event)] playing=\(isPlaying) wants=\(playbackState.wantsPlayback) interrupted=\(playbackState.interruption.isInterrupted)",
+            category: "reader",
+            level: .info
+        )
     }
 
     private func setupRemoteCommands() {
         // Keep accepting Pause while the selected stream is buffering.
-        if !yieldedToOtherPlayback {
+        if playbackState.shouldClaimOwnershipForRemoteCommands {
             playbackOwnership.claim(playbackClaim)
         }
         playbackOwnership.registerRemoteCommands(for: playbackClaim) { [weak self] command in
             guard let self else { return }
+            self.logDiagnostic("remoteCommand.\(command)")
             switch command {
             case .play: self.resumePlayback()
             case .pause: self.pausePlayback()
@@ -404,41 +443,51 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     private func resumePlayback() {
-        guard !hasLeftPlayer else { return }
-        if resumesAtNextChapter {
-            resumesAtNextChapter = false
-            playNext()
-            return
+        // 用户明确续播（耳机/锁屏/界面）优先于残留中断标志：路由消失触发的
+        // 中断可能没有结束通知，标志卡住会让续播被 startPlayerPlaybackAutomatically 挡掉。
+        let outcome = playbackState.requestResume(
+            hasPlayer: player != nil,
+            playerOrItemFailed: playerItem?.status == .failed || player?.status == .failed,
+            isLoadingURL: isLoadingURL
+        )
+        if outcome.clearedInterruption {
+            logDiagnostic("resumeClearedInterruption")
         }
-        wantsPlayback = true
-        yieldedToOtherPlayback = false
-        let needsRefresh = requiresFreshStream || playerItem?.status == .failed || player?.status == .failed
-        if player == nil || needsRefresh {
-            guard !isLoadingURL else { return }
+        switch outcome.action {
+        case .ignore:
+            return
+        case .advanceToNextChapter:
+            activateAudioSessionIfNeeded()
+            playNext()
+        case .waitForInFlightLoad:
+            activateAudioSessionIfNeeded()
+        case .loadChapter(let forceRefresh):
+            activateAudioSessionIfNeeded()
             // 锁屏 Play 会先把 App 叫醒再进这个 Task；不先保活，取地址的请求会被挂起。
             sustainBackgroundGapIfNeeded()
             let generation = loadGeneration
             Task { [weak self] in
-                guard let self, !self.hasLeftPlayer, self.wantsPlayback, !self.isLoadingURL,
+                guard let self, self.playbackState.canAutoPlay, !self.isLoadingURL,
                       self.loadGeneration == generation else { return }
-                await self.loadCurrentChapter(forceRefresh: needsRefresh)
+                await self.loadCurrentChapter(forceRefresh: forceRefresh)
             }
-        } else {
+        case .startPlayback:
+            activateAudioSessionIfNeeded()
             startPlayerPlaybackAutomatically()
         }
     }
 
     func noteEnteredBackgroundForPlayback() {
-        guard !hasLeftPlayer, wantsPlayback else {
+        if playbackState.shouldSustainBackgroundGap(
+            isLoadingURL: isLoadingURL,
+            isWaitingToPlay: player?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            isPlaying: isPlaying,
+            currentTime: currentTime,
+            duration: duration
+        ) {
+            sustainBackgroundGapIfNeeded()
+        } else if !playbackState.canAutoPlay {
             releaseBackgroundGapSustain()
-            return
-        }
-        if isLoadingURL || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate {
-            sustainBackgroundGapIfNeeded()
-            return
-        }
-        if isPlaying, BackgroundPlaybackKeepAlive.shouldSustainDuringPlayback(currentTime: currentTime, duration: duration) {
-            sustainBackgroundGapIfNeeded()
         }
     }
 
@@ -543,23 +592,23 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     func selectChapter(_ chapter: ChapterItem, restartingCurrent: Bool = false) {
-        resumesAtNextChapter = false
+        guard !hasLeftPlayer else { return }
+        playbackState.clearNextChapterResume()
         if (chapter.id == currentChapter.id || chapter.id == resolvedCurrentChapterID), player != nil {
             if restartingCurrent {
+                playbackState.resetStreamAutoRefresh()
                 seek(to: AudioChapterSkipPolicy.interval(duration: duration, intro: skipIntroSeconds, outro: skipOutroSeconds)?.lowerBound ?? 0)
                 resumePlayback()
             }
             return
         }
+        guard playbackState.beginChapterSwitch() else { return }
         pausePlayback(preservingIntent: true)
         removePlayerObservers()
         player = nil
         playerItem = nil
-        requiresFreshStream = false
         pendingResumeTime = nil
         isRestoringPosition = false
-        wantsPlayback = true
-        yieldedToOtherPlayback = false
         currentChapter = chapter
         currentTime = 0
         duration = 0
@@ -583,16 +632,21 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     func togglePlayPause() {
-        if errorMessage == nil, wantsPlayback,
-           isPlaying || isLoadingURL || pendingResumeTime != nil || isRestoringPosition || isInterrupted {
+        switch playbackState.resolveTogglePlayPause(
+            hasError: errorMessage != nil,
+            isPlaying: isPlaying,
+            isLoadingURL: isLoadingURL,
+            hasPendingResumeTime: pendingResumeTime != nil,
+            isRestoringPosition: isRestoringPosition
+        ) {
+        case .pause:
             pausePlayback()
-        } else {
+        case .resume:
             resumePlayback()
         }
     }
 
     func playNext() {
-        yieldedToOtherPlayback = false
         switch playbackMode {
         case .singleLoop:
             seek(to: AudioChapterSkipPolicy.interval(duration: duration, intro: skipIntroSeconds, outro: skipOutroSeconds)?.lowerBound ?? 0)
@@ -624,7 +678,6 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     func playPrevious() {
-        yieldedToOtherPlayback = false
         guard let previous = previousChapter() else { return }
         selectChapter(previous)
     }
@@ -636,7 +689,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     func seek(to time: TimeInterval) {
         guard let player else { return }
         guard time.isFinite else { return }
-        resumesAtNextChapter = false
+        playbackState.clearNextChapterResume()
         pendingResumeTime = nil
         hasAppliedIntro = true
         let clamped = max(0, min(time, duration > 0 ? duration : time))
@@ -697,8 +750,8 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private func stopAtChapterEndIfRequested() -> Bool {
         guard sleepTimerOption == .endOfChapter else { return false }
         clearSleepTimer()
-        pausePlayback()
-        resumesAtNextChapter = true
+        playbackState.markStopAtChapterEnd()
+        pausePlayback(preservingIntent: true)
         return true
     }
 
@@ -804,15 +857,32 @@ final class AudioBookPlayerViewModel: ObservableObject {
         )
     }
 
+    func makeAuthRecoveryTicket() -> AudioBookPlaybackStateMachine.AuthRecoveryTicket {
+        playbackState.makeAuthRecoveryTicket(chapterID: currentChapter.id)
+    }
+
     func retry() {
+        guard playbackState.beginExplicitRetry() else { return }
+        let expectedGeneration = playbackState.intentGeneration
         Task { [weak self] in
-            _ = await self?.retryAfterAuthentication()
+            guard let self,
+                  self.playbackState.intentGeneration == expectedGeneration,
+                  self.playbackState.canAutoPlay else { return }
+            _ = await self.performRetryLoad()
         }
     }
 
     @discardableResult
-    func retryAfterAuthentication() async -> Bool {
-        guard !hasLeftPlayer else { return false }
+    func retryAfterAuthentication(
+        ticket: AudioBookPlaybackStateMachine.AuthRecoveryTicket
+    ) async -> AuthResumeOutcome {
+        guard playbackState.beginAuthRecovery(ticket: ticket, currentChapterID: currentChapter.id) else {
+            return .skipped
+        }
+        return await performRetryLoad() ? .resumed : .failed
+    }
+
+    private func performRetryLoad() async -> Bool {
         errorMessage = nil
         accessFailure = nil
         if !hasPlayableChapter {
@@ -827,7 +897,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private func loadCurrentChapter(forceRefresh: Bool = false) async {
         loadTask?.cancel()
         if forceRefresh {
-            requiresFreshStream = true
+            playbackState.markFreshStreamRequired()
             if player != nil {
                 pendingResumeTime = pendingResumeTime ?? currentTime
                 pausePlayback(preservingIntent: true)
@@ -915,14 +985,14 @@ final class AudioBookPlayerViewModel: ObservableObject {
         let newPlayer = playerFactory(item)
         playerItem = item
         player = newPlayer
-        requiresFreshStream = false
+        playbackState.markStreamLoaded()
         hasAppliedIntro = false
         didSkipTail = false
         isLoadingURL = false
 
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self, weak newPlayer] item, _ in
             Task { @MainActor in
-                guard let self, self.playerItem == item else { return }
+                guard let self, let newPlayer, self.playerItem == item, self.player === newPlayer else { return }
                 switch item.status {
                 case .readyToPlay:
                     let seconds = item.duration.seconds
@@ -935,14 +1005,13 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 case .failed:
                     // 部分有声源把 MP3 标为 video/mp4。仅在首次解析格式失败时重试一次，
                     // 仍使用原地址和请求头，并尊重切章、暂停和离开播放器的操作。
-                    if #available(iOS 17.0, *), !retryAsMP3, self.wantsPlayback,
-                       !self.hasLeftPlayer, !self.yieldedToOtherPlayback, !self.isInterrupted,
+                    if #available(iOS 17.0, *), !retryAsMP3, self.playbackState.canAutoPlay,
                        let failure = item.error as NSError?, failure.domain == AVFoundationErrorDomain,
                        [AVError.Code.fileFailedToParse.rawValue, AVError.Code.fileFormatNotRecognized.rawValue].contains(failure.code) {
                         self.playAudio(url: url, headers: headers, retryAsMP3: true)
                         return
                     }
-                    self.markPlaybackFailed(item.error?.localizedDescription ?? "音频加载失败")
+                    self.handlePlaybackFailure(item.error?.localizedDescription ?? "音频加载失败", item: item, failedPlayer: newPlayer)
                 default:
                     break
                 }
@@ -981,7 +1050,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         ) { [weak self, weak item] _ in
             let handleEnd: @MainActor () -> Void = {
                 guard let self, let item, self.playerItem === item,
-                      !self.hasLeftPlayer, self.wantsPlayback else { return }
+                      self.playbackState.canAutoPlay else { return }
                 // 不能再 hop 到 Task：回到 run loop 之前进程可能已被挂起，下一章永远不会加载。
                 if self.stopAtChapterEndIfRequested() { return }
                 self.sustainBackgroundGapIfNeeded()
@@ -1001,11 +1070,11 @@ final class AudioBookPlayerViewModel: ObservableObject {
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self, weak item] notification in
+        ) { [weak self, weak item, weak newPlayer] notification in
             let handleFailedEnd: @MainActor () -> Void = {
-                guard let self, let item, self.playerItem === item, !self.hasLeftPlayer else { return }
+                guard let self, let item, let newPlayer, self.playerItem === item, self.player === newPlayer, !self.hasLeftPlayer else { return }
                 let failure = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error) ?? item.error
-                self.markPlaybackFailed(failure?.localizedDescription ?? "音频播放中断")
+                self.handlePlaybackFailure(failure?.localizedDescription ?? "音频播放中断", item: item, failedPlayer: newPlayer)
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(handleFailedEnd)
@@ -1020,7 +1089,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
             let status = player.timeControlStatus
             Task { @MainActor [weak self] in
                 guard let self, self.player === player else { return }
-                if status == .waitingToPlayAtSpecifiedRate, self.wantsPlayback {
+                if status == .waitingToPlayAtSpecifiedRate, self.playbackState.canAutoPlay {
                     self.sustainBackgroundGapIfNeeded()
                 } else if status == .playing {
                     self.refreshAudiobookGapSustain()
@@ -1033,7 +1102,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     /// 缓冲完成、换章加载完成这类自动起播：页面已离开或刚给别的播放方让路时不起播。
     private func startPlayerPlaybackAutomatically() {
-        guard !hasLeftPlayer, !yieldedToOtherPlayback, wantsPlayback, !isInterrupted else {
+        guard playbackState.canAutoPlay else {
             releaseBackgroundGapSustain()
             return
         }
@@ -1067,15 +1136,52 @@ final class AudioBookPlayerViewModel: ObservableObject {
         }
     }
 
+    /// 播放条目失败：先自动 forceRefresh 重取一次新地址（缓存的签名地址可能已过期），
+    /// 同一章新条目第二次失败、或用户已暂停/离开/让路/被中断时才报错等手动重试。
+    /// 同一旧条目的重复失败通知合并忽略；刷新任务执行前复验失败的播放器/条目、
+    /// 章节世代与当前意图，排队后切章/暂停/离开的过期任务不执行。
+    private func handlePlaybackFailure(_ message: String, item: AVPlayerItem, failedPlayer: AVPlayer) {
+        let chapterKey = currentChapter.sourceID + "|" + currentChapter.url
+        switch playbackState.handlePlaybackFailure(
+            chapterKey: chapterKey,
+            playerID: ObjectIdentifier(failedPlayer).hashValue,
+            itemID: ObjectIdentifier(item).hashValue,
+            generation: loadGeneration
+        ) {
+        case .ignoreDuplicate:
+            return
+        case .fail:
+            markPlaybackFailed(message)
+        case .refresh:
+            guard let pending = playbackState.pendingAutoRefresh else {
+                markPlaybackFailed(message)
+                return
+            }
+            sustainBackgroundGapIfNeeded()
+            Task { [weak self] in
+                guard let self else { return }
+                let chapterKey = self.currentChapter.sourceID + "|" + self.currentChapter.url
+                guard self.playbackState.validatePendingRefresh(
+                    pending,
+                    chapterKey: chapterKey,
+                    playerID: self.player.map { ObjectIdentifier($0).hashValue },
+                    itemID: self.playerItem.map { ObjectIdentifier($0).hashValue },
+                    generation: self.loadGeneration
+                ) else { return }
+                await self.loadCurrentChapter(forceRefresh: true)
+            }
+        }
+    }
+
     private func markPlaybackFailed(_ message: String) {
-        requiresFreshStream = true
-        pausePlayback()
+        playbackState.markPlaybackFailed()
+        pausePlayback(preservingIntent: true)
         isLoadingURL = false
         errorMessage = message
     }
 
     private func pausePlayback(preservingIntent: Bool = false) {
-        if !preservingIntent { wantsPlayback = false }
+        playbackState.pause(preservingIntent: preservingIntent)
         player?.pause()
         isPlaying = false
         updateNowPlayingInfo()
@@ -1085,7 +1191,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     /// 出声后续命交给 audio 后台模式；只在章尾或缓冲空隙持有后台任务。
     private func refreshAudiobookGapSustain() {
-        guard isPlaying, wantsPlayback else { return }
+        guard isPlaying, playbackState.canAutoPlay else { return }
         if BackgroundPlaybackKeepAlive.shouldSustainDuringPlayback(currentTime: currentTime, duration: duration) {
             sustainBackgroundGapIfNeeded()
         } else if currentTime > 0 {

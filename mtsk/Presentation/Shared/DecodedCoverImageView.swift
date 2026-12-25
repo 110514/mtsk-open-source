@@ -7,6 +7,23 @@
 
 import SwiftUI
 
+struct CoverImageDependencies {
+    let coverStore: CoverStore
+    let sourceRepository: SQLiteSourceRepository
+    let legadoImageDecoder: @MainActor () -> LegadoImageDecoder?
+}
+
+private struct CoverImageDependenciesKey: EnvironmentKey {
+    static let defaultValue: CoverImageDependencies? = nil
+}
+
+extension EnvironmentValues {
+    var coverImageDependencies: CoverImageDependencies? {
+        get { self[CoverImageDependenciesKey.self] }
+        set { self[CoverImageDependenciesKey.self] = newValue }
+    }
+}
+
 #if canImport(UIKit)
 import UIKit
 
@@ -158,7 +175,7 @@ struct DecodedCoverImageView<Placeholder: View>: View {
     var showsSpine: Bool = true
     let placeholder: () -> Placeholder
 
-    @EnvironmentObject private var container: DependencyContainer
+    @Environment(\.coverImageDependencies) private var coverDependencies
     @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: UIImage?
     /// `loadedImage` 属于哪个封面位（`recentKey`）：换了封面才清空，同一封面重新加载时不先闪回占位。
@@ -287,23 +304,25 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         }
         guard !Task.isCancelled else { return }
         // Fast path: already cached under the plain URL (no source lookup needed).
+        guard let coverDependencies else { return }
         if let raw = validRawURL,
            RemoteCoverPipeline.dataFromDataURL(raw) == nil,
-           let cachedPath = await container.coverStore.cachedPath(forRemoteURL: CoverRequestReference.strippedURL(raw)),
+           let cachedPath = await coverDependencies.coverStore.cachedPath(forRemoteURL: CoverRequestReference.strippedURL(raw)),
            let cached = await decodedImage(contentsOfFile: cachedPath) {
             commit(cached, loadID: currentID)
             return
         }
 
-        guard let rawURL = validRawURL else {
+        guard let rawURL = validRawURL,
+              let legadoImageDecoder = coverDependencies.legadoImageDecoder() else {
             return
         }
         guard let payload = await RemoteCoverPipeline.resolveCoverPayload(
             sourceID: sourceID,
             rawCoverURL: rawURL,
-            sourceRepository: container.sourceRepository,
-            coverStore: container.coverStore,
-            legadoImageDecoder: container.legadoImageDecoder
+            sourceRepository: coverDependencies.sourceRepository,
+            coverStore: coverDependencies.coverStore,
+            legadoImageDecoder: legadoImageDecoder
         ) else {
             return
         }
