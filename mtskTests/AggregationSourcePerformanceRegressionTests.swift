@@ -167,22 +167,32 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
 
         // 2. 取消后立即重开新加载：新加载进行中时 isLoading 保持 true，不因旧任务收尾被误清
         await gate.reset()
-        let secondLoad = Task { @MainActor in await viewModel.loadIfNeeded() }
+        let firstFinished = LockedCounter()
+        let secondLoad = Task { @MainActor in
+            await viewModel.loadIfNeeded()
+            firstFinished.increment()
+        }
         await gate.waitUntilEntered(count: 1)
         XCTAssertTrue(viewModel.isLoading)
 
-        // 3. 双等待者只取消其一：另一等待者仍拿到完整目录
+        // 3. 双等待者只取消其一：被取消方立即返回且不取消底层任务，另一等待者仍拿到完整目录
         let secondWaiter = Task { @MainActor in await viewModel.load() }
-        try await Task.sleep(nanoseconds: 30_000_000)
+        let bothJoined = await waitUntil(timeoutSeconds: 1.0) { viewModel.activeLoadWaiterCount == 2 }
+        XCTAssertTrue(bothJoined)
         secondLoad.cancel()
+        let firstReturned = await waitUntil(timeoutSeconds: 1.0) { firstFinished.value == 1 }
+        XCTAssertTrue(firstReturned, "Cancelled waiter must return promptly without waiting for surviving waiter")
         await secondLoad.value
         let cancelledDuringShared = await gate.cancelledCount
         XCTAssertEqual(cancelledDuringShared, 0)
+        XCTAssertEqual(viewModel.activeLoadWaiterCount, 1)
+        XCTAssertTrue(viewModel.isLoading)
 
         await gate.releaseAll()
         await secondWaiter.value
         XCTAssertEqual(viewModel.chapters.count, 4)
         XCTAssertFalse(viewModel.isLoading)
+        XCTAssertEqual(viewModel.activeLoadWaiterCount, 0)
     }
 
     // MARK: - 3. JSRuntime / LegadoRuleAnalyzer: 无 jsLib 池化复用、隔离与内存回收

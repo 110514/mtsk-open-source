@@ -48,7 +48,8 @@ final class ChapterListViewModel: ObservableObject {
     private var didAttemptProgressHydration = false
     private(set) var loadTask: Task<Void, Never>?
     private var activeLoadID: UUID?
-    private var activeLoadWaiters: Set<UUID> = []
+    private var activeLoadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var activeLoadWaiterCount: Int { activeLoadWaiters.count }
     private var stateGeneration = UUID()
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "mtsk", category: "chapter-list")
     /// When set, warnings/errors go to AppLogger and land in diagnostic
@@ -130,7 +131,6 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func cancelInFlightLoad() {
-        activeLoadWaiters.removeAll()
         activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
@@ -138,6 +138,15 @@ final class ChapterListViewModel: ObservableObject {
             didAttemptInitialLoad = false
         }
         isLoading = false
+        resumeAllLoadWaiters()
+    }
+
+    private func resumeAllLoadWaiters() {
+        let continuations = Array(activeLoadWaiters.values)
+        activeLoadWaiters.removeAll()
+        for continuation in continuations {
+            continuation.resume()
+        }
     }
 
     /// 目录页每次出现都重读进度：这个 view model 在详情页里复用，
@@ -217,42 +226,62 @@ final class ChapterListViewModel: ObservableObject {
         let generation = stateGeneration
         let loadID = UUID()
         activeLoadID = loadID
-        let task = Task { @MainActor [weak self] in
-            await self?.performLoad(forceRefresh: forceRefresh, generation: generation, loadID: loadID)
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoad(forceRefresh: forceRefresh, generation: generation, loadID: loadID)
+            if self.activeLoadID == loadID {
+                self.activeLoadID = nil
+                self.loadTask = nil
+                self.resumeAllLoadWaiters()
+            }
         }
         loadTask = task
         await awaitLoadTask(task)
-        if activeLoadID == loadID {
-            activeLoadID = nil
-        }
-        if loadTask == task {
-            loadTask = nil
-        }
     }
 
     private func awaitLoadTask(_ task: Task<Void, Never>) async {
         let waiterID = UUID()
-        activeLoadWaiters.insert(waiterID)
         await withTaskCancellationHandler {
-            await task.value
+            await withCheckedContinuation { continuation in
+                if loadTask != task {
+                    continuation.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    if activeLoadWaiters.isEmpty {
+                        activeLoadID = nil
+                        loadTask?.cancel()
+                        loadTask = nil
+                        if chapters.isEmpty {
+                            didAttemptInitialLoad = false
+                        }
+                        isLoading = false
+                    }
+                    continuation.resume()
+                    return
+                }
+                activeLoadWaiters[waiterID] = continuation
+            }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.removeLoadWaiter(waiterID, matching: task)
+            Task<Void, Never> { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelLoadWaiter(waiterID, matching: task)
             }
         }
-        activeLoadWaiters.remove(waiterID)
     }
 
-    private func removeLoadWaiter(_ waiterID: UUID, matching task: Task<Void, Never>) {
-        guard activeLoadWaiters.remove(waiterID) != nil else { return }
-        guard activeLoadWaiters.isEmpty, loadTask == task else { return }
-        activeLoadID = nil
-        loadTask?.cancel()
-        loadTask = nil
-        if chapters.isEmpty {
-            didAttemptInitialLoad = false
+    private func cancelLoadWaiter(_ waiterID: UUID, matching task: Task<Void, Never>) {
+        guard let continuation = activeLoadWaiters.removeValue(forKey: waiterID) else { return }
+        if activeLoadWaiters.isEmpty, loadTask == task {
+            activeLoadID = nil
+            loadTask?.cancel()
+            loadTask = nil
+            if chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
+            isLoading = false
         }
-        isLoading = false
+        continuation.resume()
     }
 
     private func performLoad(forceRefresh: Bool, generation: UUID, loadID: UUID) async {
@@ -545,10 +574,10 @@ final class ChapterListViewModel: ObservableObject {
     ) {
         let newGeneration = UUID()
         stateGeneration = newGeneration
-        activeLoadWaiters.removeAll()
         activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
 
         // The cancelled load can no longer clear its own spinner: `performLoad` only resets
         // `isLoading` when its generation still matches, and the generation just changed. The
@@ -579,10 +608,10 @@ final class ChapterListViewModel: ObservableObject {
         sourceSwitchConflict = nil
         let newGeneration = UUID()
         stateGeneration = newGeneration
-        activeLoadWaiters.removeAll()
         activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
         isLoading = false
 
         // Read into locals first; shared state is only touched after the
