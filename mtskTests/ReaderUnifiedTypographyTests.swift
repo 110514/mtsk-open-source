@@ -1011,6 +1011,8 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
         let inputRange = ReaderTypographyLimits.titleSpacingInput
         var prefs = ReaderLayoutPreferences(snapshot: ReaderLayoutSnapshot(), fontName: "", layoutPresetID: "default1")
         prefs.topMargin = -53
+        prefs.showChapterTitle = false
+        prefs.pageInfoBars.headerLeading = []
         let viewportSize = CGSize(width: 393, height: 852)
         let safeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
         let reference = ReaderViewportLayout.make(

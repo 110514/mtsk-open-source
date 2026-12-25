@@ -189,11 +189,12 @@ private actor AccessWallRunnerStub: SourceActionRunning {
     ) async throws -> (ChapterContentModel, SourceRunReport) {
         contentCalls += 1
         let body: String
+        // 各段不同，避免正文去重将长章节压缩成单行。
+        let paragraphs = (1...30).map { "第\($0)段，少年沿着长街缓步前行，雾气在巷口慢慢散开，远处传来钟楼的报时声。" }.joined(separator: "\n")
         if loggedIn {
-            body = "增加自己下次登录后存活的概率。\n"
-                + String(repeating: "少年沿着长街缓步前行，雾气在巷口慢慢散开，远处传来钟楼的报时声。\n", count: 30)
+            body = "增加自己下次登录后存活的概率。\n" + paragraphs
         } else {
-            body = String(repeating: "少年沿着长街缓步前行，雾气在巷口慢慢散开，远处传来钟楼的报时声。\n", count: 30)
+            body = paragraphs
                 + "\n请登录后继续阅读。"
         }
         if LegadoContentPostProcessor.accessWallKind(in: body, readableContent: body) != nil {

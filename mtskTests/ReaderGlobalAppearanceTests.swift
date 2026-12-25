@@ -519,7 +519,9 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         XCTAssertEqual(ReaderTypographyLimits.titleSpacingInput, 0...300)
         XCTAssertEqual(ReaderTypographyLimits.titleTopSpacingInput, -120...300)
 
-        let zeroSafePrefs = ReaderLayoutPreferences(snapshot: ReaderLayoutSnapshot(), fontName: "", layoutPresetID: "default1")
+        var zeroSafePrefs = ReaderLayoutPreferences(snapshot: ReaderLayoutSnapshot(), fontName: "", layoutPresetID: "default1")
+        zeroSafePrefs.showChapterTitle = false
+        zeroSafePrefs.pageInfoBars.headerLeading = []
         let dynamicIslandRanges = ReaderViewportLayout.effectiveTitleTopSpacingRanges(
             for: zeroSafePrefs,
             viewportSize: CGSize(width: 393, height: 852),
@@ -528,6 +530,15 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         )
         XCTAssertEqual(dynamicIslandRanges.step, -67...100)
         XCTAssertEqual(dynamicIslandRanges.input, -67...300)
+
+        var protectedPrefs = zeroSafePrefs
+        protectedPrefs.showChapterTitle = true
+        protectedPrefs.pageInfoBars.headerLeading = [.chapterTitle]
+        let protectedRange = ReaderViewportLayout.effectiveTitleTopSpacingRanges(
+            for: protectedPrefs, viewportSize: CGSize(width: 393, height: 852),
+            safeAreaInsets: UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0), isScroll: false
+        )
+        XCTAssertEqual(protectedRange.input.lowerBound, -4)
 
         var decoupledPrefs = zeroSafePrefs
         decoupledPrefs.topMargin = 55
@@ -789,7 +800,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         let viewportBounds = CGRect(x: 0, y: 0, width: 393, height: 852)
         let doubleColBounds = CGRect(x: 0, y: 0, width: 1024, height: 768)
 
-        let visibleHeader = ReaderPageInfoVisibility(
+        var visibleHeader = ReaderPageInfoVisibility(
             showChapterTitle: true,
             showChapterProgress: true,
             showBookProgress: true,
@@ -797,6 +808,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             showBattery: true,
             showBatteryLevel: true
         )
+        visibleHeader.pageInfoBars.headerLeading = [.chapterTitle]
         let hiddenHeader = ReaderPageInfoVisibility(
             showChapterTitle: false,
             showChapterProgress: true,
@@ -835,16 +847,21 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         vc.pageInfoVisibility = visibleHeader
         vc.pageInfoSnapshot = ReaderPageInfoSnapshot(clockText: "09:41", batteryLevel: 0.8)
         vc.totalChapterCount = 5
+        func headerText() -> String? {
+            vc.headerBarView.subviews.compactMap { $0 as? UILabel }
+                .first { $0.accessibilityIdentifier == "reader.page.title" }?.text
+        }
 
         // 1. Page 0 with valid titleBlock: header hidden, footer/time/battery/progress intact, body rect unchanged.
         vc.pageModel = ch1Page0
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
-        XCTAssertNil(vc.titleLabel.text)
-        XCTAssertFalse(vc.footerWidget.isHidden)
-        XCTAssertFalse(vc.timeLabel.isHidden)
-        XCTAssertFalse(vc.progressLabel.isHidden)
-        XCTAssertFalse(vc.batteryLabel.isHidden)
+        XCTAssertTrue(vc.headerBarView.isHidden)
+        XCTAssertNil(headerText())
+        XCTAssertFalse(vc.footerBarView.isHidden)
+        let labels = vc.footerBarView.subviews.compactMap { $0 as? UILabel }
+        XCTAssertTrue(labels.contains { $0.text == "09:41" })
+        XCTAssertTrue(labels.contains { $0.accessibilityIdentifier == "reader.progress" })
+        XCTAssertTrue(vc.footerBarView.subviews.contains { $0 is MTSKBatteryIndicatorView })
         let expectedHeadingHeight = ch1Page0.titleBlock?.height ?? 0
         XCTAssertEqual(vc.textViewL.frame.minY, ch1.viewportLayout.body.minY + expectedHeadingHeight, accuracy: 0.5)
         XCTAssertEqual(vc.textViewL.frame.height, ch1.viewportLayout.columnSize.height - expectedHeadingHeight, accuracy: 0.5)
@@ -852,35 +869,35 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         // 2. Forward flip to Page 1+: header restores when showChapterTitle == true.
         vc.pageModel = ch1Page1
         vc.view.layoutIfNeeded()
-        XCTAssertFalse(vc.titleLabel.isHidden)
-        XCTAssertEqual(vc.titleLabel.text, longTitle)
+        XCTAssertFalse(vc.headerBarView.isHidden)
+        XCTAssertEqual(headerText(), longTitle)
         XCTAssertEqual(vc.textViewL.frame, ch1.viewportLayout.body)
 
         // Respects user setting when showChapterTitle == false on Page 1+.
         vc.pageInfoVisibility = hiddenHeader
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
-        XCTAssertNil(vc.titleLabel.text)
+        XCTAssertTrue(vc.headerBarView.isHidden)
+        XCTAssertNil(headerText())
         vc.pageInfoVisibility = visibleHeader
         vc.view.layoutIfNeeded()
-        XCTAssertFalse(vc.titleLabel.isHidden)
+        XCTAssertFalse(vc.headerBarView.isHidden)
 
         // 3. Cross-chapter forward flip (Ch1 P1 -> Ch2 P0): hides header again.
         vc.pageModel = ch2Page0
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
-        XCTAssertNil(vc.titleLabel.text)
+        XCTAssertTrue(vc.headerBarView.isHidden)
+        XCTAssertNil(headerText())
 
         // 4. Reverse cross-chapter flip (Ch2 P0 -> Ch1 P1): restores Ch1 header.
         vc.pageModel = ch1Page1
         vc.view.layoutIfNeeded()
-        XCTAssertFalse(vc.titleLabel.isHidden)
-        XCTAssertEqual(vc.titleLabel.text, longTitle)
+        XCTAssertFalse(vc.headerBarView.isHidden)
+        XCTAssertEqual(headerText(), longTitle)
 
         // 5. Reverse flip back to Ch1 P0: hides header again.
         vc.pageModel = ch1Page0
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
+        XCTAssertTrue(vc.headerBarView.isHidden)
 
         // 6. Page 0 without valid titleBlock (titleBlock == nil): keeps header visible per user setting.
         let ch1Page0NoTitleBlock = MTSKPageViewModel(
@@ -894,14 +911,14 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         )
         vc.pageModel = ch1Page0NoTitleBlock
         vc.view.layoutIfNeeded()
-        XCTAssertFalse(vc.titleLabel.isHidden)
-        XCTAssertEqual(vc.titleLabel.text, longTitle)
+        XCTAssertFalse(vc.headerBarView.isHidden)
+        XCTAssertEqual(headerText(), longTitle)
 
         // Nil reset leaves no stale header text.
         vc.pageModel = nil
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
-        XCTAssertNil(vc.titleLabel.text)
+        XCTAssertTrue(vc.headerBarView.isHidden)
+        XCTAssertNil(headerText())
 
         // 7. iPad double-column spread: Page 0 hides header, Page 1 shows header.
         let doubleCol = MTSKReaderTypesettingPipeline.renderChapter(
@@ -917,11 +934,11 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         vc.view.frame = doubleColBounds
         vc.pageModel = doubleCol.pageModels[0]
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.titleLabel.isHidden)
+        XCTAssertTrue(vc.headerBarView.isHidden)
         vc.pageModel = doubleCol.pageModels[1]
         vc.view.layoutIfNeeded()
-        XCTAssertFalse(vc.titleLabel.isHidden)
-        XCTAssertEqual(vc.titleLabel.text, "第三章 双栏测试")
+        XCTAssertFalse(vc.headerBarView.isHidden)
+        XCTAssertEqual(headerText(), "第三章 双栏测试")
 
         // 8. Fullscreen vs editor preview visibility & focus mode parity.
         // Fullscreen strictly enforces chapter-first-page header deduplication regardless of activeSection.
@@ -969,9 +986,9 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         )
         XCTAssertTrue(fullscreenScroll.pageInfoVisibility.showChapterTitle)
 
-        // Editor prioritizes the active element when header and heading overlap at default topSpacing == 0,
-        // and keeps both visible once titleTopSpacing clears the header band.
-        let editorDefaultOverlap = ReaderLivePreviewView.effectiveTopElementVisibility(
+        // A visible header now reserves space above the heading, even at zero spacing.
+        XCTAssertGreaterThanOrEqual(ch1.viewportLayout.chapterHeadingBaselineY, ch1.viewportLayout.title.maxY)
+        let editorDefaultBody = ReaderLivePreviewView.effectiveTopElementVisibility(
             for: ch1Page0,
             visibility: visibleHeader,
             viewportLayout: ch1.viewportLayout,
@@ -979,8 +996,8 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             isFullscreen: false,
             activeSection: .body
         )
-        XCTAssertFalse(editorDefaultOverlap.pageInfoVisibility.showChapterTitle)
-        XCTAssertTrue(editorDefaultOverlap.showsChapterHeading)
+        XCTAssertTrue(editorDefaultBody.pageInfoVisibility.showChapterTitle)
+        XCTAssertTrue(editorDefaultBody.showsChapterHeading)
 
         let editorDefaultHeaderFocus = ReaderLivePreviewView.effectiveTopElementVisibility(
             for: ch1Page0,
@@ -991,7 +1008,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             activeSection: .header
         )
         XCTAssertTrue(editorDefaultHeaderFocus.pageInfoVisibility.showChapterTitle)
-        XCTAssertFalse(editorDefaultHeaderFocus.showsChapterHeading)
+        XCTAssertTrue(editorDefaultHeaderFocus.showsChapterHeading)
 
         let ch1NonOverlap = MTSKReaderTypesettingPipeline.renderChapter(
             text: longBody,
@@ -1210,7 +1227,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             horizontalPadding: 20,
             topMargin: 20,
             bottomMargin: 0,
-            pageInfoVisibility: showHeader
+            pageInfoVisibility: ReaderPageInfoVisibility(showChapterTitle: false)
         )
         let baseBody = Array(repeating: "暮色沿着青石长街缓缓漫开，檐下灯笼逐一亮起，暖黄的光晕落在微湿的石板路上。", count: 35)
             .joined(separator: "\n\n")
