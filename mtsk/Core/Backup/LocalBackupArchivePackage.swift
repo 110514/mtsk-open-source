@@ -48,6 +48,7 @@ enum LocalBackupArchiveError: LocalizedError {
     case emptySelection
     case invalidArchive(String)
     case missingAsset(String)
+    case assetChanged(String)
     case tooLarge(String)
     case configurationFileDetected
 
@@ -58,6 +59,8 @@ enum LocalBackupArchiveError: LocalizedError {
         case .invalidArchive(let reason):
             return reason
         case .missingAsset(let reason):
+            return reason
+        case .assetChanged(let reason):
             return reason
         case .tooLarge(let reason):
             return reason
@@ -418,9 +421,30 @@ enum LocalBackupArchiveWriter {
                 throw LocalBackupArchiveError.missingAsset(String(localized: "缺少待备份的文件：\(asset.sourceURL.lastPathComponent)"))
             }
             let entry: ICloudBackupPackage.Entry
-            if let precomputed = asset.precomputedEntry,
-               precomputed.bytes >= 0,
-               precomputed.bytes <= asset.maximumBytes {
+            if let precomputed = asset.precomputedEntry {
+                guard precomputed.bytes <= asset.maximumBytes else {
+                    throw LocalBackupArchiveError.tooLarge(
+                        String(localized: "待备份文件超过大小上限：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
+                guard precomputed.bytes >= 0, Self.isValidSHA256Hex(precomputed.sha256) else {
+                    throw LocalBackupArchiveError.invalidArchive(
+                        String(localized: "待备份文件摘要无效：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
+                let liveSize: Int64
+                do {
+                    liveSize = Int64(try ICloudBackupPackage.regularFileSize(asset.sourceURL))
+                } catch {
+                    throw LocalBackupArchiveError.assetChanged(
+                        String(localized: "备份期间文件状态已变更，已取消本次备份，请重试：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
+                guard liveSize == precomputed.bytes else {
+                    throw LocalBackupArchiveError.assetChanged(
+                        String(localized: "备份期间文件已变更，已取消本次备份，请重试：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
                 entry = precomputed
             } else {
                 entry = try ICloudBackupPackage.digest(asset.sourceURL, limit: asset.maximumBytes)
@@ -482,7 +506,41 @@ enum LocalBackupArchiveWriter {
             try writer.add(name: LocalBackupArchiveFormat.payloadFileName, data: prepared.payloadData)
             for asset in prepared.assets {
                 try Task.checkCancellation()
-                try writer.add(name: asset.archivePath, file: asset.sourceURL)
+                guard let expected = prepared.files[asset.archivePath] else {
+                    throw LocalBackupArchiveError.invalidArchive(
+                        String(localized: "备份清单缺少待写入文件的摘要信息：\(asset.archivePath)")
+                    )
+                }
+                guard FileManager.default.fileExists(atPath: asset.sourceURL.path) else {
+                    throw LocalBackupArchiveError.missingAsset(
+                        String(localized: "备份期间文件已缺失，已取消本次备份：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
+                var actualHash = SHA256()
+                let writtenBytes: Int64
+                do {
+                    writtenBytes = try writer.add(
+                        name: asset.archivePath,
+                        file: asset.sourceURL,
+                        expectedSize: expected.bytes
+                    ) { chunk in
+                        actualHash.update(data: chunk)
+                    }
+                } catch LocalBookArchiveError.tooLarge {
+                    throw LocalBackupArchiveError.tooLarge(
+                        String(localized: "备份总大小超过 4 GB 上限，请取消勾选部分大体积文件后重试。")
+                    )
+                } catch LocalBookArchiveError.invalid(_) {
+                    throw LocalBackupArchiveError.assetChanged(
+                        String(localized: "备份期间文件已变更，已取消本次备份，请重试：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
+                let actualSHA256 = actualHash.finalize().map { String(format: "%02x", $0) }.joined()
+                guard writtenBytes == expected.bytes, actualSHA256 == expected.sha256 else {
+                    throw LocalBackupArchiveError.assetChanged(
+                        String(localized: "备份期间文件已变更，已取消本次备份，请重试：\(asset.sourceURL.lastPathComponent)")
+                    )
+                }
             }
             try writer.finish()
             return destinationURL
@@ -490,6 +548,10 @@ enum LocalBackupArchiveWriter {
             try? FileManager.default.removeItem(at: destinationURL)
             throw error
         }
+    }
+
+    private static func isValidSHA256Hex(_ sha256: String) -> Bool {
+        sha256.count == 64 && sha256.allSatisfy { "0123456789abcdef".contains($0) }
     }
 
     static func write(

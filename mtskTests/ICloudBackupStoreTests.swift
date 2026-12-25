@@ -391,4 +391,213 @@ final class ICloudBackupStoreTests: XCTestCase {
         preparedRestore.cleanup()
         XCTAssertFalse(FileManager.default.fileExists(atPath: extractedRoot.path))
     }
+
+    func testWriteRejectsAssetContentChangeBetweenPrepareAndWriteAndRemovesTempArchive() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("icloud-asset-drift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let originalFontData = Data("fake-font-v1!!!".utf8)
+        let sameLengthMutatedFontData = Data("fake-font-v2!!!".utf8)
+        XCTAssertEqual(originalFontData.count, sameLengthMutatedFontData.count)
+        let longerMutatedFontData = Data("fake-font-v2-longer-payload".utf8)
+
+        let fontURL = baseDir.appendingPathComponent("demo.ttf")
+        try originalFontData.write(to: fontURL)
+        let digest = try ICloudBackupPackage.digest(fontURL, limit: LocalBackupArchiveFormat.maximumFontFileBytes)
+
+        var fontPayload = LocalBackupArchivePayload()
+        fontPayload.customFonts = [
+            BackupFontRecord(
+                postScriptName: "DemoFont",
+                title: "Demo Font",
+                fileExtension: "ttf",
+                archivePath: "fonts/\(digest.sha256).ttf",
+                bytes: digest.bytes,
+                sha256: digest.sha256
+            )
+        ]
+        let precomputedAsset = LocalBackupAssetFile(
+            archivePath: "fonts/\(digest.sha256).ttf",
+            sourceURL: fontURL,
+            maximumBytes: LocalBackupArchiveFormat.maximumFontFileBytes,
+            precomputedEntry: digest
+        )
+        let preparedFont = try LocalBackupArchiveWriter.prepare(
+            payload: fontPayload,
+            includedItems: [.customFonts],
+            assets: [precomputedAsset]
+        )
+
+        // 1. 准备与写入之间发生同长度内容变更：必须依赖实际写出字节的 SHA-256 拦截并删除暂存归档。
+        try sameLengthMutatedFontData.write(to: fontURL)
+        let sameLenArchiveURL = baseDir.appendingPathComponent("same-len.mtskarchive")
+        XCTAssertThrowsError(try LocalBackupArchiveWriter.write(prepared: preparedFont, to: sameLenArchiveURL)) { error in
+            guard case LocalBackupArchiveError.assetChanged(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.assetChanged, got: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sameLenArchiveURL.path))
+
+        // 2. 准备与写入之间发生体积变更：首遍扫描即拦截并删除暂存归档。
+        try longerMutatedFontData.write(to: fontURL)
+        let longerArchiveURL = baseDir.appendingPathComponent("longer.mtskarchive")
+        XCTAssertThrowsError(try LocalBackupArchiveWriter.write(prepared: preparedFont, to: longerArchiveURL)) { error in
+            guard case LocalBackupArchiveError.assetChanged(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.assetChanged, got: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: longerArchiveURL.path))
+
+        // 3. 准备与写入之间文件被删除：抛出缺失错误并删除暂存归档。
+        try FileManager.default.removeItem(at: fontURL)
+        let deletedArchiveURL = baseDir.appendingPathComponent("deleted.mtskarchive")
+        XCTAssertThrowsError(try LocalBackupArchiveWriter.write(prepared: preparedFont, to: deletedArchiveURL)) { error in
+            guard case LocalBackupArchiveError.missingAsset(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.missingAsset, got: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deletedArchiveURL.path))
+
+        // 4. 对照：恢复原文件内容后写入成功，且生成的归档可通过恢复期完整校验。
+        try originalFontData.write(to: fontURL)
+        let validArchiveURL = baseDir.appendingPathComponent("valid.mtskarchive")
+        _ = try LocalBackupArchiveWriter.write(prepared: preparedFont, to: validArchiveURL)
+        let validated = try LocalBackupArchiveReader.readAndValidateArchive(at: validArchiveURL)
+        validated.cleanup()
+
+        // 5. 未传 precomputedEntry 的普通资产（如本地书自定义封面）在准备与写入间同长度变更时同样被拦截。
+        let coverURL = baseDir.appendingPathComponent("cover.jpg")
+        try Data("cover-bytes-v1".utf8).write(to: coverURL)
+        var coverPayload = LocalBackupArchivePayload()
+        coverPayload.bookshelf = BackupBookshelfPayload(
+            onlineBooks: [],
+            onlineExtras: [],
+            readingModeOverrideJSON: nil,
+            localMetadata: [
+                BackupLocalBookShelfMetadataRecord(
+                    id: "book-1",
+                    title: "测试书",
+                    author: "作者",
+                    tags: nil,
+                    introduction: nil,
+                    txtChapterPattern: nil,
+                    txtChapterTitleReplacement: nil,
+                    fanjianMode: nil,
+                    customCoverArchivePath: "covers/book-1/cover.jpg"
+                )
+            ]
+        )
+        let coverAsset = LocalBackupAssetFile(
+            archivePath: "covers/book-1/cover.jpg",
+            sourceURL: coverURL,
+            maximumBytes: 20 * 1024 * 1024
+        )
+        let preparedCover = try LocalBackupArchiveWriter.prepare(
+            payload: coverPayload,
+            includedItems: [.bookshelf],
+            assets: [coverAsset]
+        )
+        try Data("cover-bytes-v2".utf8).write(to: coverURL)
+        let coverArchiveURL = baseDir.appendingPathComponent("cover-mutated.mtskarchive")
+        XCTAssertThrowsError(try LocalBackupArchiveWriter.write(prepared: preparedCover, to: coverArchiveURL)) { error in
+            guard case LocalBackupArchiveError.assetChanged(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.assetChanged, got: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: coverArchiveURL.path))
+    }
+
+    func testPrepareRejectsStalePrecomputedSizeAndNonRegularAsset() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("icloud-prepare-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let fontURL = baseDir.appendingPathComponent("demo.ttf")
+        try Data("font-v1".utf8).write(to: fontURL)
+        let digest = try ICloudBackupPackage.digest(fontURL, limit: LocalBackupArchiveFormat.maximumFontFileBytes)
+
+        var payload = LocalBackupArchivePayload()
+        payload.customFonts = [
+            BackupFontRecord(
+                postScriptName: "DemoFont",
+                title: "Demo Font",
+                fileExtension: "ttf",
+                archivePath: "fonts/\(digest.sha256).ttf",
+                bytes: digest.bytes,
+                sha256: digest.sha256
+            )
+        ]
+        let asset = LocalBackupAssetFile(
+            archivePath: "fonts/\(digest.sha256).ttf",
+            sourceURL: fontURL,
+            maximumBytes: LocalBackupArchiveFormat.maximumFontFileBytes,
+            precomputedEntry: digest
+        )
+
+        // 1. 采集到 prepare 之间文件体积变化，prepare 立即拒绝而不沿用过期摘要。
+        try Data("font-v1-extended".utf8).write(to: fontURL)
+        XCTAssertThrowsError(
+            try LocalBackupArchiveWriter.prepare(payload: payload, includedItems: [.customFonts], assets: [asset])
+        ) { error in
+            guard case LocalBackupArchiveError.assetChanged(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.assetChanged, got: \(error)")
+                return
+            }
+        }
+
+        // 2. 文件被替换为符号链接时拒绝打包。
+        let targetURL = baseDir.appendingPathComponent("other.ttf")
+        try Data("font-v1".utf8).write(to: targetURL)
+        try FileManager.default.removeItem(at: fontURL)
+        try FileManager.default.createSymbolicLink(at: fontURL, withDestinationURL: targetURL)
+        XCTAssertThrowsError(
+            try LocalBackupArchiveWriter.prepare(payload: payload, includedItems: [.customFonts], assets: [asset])
+        ) { error in
+            guard case LocalBackupArchiveError.assetChanged(_) = error else {
+                XCTFail("Expected LocalBackupArchiveError.assetChanged, got: \(error)")
+                return
+            }
+        }
+    }
+
+    func testStoredZipWriterVerifiesExpectedSizeAndStreamsExactWrittenChunks() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stored-zip-verify-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let content = Data("streaming-zip-payload-0123456789".utf8)
+        let sourceURL = baseDir.appendingPathComponent("payload.bin")
+        try content.write(to: sourceURL)
+
+        let okZipURL = baseDir.appendingPathComponent("ok.zip")
+        var streamed = Data()
+        var writer = try StoredZipWriter(url: okZipURL)
+        let writtenBytes = try writer.add(name: "payload.bin", file: sourceURL, expectedSize: Int64(content.count)) { chunk in
+            streamed.append(chunk)
+        }
+        try writer.finish()
+        XCTAssertEqual(writtenBytes, Int64(content.count))
+        XCTAssertEqual(streamed, content)
+
+        for wrongSize in [Int64(content.count - 1), Int64(content.count + 1)] {
+            let badZipURL = baseDir.appendingPathComponent("bad-\(wrongSize).zip")
+            var badWriter = try StoredZipWriter(url: badZipURL)
+            XCTAssertThrowsError(
+                try badWriter.add(name: "payload.bin", file: sourceURL, expectedSize: wrongSize) { _ in }
+            ) { error in
+                guard case LocalBookArchiveError.invalid(_) = error else {
+                    XCTFail("Expected LocalBookArchiveError.invalid, got: \(error)")
+                    return
+                }
+            }
+        }
+    }
 }
