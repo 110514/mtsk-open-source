@@ -61,8 +61,9 @@ struct VideoPlayerView: View {
             }
             // 横屏全屏退回竖屏后系统安全区可能仍是横屏旧值（顶部控件顶到状态栏），
             // 显式按记住的竖屏安全区留白，不只靠系统刷新；切后台重排才恢复即此因。
+            // 只扣一次：内容高度扣掉顶部留白，padding 再补回，总高仍为容器高，底部边界不变。
+            .frame(height: VideoFullscreenPolicy.contentHeight(containerHeight: proxy.size.height, topInset: topInset), alignment: .top)
             .padding(.top, topInset)
-            .frame(height: max(0, proxy.size.height - topInset), alignment: .top)
             .ignoresSafeArea(.container, edges: .top)
             .onAppear {
                 if !landscape {
@@ -845,6 +846,11 @@ enum VideoFullscreenPolicy {
     static func topSafeInset(mode: VideoPlayerLayoutMode, reported: CGFloat, rememberedPortrait: CGFloat) -> CGFloat {
         if mode.isLandscape { return 0 }
         return max(reported, rememberedPortrait)
+    }
+
+    /// 内容高度：容器高只扣一次顶部留白，与 padding 相加后总高等于容器高。
+    static func contentHeight(containerHeight: CGFloat, topInset: CGFloat) -> CGFloat {
+        max(0, containerHeight - topInset)
     }
 
     static func episodeDrawerWidth(for mode: VideoPlayerLayoutMode, containerWidth: CGFloat) -> CGFloat {
