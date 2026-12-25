@@ -44,6 +44,17 @@ final class ReaderCatalogCacheRefreshCoordinator {
     deinit { task?.cancel() }
 }
 
+private struct CatalogCacheRepositoryKey: EnvironmentKey {
+    static let defaultValue: SQLiteCacheRepository? = nil
+}
+
+extension EnvironmentValues {
+    var catalogCacheRepository: SQLiteCacheRepository? {
+        get { self[CatalogCacheRepositoryKey.self] }
+        set { self[CatalogCacheRepositoryKey.self] = newValue }
+    }
+}
+
 /// Observes the persisted content of a visible catalog, including catalogs populated in stages.
 struct CatalogCacheMarks: ViewModifier {
     let snapshot: ChapterCatalogSnapshot
@@ -52,7 +63,7 @@ struct CatalogCacheMarks: ViewModifier {
     let bookURL: String?
     var offsets: [Int]? = nil
     @Binding var cachedIDs: Set<String>
-    @EnvironmentObject private var container: DependencyContainer
+    @Environment(\.catalogCacheRepository) private var cacheRepository
     @State private var coordinator = ReaderCatalogCacheRefreshCoordinator()
     @State private var isVisible = false
 
@@ -61,7 +72,7 @@ struct CatalogCacheMarks: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let repository = container.cacheRepository
+        let repository = cacheRepository
         return content
             .task(id: request) {
                 guard !Task.isCancelled else { return }
@@ -75,7 +86,7 @@ struct CatalogCacheMarks: ViewModifier {
             }
             .onReceive(NotificationCenter.default.publisher(for: SQLiteCacheRepository.chapterContentDidChange)
                 .filter { note in
-                    guard (note.object as? SQLiteCacheRepository) === repository else { return false }
+                    guard let repository, (note.object as? SQLiteCacheRepository) === repository else { return false }
                     let changedSource = note.userInfo?["sourceID"] as? String
                     return changedSource == nil || changedSource == sourceID
                 }
@@ -87,14 +98,14 @@ struct CatalogCacheMarks: ViewModifier {
     }
 
     private func refresh() {
-        guard snapshot.chapterIDsBySource[sourceID] != nil else {
+        guard let repository = cacheRepository, snapshot.chapterIDsBySource[sourceID] != nil else {
             coordinator.cancel()
             cachedIDs = []
             return
         }
         let chapters = offsets.map { $0.map { snapshot.chapters[$0] } } ?? snapshot.chapters
         coordinator.refresh(request, load: {
-            (try? await container.cacheRepository.cachedChapterIDs(
+            (try? await repository.cachedChapterIDs(
                 sourceID: sourceID, chapters: chapters, fallbackBookURL: bookURL
             )) ?? []
         }, receive: { marks in

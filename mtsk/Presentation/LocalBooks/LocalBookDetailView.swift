@@ -1,23 +1,23 @@
 import SwiftUI
 
 /// 本地书详情入口：从 `LocalBookLibrary` 取数据，复用在线阅读书的详情页。
+/// 详情页内的「阅读」和目录章节由本页自己以全屏模态呈现本地阅读器，
+/// 不再回调书架分区（避免刷新承载详情导航目标的视图而让详情页再次入栈）。
 struct LocalBookDetailRoute: View {
     @EnvironmentObject private var container: DependencyContainer
     @ObservedObject var library: LocalBookLibrary
     let book: LocalBook
     var authorSearchFactory: ((String) -> AnyView)? = nil
-    let onOpenReader: (LocalBook, ChapterItem?) -> Void
+    @StateObject private var reader = LocalBookReaderController(opensFromDetail: true)
 
     init(
         book: LocalBook,
         library: LocalBookLibrary,
-        authorSearchFactory: ((String) -> AnyView)? = nil,
-        onOpenReader: @escaping (LocalBook, ChapterItem?) -> Void
+        authorSearchFactory: ((String) -> AnyView)? = nil
     ) {
         self.book = book
         self.library = library
         self.authorSearchFactory = authorSearchFactory
-        self.onOpenReader = onOpenReader
     }
 
     var body: some View {
@@ -25,9 +25,13 @@ struct LocalBookDetailRoute: View {
             container: container,
             book: book,
             library: library,
-            authorSearchFactory: authorSearchFactory,
-            onOpenReader: onOpenReader
-        )
+            authorSearchFactory: authorSearchFactory
+        ) { openedBook, chapter in
+            reader.openFromDetail(openedBook, in: library, chapter: chapter)
+        }
+        .fullScreenCover(item: $reader.readingBook) { readingBook in
+            LocalBookReaderCover(controller: reader, book: readingBook, library: library)
+        }
     }
 }
 

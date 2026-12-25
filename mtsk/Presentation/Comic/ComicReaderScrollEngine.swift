@@ -165,6 +165,8 @@ enum ComicScrollRow: Equatable {
 @MainActor
 protocol ComicReaderScrollEngineDelegate: AnyObject {
     func scrollEngineDidTapCenter(_ engine: ComicReaderScrollEngine)
+    /// 菜单显示时用户滑动滚动：先收起菜单，滚动照常由列表完成。
+    func scrollEngineDidBeginSwipe(_ engine: ComicReaderScrollEngine)
     func scrollEngine(_ engine: ComicReaderScrollEngine, didRequestChapter index: Int)
 }
 
@@ -666,14 +668,14 @@ final class ComicReaderScrollEngine: UIViewController {
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        if isChromeVisible {
+            delegate?.scrollEngineDidTapCenter(self)
+            return
+        }
         let point = gesture.location(in: tableView)
         if let path = tableView.indexPathForRow(at: point), rows.indices.contains(path.row),
            rows[path.row].canRequestChapter {
             delegate?.scrollEngine(self, didRequestChapter: rows[path.row].chapterIndex)
-            return
-        }
-        if isChromeVisible {
-            delegate?.scrollEngineDidTapCenter(self)
             return
         }
         guard point.y > 88 else { return }
@@ -1176,6 +1178,9 @@ extension ComicReaderScrollEngine: UITableViewDelegate {
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if isChromeVisible {
+            delegate?.scrollEngineDidBeginSwipe(self)
+        }
         requestedNextChapter = nil
         requestedPreviousChapter = nil
         triggeredFooterThisDrag = false

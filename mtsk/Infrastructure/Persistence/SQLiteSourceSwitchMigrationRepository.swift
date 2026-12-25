@@ -102,6 +102,14 @@ actor SQLiteSourceSwitchMigrationRepository: SourceSwitchMigrationRepositoryProt
             )
         }
 
+        // 无条件清理目标 bookID 可能残留的老版本孤儿目录摘要；若守卫拦截目标冲突会整事务回滚。
+        statements.append(
+            SQLiteStatement(
+                "DELETE FROM bookshelf_catalog_summary WHERE book_id = ?;",
+                bindings: [.text(payload.targetProgress.bookID)]
+            )
+        )
+
         // 1. Insert target reading progress (strictly fails on conflict if not overwritten)
         statements.append(makeProgressInsertStatement(from: payload.targetProgress, policy: .insertOnly))
 
@@ -123,6 +131,12 @@ actor SQLiteSourceSwitchMigrationRepository: SourceSwitchMigrationRepositoryProt
             statements.append(
                 SQLiteStatement(
                     "DELETE FROM book_extra WHERE book_id = ?;",
+                    bindings: [.text(previousBookID)]
+                )
+            )
+            statements.append(
+                SQLiteStatement(
+                    "DELETE FROM bookshelf_catalog_summary WHERE book_id = ?;",
                     bindings: [.text(previousBookID)]
                 )
             )

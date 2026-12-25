@@ -126,7 +126,8 @@ enum LocalComicPages {
     }
 }
 
-/// 本地漫画阅读：竖向连续滚动；轻点任意位置显示 / 隐藏顶部栏（返回书架、书名、页码）。
+/// 本地漫画阅读：竖向连续滚动；接入统一阅读器外壳（ReaderTopBar / ReaderBottomControls /
+/// ReaderPanelShell / ReaderChromePolicy），底部面板提供章节目录与阅读设置，底部控件随菜单沉浸收起。
 struct LocalComicReaderView: View {
     let book: LocalBook
     @ObservedObject var library: LocalBookLibrary
@@ -134,6 +135,8 @@ struct LocalComicReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var inheritedColorScheme
 
     @State private var pages: [LocalComicPages.Page] = []
     @State private var isLoading = true
@@ -142,80 +145,80 @@ struct LocalComicReaderView: View {
     @State private var restored = false
     @State private var pendingRestorePage: Int?
     @State private var restoreAdjustment: CGFloat?
+    /// 目录 / 进度条跳转目标页；滚动视图内用 ScrollViewReader 消费后清空。
+    @State private var programmaticJumpPage: Int?
     @State private var readingPosition = LocalComicReadingPosition()
     @State private var readingSession = ReadingSessionCoordinator(mediaType: .comic)
     @State private var isReaderVisible = false
+    @State private var viewportSafeAreaInsets = EdgeInsets()
+    @StateObject private var readerPreferences = ReaderPreferencesStore()
+    @State private var panelState = ReaderPanelTransitionState<LocalComicPanel>()
+    @State private var panelNavigation = ReaderPanelNavigation<LocalComicPanel>()
 
-    var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
+    /// 本地漫画底部面板：章节目录、阅读设置（常亮 / 隐藏小横条）。
+    private enum LocalComicPanel: String, Identifiable, Equatable {
+        case catalog
+        case settings
 
-            if isLoading {
-                ProgressView("正在打开漫画…").tint(.white).foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if pages.isEmpty {
-                VStack(spacing: AppSpacing.compact) {
-                    Text("这本 EPUB 里没有找到图片。").foregroundStyle(.white)
-                    Button("返回书架", action: finish).buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { viewport in
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(pages) { page in
-                                    LocalComicPageView(url: page.url, aspectRatio: page.aspectRatio)
-                                        .id(page.id)
-                                        .background(GeometryReader { geometry in
-                                            Color.clear.preference(key: LocalComicPageFrames.self,
-                                                value: [page.id: geometry.frame(in: .named("localComicViewport"))])
-                                        })
-                                }
-                            }
-                            .background(LocalComicOffsetRestorer(adjustment: restoreAdjustment) {
-                                pendingRestorePage = nil
-                                restoreAdjustment = nil
-                            })
-                        }
-                        .coordinateSpace(name: "localComicViewport")
-                        .ignoresSafeArea(edges: .bottom)
-                        .onPreferenceChange(LocalComicPageFrames.self) { frames in
-                            readingPosition.frames = frames
-                            readingPosition.viewportHeight = viewport.size.height
-                            updateVisiblePosition(frames, viewportHeight: viewport.size.height)
-                        }
-                        .onChangeCompat(of: restored) { ready in
-                            if ready { updateVisiblePosition(readingPosition.frames, viewportHeight: readingPosition.viewportHeight) }
-                        }
-                        .simultaneousGesture(DragGesture().onChanged { _ in
-                            pendingRestorePage = nil
-                            restoreAdjustment = nil
-                        })
-                        .task {
-                            guard !restored else { return }
-                            let target = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
-                                                                      progression: initialChapter == nil ? book.progression : 0)
-                            currentPage = target
-                            readingPosition.fraction = initialChapter == nil ? (book.comicPageOffset ?? 0) : 0
-                            pendingRestorePage = target
-                            guard !Task.isCancelled else { return }
-                            if target > 0 { proxy.scrollTo(target, anchor: .top) }
-                            restored = true
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() }
-                }
-            }
+        var id: String { rawValue }
 
-            if chromeVisible {
-                topBar.transition(.move(edge: .top).combined(with: .opacity))
+        var title: String {
+            switch self {
+            case .catalog: return "目录"
+            case .settings: return "阅读设置"
             }
         }
-        .readerSystemStatusBar(menuVisible: chromeVisible, backgroundColor: .black)
+    }
+
+    /// 有图片的章节分组（按页序中的 chapterIndex 连续分组）。
+    private struct ChapterGroup: Identifiable, Equatable {
+        let index: Int
+        let title: String
+        let firstPage: Int
+        let pageCount: Int
+
+        var id: Int { index }
+    }
+
+    private var activePanel: LocalComicPanel? { panelState.active }
+    private var renderedPanel: LocalComicPanel? { panelState.rendered }
+    private var isRenderedPanelVisible: Bool { panelState.isVisible }
+    private var readerChromeAnimation: Animation { ReaderChromePolicy.animation(reduceMotion: reduceMotion) }
+    private var capabilities: ReaderCapabilities { .localComic }
+
+    /// 经典皮肤下保持深色 chrome；纸墨皮肤跟随系统 / App 明暗。
+    private var panelColorScheme: ColorScheme {
+        AppSkinBehavior.active.comicForcesDarkScheme ? .dark : inheritedColorScheme
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            contentLayer
+            chromeBars
+                .zIndex(20)
+            let showsPanelBackdrop = renderedPanel != nil
+            Group {
+                if showsPanelBackdrop {
+                    ReaderDimmedBackdrop(
+                        isVisible: isRenderedPanelVisible,
+                        opacity: 0.25,
+                        onTap: closeActivePanel
+                    )
+                }
+            }
+            .animation(readerChromeAnimation, value: showsPanelBackdrop && isRenderedPanelVisible)
+            .zIndex(7)
+            if let renderedPanel {
+                panelShell(for: renderedPanel)
+                    .environment(\.colorScheme, panelColorScheme)
+                    .zIndex(8)
+            }
+        }
+        .modifier(ReaderSafeAreaObserver(insets: $viewportSafeAreaInsets, hasMeasured: .constant(true)))
+        .readerSystemStatusBar(menuVisible: chromeVisible || activePanel != nil, backgroundColor: .black)
+        .readerPersistentOverlaysHidden(readerPreferences.autoHideHomeIndicator && !chromeVisible && activePanel == nil)
+        .readerKeepScreenOn(readerPreferences.keepScreenOn)
         .onAppear {
             isReaderVisible = true
             syncReadingSession()
@@ -238,13 +241,87 @@ struct LocalComicReaderView: View {
             syncReadingSession()
             // 首次打开先给 1.5 秒看清返回入口，再自动隐藏。
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = false }
+            guard !Task.isCancelled, activePanel == nil, renderedPanel == nil else { return }
+            withAnimation(readerChromeAnimation) { chromeVisible = false }
         }
         .onDisappear {
             isReaderVisible = false
             readingSession.end()
             save()
+        }
+    }
+
+    // MARK: - 内容
+
+    @ViewBuilder
+    private var contentLayer: some View {
+        if isLoading {
+            ProgressView("正在打开漫画…").tint(.white).foregroundStyle(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if pages.isEmpty {
+            VStack(spacing: AppSpacing.compact) {
+                Text("这本 EPUB 里没有找到图片。").foregroundStyle(.white)
+                Button("返回书架", action: finish).buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(pages) { page in
+                                LocalComicPageView(url: page.url, aspectRatio: page.aspectRatio)
+                                    .id(page.id)
+                                    .background(GeometryReader { geometry in
+                                        Color.clear.preference(key: LocalComicPageFrames.self,
+                                            value: [page.id: geometry.frame(in: .named("localComicViewport"))])
+                                    })
+                            }
+                        }
+                        .background(LocalComicOffsetRestorer(adjustment: restoreAdjustment) {
+                            pendingRestorePage = nil
+                            restoreAdjustment = nil
+                        })
+                    }
+                    .coordinateSpace(name: "localComicViewport")
+                    .ignoresSafeArea(edges: .bottom)
+                    .onPreferenceChange(LocalComicPageFrames.self) { frames in
+                        readingPosition.frames = frames
+                        readingPosition.viewportHeight = viewport.size.height
+                        updateVisiblePosition(frames, viewportHeight: viewport.size.height)
+                    }
+                    .onChangeCompat(of: restored) { ready in
+                        if ready { updateVisiblePosition(readingPosition.frames, viewportHeight: readingPosition.viewportHeight) }
+                    }
+                    .onChangeCompat(of: programmaticJumpPage) { target in
+                        guard let target, pages.indices.contains(target) else { return }
+                        programmaticJumpPage = nil
+                        pendingRestorePage = nil
+                        restoreAdjustment = nil
+                        proxy.scrollTo(target, anchor: .top)
+                        currentPage = target
+                    }
+                    .simultaneousGesture(DragGesture().onChanged { _ in
+                        pendingRestorePage = nil
+                        restoreAdjustment = nil
+                        // 菜单显示时滑动：先收起菜单，滚动照常进行。
+                        if chromeVisible, activePanel == nil, renderedPanel == nil { hideChrome() }
+                    })
+                    .task {
+                        guard !restored else { return }
+                        let target = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
+                                                                  progression: initialChapter == nil ? book.progression : 0)
+                        currentPage = target
+                        readingPosition.fraction = initialChapter == nil ? (book.comicPageOffset ?? 0) : 0
+                        pendingRestorePage = target
+                        guard !Task.isCancelled else { return }
+                        if target > 0 { proxy.scrollTo(target, anchor: .top) }
+                        restored = true
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { toggleChrome() }
         }
     }
 
@@ -268,37 +345,283 @@ struct LocalComicReaderView: View {
         }
     }
 
-    private var topBar: some View {
-        HStack(spacing: AppSpacing.compact) {
-            Button(action: finish) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 40, height: 40)
-                    .appGlass(
-                        in: Circle(),
-                        fallback: Color.black.opacity(0.5),
-                        interactive: true,
-                        opaqueFallback: Color(white: 0.14)
-                    )
-                    .appExpandedHitArea(visibleSize: 40)
+    // MARK: - 统一壳子：顶栏 / 底栏 / 面板
+
+    private var chromeBars: some View {
+        let layout = ReaderBottomBarLayout()
+        let topHeight = viewportSafeAreaInsets.top + ReadingChromeStyle.topBarHeight
+        let bottomHeight = viewportSafeAreaInsets.bottom + layout.height
+        return ZStack {
+            topOverlay
+                .readerChromeBarVisibility(chromeVisible, hiddenOffset: -topHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            bottomOverlay
+                .readerChromeBarVisibility(chromeVisible, hiddenOffset: bottomHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .ignoresSafeArea()
+    }
+
+    private var pageCounterText: String {
+        pages.isEmpty ? "" : "\(min(currentPage + 1, pages.count))/\(pages.count)"
+    }
+
+    private var pageCounterAccessory: AnyView? {
+        guard !pages.isEmpty else { return nil }
+        let isInk = AppSkinLayout.active.readerBars.isInk
+        return AnyView(
+            Text(pageCounterText)
+                .appChromeFont(size: 13, weight: .medium)
+                .monospacedDigit()
+                .foregroundStyle(isInk ? InkReader.secondary : ReadingChromeStyle.iconTint)
+                .padding(.horizontal, 6)
+                .accessibilityIdentifier("localComic.pageCounter")
+        )
+    }
+
+    @ViewBuilder
+    private var topOverlay: some View {
+        let isInk = AppSkinLayout.active.readerBars.isInk
+        let bar = ReaderTopBar(
+            style: isInk ? .ink : .classic,
+            bookTitle: book.title,
+            isBookmarked: false,
+            showsBookmark: false,
+            chapterAccessibilityValue: pageCounterText,
+            horizontalInsets: viewportSafeAreaInsets,
+            titleAccessibilityIdentifier: "localComic.title",
+            backAccessibilityIdentifier: "localComic.back",
+            moreAccessibilityIdentifier: "localComic.more",
+            trailingAccessory: pageCounterAccessory,
+            onBack: finish,
+            onBookmark: {},
+            onMore: { openPanel(.settings) }
+        )
+        .padding(.top, viewportSafeAreaInsets.top)
+        .frame(height: viewportSafeAreaInsets.top + ReadingChromeStyle.topBarHeight, alignment: .bottom)
+        .readerHeaderPullDown(isEnabled: chromeVisible && activePanel == nil) {
+            finish()
+        }
+        if isInk {
+            bar
+                .background(InkChrome.paperBar.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(InkReader.hairline).frame(height: 0.5)
+                }
+        } else {
+            bar
+                .background(ReadingChromeStyle.background.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Color.black.opacity(0.55)).frame(height: 1)
+                }
+        }
+    }
+
+    private var bottomOverlay: some View {
+        let layout = ReaderBottomBarLayout()
+        return ReaderBottomControls(
+            layout: layout,
+            stepper: readerChapterStepper,
+            items: bottomBarItems,
+            animation: readerChromeAnimation,
+            showsProgress: !panelState.retractsProgressRow
+        )
+        .padding(.leading, viewportSafeAreaInsets.leading)
+        .padding(.trailing, viewportSafeAreaInsets.trailing)
+        .padding(.bottom, viewportSafeAreaInsets.bottom)
+        .readerBottomBarBackground(layout, safeBottomInset: viewportSafeAreaInsets.bottom)
+    }
+
+    private var bottomBarItems: [ReaderBottomBar.Item] {
+        ReaderBottomBar.makeItems(
+            capabilities: capabilities,
+            accessibilityIDPrefix: "localComic.tab",
+            isSelected: { id in
+                switch id {
+                case "catalog": return activePanel == .catalog
+                case "settings": return activePanel == .settings
+                default: return false
+                }
+            },
+            action: { id in
+                switch id {
+                case "catalog": togglePanel(.catalog)
+                case "settings": togglePanel(.settings)
+                default: break
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("返回书架")
-            .accessibilityIdentifier("localComic.back")
-            Text(book.title)
-                .appFont(size: 16, weight: .semibold)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            if !pages.isEmpty {
-                Text("\(min(currentPage + 1, pages.count))/\(pages.count)")
-                    .appFont(size: 13)
-                    .monospacedDigit()
+        )
+    }
+
+    private var chapterGroups: [ChapterGroup] {
+        var groups: [ChapterGroup] = []
+        for (offset, page) in pages.enumerated() {
+            if let last = groups.last, last.index == page.chapterIndex {
+                groups[groups.count - 1] = ChapterGroup(
+                    index: last.index,
+                    title: last.title,
+                    firstPage: last.firstPage,
+                    pageCount: last.pageCount + 1
+                )
+            } else {
+                let title = book.chapters.indices.contains(page.chapterIndex)
+                    ? book.chapters[page.chapterIndex].title
+                    : "第 \(page.chapterIndex + 1) 章"
+                groups.append(ChapterGroup(index: page.chapterIndex, title: title, firstPage: offset, pageCount: 1))
             }
         }
-        .foregroundStyle(.white)
-        .padding(.horizontal, AppSpacing.standard)
-        .padding(.vertical, AppSpacing.small)
-        .background(LinearGradient(colors: [.black.opacity(0.75), .black.opacity(0)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+        return groups
+    }
+
+    private var currentChapterIndex: Int {
+        guard pages.indices.contains(currentPage) else { return pages.first?.chapterIndex ?? 0 }
+        return pages[currentPage].chapterIndex
+    }
+
+    private var readerChapterStepper: ReaderBottomChapterStepper {
+        let total = pages.count
+        let groups = chapterGroups
+        let currentGroupIndex = groups.firstIndex { $0.index == currentChapterIndex } ?? 0
+        return ReaderBottomChapterStepper(
+            canGoPrevious: currentGroupIndex > 0,
+            canGoNext: currentGroupIndex + 1 < groups.count,
+            progress: ReaderPaginationController.progress(currentPage: currentPage, totalPages: total),
+            currentPage: currentPage,
+            totalPages: total,
+            onPrevious: {
+                guard currentGroupIndex > 0 else { return }
+                jump(toPage: groups[currentGroupIndex - 1].firstPage)
+            },
+            onNext: {
+                guard currentGroupIndex + 1 < groups.count else { return }
+                jump(toPage: groups[currentGroupIndex + 1].firstPage)
+            },
+            onScrub: { value in
+                guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: total) else { return }
+                jump(toPage: page)
+            }
+        )
+    }
+
+    private func jump(toPage page: Int) {
+        guard pages.indices.contains(page) else { return }
+        programmaticJumpPage = page
+        currentPage = page
+    }
+
+    private func panelShell(for panel: LocalComicPanel) -> some View {
+        let layout = ReaderBottomBarLayout()
+        return ReaderPanelShell(
+            title: panel.title,
+            onClose: { closeActivePanel() },
+            idealContentHeight: panel == .catalog ? 420 : 56,
+            fitsContentHeight: panel == .settings,
+            isVisible: isRenderedPanelVisible,
+            reduceMotion: reduceMotion,
+            horizontalInsets: viewportSafeAreaInsets,
+            safeBottomInset: viewportSafeAreaInsets.bottom,
+            toolbarHeight: layout.panelAnchorHeight,
+            bottomOffset: layout.panelAnchorHeight + viewportSafeAreaInsets.bottom,
+            cardAccessibilityIdentifier: "localComic.panel.\(panel.rawValue)",
+            contentAccessibilityIdentifier: "localComic.panel.content"
+        ) {
+            panelContent(panel)
+                .id(panel.id)
+                .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func panelContent(_ panel: LocalComicPanel) -> some View {
+        switch panel {
+        case .catalog:
+            catalogPanelContent
+        case .settings:
+            VStack(spacing: 0) {
+                ReaderMoreQuickToggleRow(preferences: readerPreferences, showsAutoDarkMode: false)
+            }
+            .frame(maxWidth: .infinity)
+            .background(ReaderSettingsStyle.panelBackground)
+        }
+    }
+
+    private var catalogPanelContent: some View {
+        let groups = chapterGroups
+        let activeChapter = currentChapterIndex
+        return VStack(spacing: 0) {
+            ForEach(groups) { group in
+                Button {
+                    jump(toPage: group.firstPage)
+                    closeActivePanel()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bookmark")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(group.index == activeChapter ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.56))
+                            .frame(width: 22)
+                        Text(group.title)
+                            .appChromeFont(size: 15, weight: group.index == activeChapter ? .semibold : .regular)
+                            .foregroundStyle(group.index == activeChapter ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.9))
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text("\(group.pageCount) 页")
+                            .appChromeFont(size: 12)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.56))
+                    }
+                    .padding(.horizontal, AppSpacing.large)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("localComic.catalog.chapter.\(group.index)")
+                if group.index != groups.last?.index {
+                    ReaderSettingsDivider()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+    }
+
+    private func openPanel(_ panel: LocalComicPanel) {
+        let animation = panelState.openingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
+        withAnimation(animation) {
+            panelState.applyOpen(panel)
+        }
+    }
+
+    private func togglePanel(_ panel: LocalComicPanel) {
+        if activePanel == panel {
+            closeActivePanel()
+        } else {
+            openPanel(panel)
+        }
+    }
+
+    private func closeActivePanel() {
+        let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
+        var transition = 0
+        withAnimation(animation) {
+            transition = panelState.applyClose()
+        }
+        ReaderPanelTransitionState.scheduleRetirement(
+            token: transition,
+            reduceMotion: reduceMotion,
+            isFullScreen: false,
+            state: $panelState,
+            navigation: $panelNavigation
+        )
+    }
+
+    private func toggleChrome() {
+        guard activePanel == nil, renderedPanel == nil else { return }
+        AppHaptics.light()
+        withAnimation(readerChromeAnimation) { chromeVisible.toggle() }
+    }
+
+    private func hideChrome() {
+        guard activePanel == nil, renderedPanel == nil else { return }
+        withAnimation(readerChromeAnimation) { chromeVisible = false }
     }
 
     private func finish() {

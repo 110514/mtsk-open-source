@@ -464,6 +464,8 @@ final class ReaderStore: ObservableObject {
     private var pageWindowRecenterTask: Task<Void, Never>?
     private var priorityNextChapterIndex: Int?
     private var priorityNextChapterTask: Task<Void, Never>?
+    private var priorityPreviousChapterIndex: Int?
+    private var priorityPreviousChapterTask: Task<Void, Never>?
     private var chapterReviewsTask: Task<Void, Never>?
     private var chapterReviewsKey: String?
     private let switchBookSourceUseCase: SwitchBookSourceUseCase
@@ -572,6 +574,7 @@ final class ReaderStore: ObservableObject {
         debouncedProgressSaveTask?.cancel()
         pageWindowRecenterTask?.cancel()
         priorityNextChapterTask?.cancel()
+        priorityPreviousChapterTask?.cancel()
         chapterReviewsTask?.cancel()
     }
 
@@ -1320,22 +1323,142 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    func hasWindowContent(at index: Int) -> Bool {
+        guard chapters.indices.contains(index) else { return false }
+        return pageWindowContent(for: chapters[index], at: index) != nil
+    }
+
     func ensureNextChapterVisible(after sourceChapterIndex: Int) {
-        guard let nextIndex = readableChapterIndex(after: sourceChapterIndex) else { return }
-        if priorityNextChapterIndex == nextIndex, priorityNextChapterTask != nil {
+        ensureAdjacentChapterVisible(previous: false, from: sourceChapterIndex)
+    }
+
+    func ensurePreviousChapterVisible(before sourceChapterIndex: Int) {
+        ensureAdjacentChapterVisible(previous: true, from: sourceChapterIndex)
+    }
+
+    private func ensureAdjacentChapterVisible(previous: Bool, from sourceChapterIndex: Int) {
+        let targetIndex = previous
+            ? readableChapterIndex(before: sourceChapterIndex)
+            : readableChapterIndex(after: sourceChapterIndex)
+        guard let targetIndex, chapters.indices.contains(targetIndex) else { return }
+        let clampedCenter = min(max(sourceChapterIndex, 0), chapters.count - 1)
+        if let existing = pageWindowContent(for: chapters[targetIndex], at: targetIndex) {
+            syncAdjacentSlotIfNeeded(existing, for: chapters[targetIndex], at: targetIndex)
+            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1,
+               !pageWindowCandidates.contains(where: { $0.chapterIndex == targetIndex }) {
+                pageWindowCenterChapterIndex = clampedCenter
+                refreshPageWindowCandidates()
+            }
             return
         }
-        priorityNextChapterTask?.cancel()
-        priorityNextChapterIndex = nextIndex
-        priorityNextChapterTask = Task(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            await self.loadPageWindowChapter(at: nextIndex, mode: .foreground)
-            await MainActor.run {
-                if self.priorityNextChapterIndex == nextIndex {
-                    self.priorityNextChapterIndex = nil
-                    self.priorityNextChapterTask = nil
+        let expectedNavGen = navigationGeneration
+        let expectedLoadGen = chapterLoadGeneration
+        if previous {
+            guard priorityPreviousChapterIndex != targetIndex || priorityPreviousChapterTask == nil else { return }
+            priorityPreviousChapterTask?.cancel()
+            priorityPreviousChapterIndex = targetIndex
+            priorityPreviousChapterTask = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                await self.loadPageWindowChapter(
+                    at: targetIndex,
+                    mode: .foreground,
+                    anchorCenter: clampedCenter,
+                    expectedNavGeneration: expectedNavGen,
+                    expectedLoadGeneration: expectedLoadGen
+                )
+                await MainActor.run {
+                    if self.priorityPreviousChapterIndex == targetIndex {
+                        self.priorityPreviousChapterIndex = nil
+                        self.priorityPreviousChapterTask = nil
+                    }
                 }
             }
+        } else {
+            guard priorityNextChapterIndex != targetIndex || priorityNextChapterTask == nil else { return }
+            priorityNextChapterTask?.cancel()
+            priorityNextChapterIndex = targetIndex
+            priorityNextChapterTask = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                await self.loadPageWindowChapter(
+                    at: targetIndex,
+                    mode: .foreground,
+                    anchorCenter: clampedCenter,
+                    expectedNavGeneration: expectedNavGen,
+                    expectedLoadGeneration: expectedLoadGen
+                )
+                await MainActor.run {
+                    if self.priorityNextChapterIndex == targetIndex {
+                        self.priorityNextChapterIndex = nil
+                        self.priorityNextChapterTask = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncAdjacentSlotIfNeeded(_ output: ChapterContentModel, for chapter: ChapterItem, at index: Int) {
+        if index == chapterIndex - 1 {
+            previousChapterSlot = makeContentSlot(for: chapter, content: output)
+            refreshAdjacentPageCandidates()
+        } else if index == chapterIndex + 1 {
+            nextChapterSlot = makeContentSlot(for: chapter, content: output)
+            refreshAdjacentPageCandidates()
+        }
+    }
+
+    /// 连续滚动模式下将相邻章节加载进页面窗口（不触发整章切换与跳转至末页），
+    /// 以便滚动容器无缝前插/追加并保持当前阅读偏移不变。
+    @discardableResult
+    func loadAdjacentChapterIntoWindow(previous: Bool, from sourceChapterIndex: Int) async -> Bool {
+        let targetIndex = previous
+            ? readableChapterIndex(before: sourceChapterIndex)
+            : readableChapterIndex(after: sourceChapterIndex)
+        guard let targetIndex, chapters.indices.contains(targetIndex) else { return false }
+        let targetChapter = chapters[targetIndex]
+        guard isReadableChapterCandidate(targetChapter) else { return false }
+        let expectedBookID = bookID
+        let expectedNavGen = navigationGeneration
+        let expectedLoadGen = chapterLoadGeneration
+        let clampedCenter = min(max(sourceChapterIndex, 0), chapters.count - 1)
+        if let existing = pageWindowContent(for: targetChapter, at: targetIndex) {
+            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1 {
+                pageWindowCenterChapterIndex = clampedCenter
+            }
+            syncAdjacentSlotIfNeeded(existing, for: targetChapter, at: targetIndex)
+            refreshPageWindowCandidates()
+            return true
+        }
+        do {
+            let output = try await fetchContent(for: targetChapter, mode: .foreground)
+            guard !Task.isCancelled,
+                  bookID == expectedBookID,
+                  navigationGeneration == expectedNavGen,
+                  chapterLoadGeneration == expectedLoadGen,
+                  chapters.indices.contains(targetIndex),
+                  chapters[targetIndex].id == targetChapter.id,
+                  chapters[targetIndex].sourceID == targetChapter.sourceID else { return false }
+            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1 {
+                pageWindowCenterChapterIndex = clampedCenter
+            }
+            storePageWindowSlot(output, for: targetChapter)
+            syncAdjacentSlotIfNeeded(output, for: targetChapter, at: targetIndex)
+            refreshPageWindowCandidates()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard bookID == expectedBookID,
+                  navigationGeneration == expectedNavGen,
+                  chapterLoadGeneration == expectedLoadGen else { return false }
+            let context: ReaderIssueContext = previous ? .previousChapter : .nextChapter
+            presentIssue(
+                error,
+                context: context,
+                failedChapter: targetChapter,
+                hasFallbackContent: content != nil
+            )
+            recordFailedOperation(.loadSpecificChapter(targetChapter, offset: 0, context: context))
+            return false
         }
     }
 
@@ -1357,7 +1480,13 @@ final class ReaderStore: ObservableObject {
         if !Task.isCancelled { schedulePrefetchIfNeeded(around: center) }
     }
 
-    private func loadPageWindowChapter(at index: Int, mode: ReaderChapterContentLoadMode) async {
+    private func loadPageWindowChapter(
+        at index: Int,
+        mode: ReaderChapterContentLoadMode,
+        anchorCenter: Int? = nil,
+        expectedNavGeneration: UInt64? = nil,
+        expectedLoadGeneration: UUID? = nil
+    ) async {
         guard chapters.indices.contains(index),
               mode == .foreground || !automaticChapterWorkPaused else { return }
         let chapter = chapters[index]
@@ -1372,9 +1501,15 @@ final class ReaderStore: ObservableObject {
         do {
             let output = try await fetchContent(for: chapter, mode: mode)
             guard !Task.isCancelled, bookID == expectedBookID,
+                  expectedNavGeneration == nil || navigationGeneration == expectedNavGeneration,
+                  expectedLoadGeneration == nil || chapterLoadGeneration == expectedLoadGeneration,
                   chapters.indices.contains(index), chapters[index].id == chapter.id,
                   chapters[index].sourceID == chapter.sourceID else { return }
+            if let anchorCenter, abs(anchorCenter - pageWindowCenterChapterIndex) <= 1 {
+                pageWindowCenterChapterIndex = anchorCenter
+            }
             storePageWindowSlot(output, for: chapter)
+            syncAdjacentSlotIfNeeded(output, for: chapter, at: index)
             refreshPageWindowCandidates()
         } catch {
             return
@@ -1390,6 +1525,9 @@ final class ReaderStore: ObservableObject {
         priorityNextChapterTask?.cancel()
         priorityNextChapterTask = nil
         priorityNextChapterIndex = nil
+        priorityPreviousChapterTask?.cancel()
+        priorityPreviousChapterTask = nil
+        priorityPreviousChapterIndex = nil
         chapterLoadCoordinator.cancelPrefetchLoads()
         automaticPrefetchAnchorIndex = nil
     }
@@ -1424,7 +1562,7 @@ final class ReaderStore: ObservableObject {
         // There is no suspension between confirming identity and publishing it.
         guard bookID == expectedBookID else { throw CancellationError() }
         isPersistedBookshelfEntry = true
-        NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+        BookshelfChangeEvent.post(.bookUpserted(bookID: expectedBookID))
     }
 
     func persist(offset: Double) async {
@@ -1581,6 +1719,7 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    @discardableResult
     func flushProgressSaveInBackground(
         chapterID: String,
         chapterURL: String,
@@ -1589,7 +1728,7 @@ final class ReaderStore: ObservableObject {
         sourceID: String,
         update: ReaderProgressUpdate,
         notifyBookshelfWhenSaved: Bool = false
-    ) {
+    ) -> Task<Void, Never> {
         let clampedUpdate = clampedProgressUpdate(update)
         lastProgressUpdate = clampedUpdate
         lastSavedOffset = Double(clampedUpdate.pageIndex)
@@ -1604,12 +1743,12 @@ final class ReaderStore: ObservableObject {
         )
         debouncedProgressSaveTask?.cancel()
         debouncedProgressSaveTask = nil
-        Task { [self] in
+        return Task { [self] in
             await self.persist(snapshot: snapshot)
             // 书架只在启动、下拉和少数事件时重载，读完退回书架看到的还是旧进度；
             // 退出阅读页时进度落盘后通知一次（不在每次翻页保存时通知，避免打扰其他监听者）。
             if notifyBookshelfWhenSaved {
-                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                BookshelfChangeEvent.post(.progressUpdated(bookID: snapshot.bookID))
             }
         }
     }
@@ -2245,7 +2384,7 @@ final class ReaderStore: ObservableObject {
             )
         }
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         if prepared.isPartialCatalog {
             // 换源只解析到当前章附近：正文已经打开，后台补齐完整目录（与懒加载入口一致）。
@@ -2437,6 +2576,7 @@ final class ReaderStore: ObservableObject {
         debouncedProgressSaveTask = nil
         catalogSyncTask?.cancel()
         catalogSyncTask = nil
+        Task { await fetchChapterListUseCase.pauseCatalogSessions() }
         cancelReaderLoads()
     }
 
@@ -2468,6 +2608,9 @@ final class ReaderStore: ObservableObject {
         priorityNextChapterTask?.cancel()
         priorityNextChapterTask = nil
         priorityNextChapterIndex = nil
+        priorityPreviousChapterTask?.cancel()
+        priorityPreviousChapterTask = nil
+        priorityPreviousChapterIndex = nil
         chapterLoadCoordinator.cancelPrefetchLoads()
     }
 
@@ -2486,6 +2629,12 @@ final class ReaderStore: ObservableObject {
         let generation = UUID()
         chapterLoadGeneration = generation
         chapterLoadCoordinator.cancelSupersededForegroundLoads(keeping: targetChapter.map(contentCacheKey(for:)))
+        priorityNextChapterTask?.cancel()
+        priorityNextChapterTask = nil
+        priorityNextChapterIndex = nil
+        priorityPreviousChapterTask?.cancel()
+        priorityPreviousChapterTask = nil
+        priorityPreviousChapterIndex = nil
         catalogSyncTask?.cancel()
         catalogSyncTask = nil
         if let targetChapter {

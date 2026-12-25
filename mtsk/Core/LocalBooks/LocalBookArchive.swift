@@ -250,6 +250,21 @@ struct StoredZipWriter {
     }
 
     mutating func add(name: String, file: URL) throws {
+        _ = try add(name: name, file: file, expectedSize: nil) { _ in }
+    }
+
+    /// 流式写入本地常规文件，复验两遍读取的字节数与 CRC-32 一致；`onWrittenChunk` 按实际写出字节流顺序回调，供调用方核对摘要。
+    @discardableResult
+    mutating func add(
+        name: String,
+        file: URL,
+        expectedSize: Int64? = nil,
+        onWrittenChunk: (Data) throws -> Void
+    ) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw LocalBookArchiveError.invalid("待打包文件不是常规文件：\(file.lastPathComponent)")
+        }
         let reader = try FileHandle(forReadingFrom: file)
         defer { try? reader.close() }
         var crc = StreamingCRC32()
@@ -263,20 +278,41 @@ struct StoredZipWriter {
             }
             guard count > 0 else { break }
             size += Int64(count)
+            if let expectedSize, size > expectedSize {
+                throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+            }
+            guard size <= Int64(UInt32.max), size < LocalBookArchive.maximumArchiveBytes else {
+                throw LocalBookArchiveError.tooLarge
+            }
+        }
+        if let expectedSize, size != expectedSize {
+            throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
         }
         try reader.seek(toOffset: 0)
         let handle = self.handle
+        var writtenSize: Int64 = 0
+        var writtenCRC = StreamingCRC32()
         try addEntry(name: name, crc: crc.value, size: size) {
             while true {
                 try Task.checkCancellation()
                 let wrote: Bool = try autoreleasepool {
                     guard let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+                    writtenSize += Int64(chunk.count)
+                    guard writtenSize <= size else {
+                        throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+                    }
+                    writtenCRC.update(chunk)
                     try handle.write(contentsOf: chunk)
+                    try onWrittenChunk(chunk)
                     return true
                 }
                 guard wrote else { break }
             }
+            guard writtenSize == size, writtenCRC.value == crc.value else {
+                throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+            }
         }
+        return writtenSize
     }
 
     private mutating func addEntry(name: String, crc: UInt32, size: Int64, body: () throws -> Void) throws {

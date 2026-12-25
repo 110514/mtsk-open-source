@@ -20,7 +20,7 @@ struct ComicImageCacheKey: Sendable, Hashable {
     let chapterID: String
     let pageIndex: Int
     let chapterRevision: String
-    /// 解码脚本原文（空脚本与 null 等价处理，由调用方归一化）。
+    /// 图片解码计划盐值（JS 脚本原文或原生解码器标识；空与 nil 等价，由调用方归一化）。
     let scriptSalt: String
     let authScope: String
 

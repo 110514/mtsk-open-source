@@ -119,7 +119,7 @@ final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
 
         let rootModePicker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
         XCTAssertTrue(rootModePicker.waitForExistence(timeout: 10), "首页未加载")
-        XCTAssertTrue(app.buttons["root.drawer.button"].waitForExistence(timeout: 5), "灯下书架页应显示抽屉按钮")
+        XCTAssertTrue(app.buttons["root.siteManager.button"].waitForExistence(timeout: 5), "灯下书架页应显示导入按钮")
         rootModePicker.buttons["发现"].tap()
 
         let backButton = app.buttons["root.discover.back.button"]

@@ -67,59 +67,15 @@ extension SQLiteSourceRepository {
     }
 
     static func executionGroupKey(alias: String, sourceName: String, sourceUrl: String) -> String {
-        let nameKey = normalizedExecutionName(sourceName)
-        let hostKey = executionHostFamily(from: sourceUrl)
-
-        if !nameKey.isEmpty, !hostKey.isEmpty {
-            return "\(nameKey)|\(hostKey)"
-        }
-        if !nameKey.isEmpty {
-            return nameKey
-        }
-        if !hostKey.isEmpty {
-            return hostKey
-        }
-        return alias.lowercased()
+        SourceExecutionGrouping.groupKey(alias: alias, sourceName: sourceName, sourceUrl: sourceUrl)
     }
 
     static func normalizedExecutionName(_ value: String) -> String {
-        var normalized = value
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            .lowercased()
-        normalized = normalized.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
-        normalized = normalized.replacingOccurrences(
-            of: "[^\\p{L}\\p{N}\\p{Han}]+", with: "", options: .regularExpression
-        )
-
-        if normalized.range(of: "\\p{Han}", options: .regularExpression) != nil {
-            normalized = normalized.replacingOccurrences(of: "^[a-z0-9]{1,2}", with: "", options: .regularExpression)
-            normalized = normalized.replacingOccurrences(of: "[a-z0-9]{1,2}$", with: "", options: .regularExpression)
-        }
-        return normalized
+        SourceExecutionGrouping.normalizedName(value)
     }
 
     static func executionHostFamily(from urlString: String) -> String {
-        guard let host = URLComponents(string: urlString)?.host?.lowercased(), !host.isEmpty else {
-            return ""
-        }
-
-        var normalizedHost = host
-        let prefixes = ["www.", "m.", "wap."]
-        var stripped = true
-        while stripped {
-            stripped = false
-            for prefix in prefixes where normalizedHost.hasPrefix(prefix) {
-                normalizedHost.removeFirst(prefix.count)
-                stripped = true
-            }
-        }
-
-        let segments = normalizedHost.split(separator: ".")
-        if segments.count >= 2 {
-            return segments.suffix(2).joined(separator: ".")
-        }
-        return normalizedHost
+        SourceExecutionGrouping.hostFamily(from: urlString)
     }
 
     static func chapterListQualityScore(_ action: NormalizedSourceAction) -> Int {

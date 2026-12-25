@@ -28,6 +28,7 @@ struct VideoPlayerView: View {
     @State private var authUnavailableMessage: String?
     @State private var didRequestExit = false
     @State private var isPortraitFullscreen = false
+    @State private var portraitTopSafeInset: CGFloat = 0
 
     private enum HUD: Equatable {
         case seek(target: TimeInterval, delta: TimeInterval)
@@ -42,6 +43,11 @@ struct VideoPlayerView: View {
                 isLandscapeContainer: landscape,
                 isPortraitFullscreen: isPortraitFullscreen
             )
+            let topInset = VideoFullscreenPolicy.topSafeInset(
+                mode: mode,
+                reported: proxy.safeAreaInsets.top,
+                rememberedPortrait: portraitTopSafeInset
+            )
             // 一个布局里换尺寸，不分两个分支：播放画面（AVPlayerLayer 与画中画）旋转时不重建。
             // 竖屏非全屏画面落在安全区内（刘海、灵动岛之下），上方用黑色补满；全屏（横屏或竖屏全屏）铺满整屏。
             VStack(spacing: 0) {
@@ -51,6 +57,22 @@ struct VideoPlayerView: View {
                     .background(Color.black.ignoresSafeArea(edges: mode.isFullscreen ? .all : .top))
                 if !mode.isFullscreen {
                     VideoEpisodePanel(viewModel: viewModel)
+                }
+            }
+            // 横屏全屏退回竖屏后系统安全区可能仍是横屏旧值（顶部控件顶到状态栏），
+            // 显式按记住的竖屏安全区留白，不只靠系统刷新；切后台重排才恢复即此因。
+            // 只扣一次：内容高度扣掉顶部留白，padding 再补回，总高仍为容器高，底部边界不变。
+            .frame(height: VideoFullscreenPolicy.contentHeight(containerHeight: proxy.size.height, topInset: topInset), alignment: .top)
+            .padding(.top, topInset)
+            .ignoresSafeArea(.container, edges: .top)
+            .onAppear {
+                if !landscape {
+                    portraitTopSafeInset = max(portraitTopSafeInset, proxy.safeAreaInsets.top)
+                }
+            }
+            .onChange(of: proxy.safeAreaInsets.top) { inset in
+                if !landscape {
+                    portraitTopSafeInset = max(portraitTopSafeInset, inset)
                 }
             }
             .onChange(of: landscape) { isLandscape in
@@ -96,7 +118,7 @@ struct VideoPlayerView: View {
         }
         .sheet(item: $webRoute) { route in
             VideoReaderView(route: route)
-                .environmentObject(container)
+                .appContainerEnvironment(container)
         }
         .pageLifecycleLog("VideoPlayerView") {
             "chapter=\(viewModel.currentChapter.url) phase=\(viewModel.phase)"
@@ -307,7 +329,7 @@ struct VideoPlayerView: View {
             kind: .retryVideoPlayback,
             bookID: viewModel.bookID,
             chapterID: viewModel.currentChapter.id,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { authUnavailableMessage = $0 },
             resume: { await viewModel.retryAfterAuthentication() }
         )
@@ -817,6 +839,18 @@ enum VideoFullscreenPolicy {
     static func layoutMode(isLandscapeContainer: Bool, isPortraitFullscreen: Bool) -> VideoPlayerLayoutMode {
         if isLandscapeContainer { return .landscapeFullscreen }
         return isPortraitFullscreen ? .portraitFullscreen : .inlinePortrait
+    }
+
+    /// 顶部留白：横屏全屏不留；竖屏（非全屏/竖屏全屏）取当前上报与记住的竖屏安全区较大者，
+    /// 旋转回来上报为 0 时仍按记住值留白，返回按钮不与状态栏重叠。
+    static func topSafeInset(mode: VideoPlayerLayoutMode, reported: CGFloat, rememberedPortrait: CGFloat) -> CGFloat {
+        if mode.isLandscape { return 0 }
+        return max(reported, rememberedPortrait)
+    }
+
+    /// 内容高度：容器高只扣一次顶部留白，与 padding 相加后总高等于容器高。
+    static func contentHeight(containerHeight: CGFloat, topInset: CGFloat) -> CGFloat {
+        max(0, containerHeight - topInset)
     }
 
     static func episodeDrawerWidth(for mode: VideoPlayerLayoutMode, containerWidth: CGFloat) -> CGFloat {

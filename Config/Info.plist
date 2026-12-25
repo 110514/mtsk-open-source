@@ -233,7 +233,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于在同一 Wi-Fi 下接收你上传的书籍和字体，以及访问你配置的局域网书源与 WebDAV 服务。</string>
+	<string>用于在同一 Wi-Fi 下接收书籍和字体、向你授权的浏览器共享书架并同步进度，以及访问你配置的局域网书源与 WebDAV 服务。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描书源二维码以快速导入书源。</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>

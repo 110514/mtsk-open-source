@@ -534,7 +534,7 @@ final class ComicReaderViewModel: ObservableObject {
             chapterID: manifest.chapterID,
             pageIndex: page.pageIndex,
             chapterRevision: manifest.revision,
-            scriptSalt: (manifest.decodeRule ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            scriptSalt: manifest.decodePlan.salt,
             authScope: source.authScope
         )
         return try await loadImage(chapterIndex: chapterIndex, page: page, maxPixelDimension: maxPixelDimension, priority: .userInitiated)

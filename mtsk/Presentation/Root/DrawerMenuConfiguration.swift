@@ -28,6 +28,8 @@ enum DrawerMenuEntryID {
     static let themeManager = "themeManager"
     static let settings = "settings"
     static let about = "about"
+    static let lanReading = "lanReading"
+    static let wifiTransfer = "wifiTransfer"
 
     static let customGroupPrefix = "customShelf."
 
@@ -84,7 +86,9 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
             DrawerMenuEntryID.themeManager,
             DrawerMenuEntryID.rssSubscriptions,
             DrawerMenuEntryID.cloudBackup,
-            DrawerMenuEntryID.cacheManagement
+            DrawerMenuEntryID.cacheManagement,
+            DrawerMenuEntryID.lanReading,
+            DrawerMenuEntryID.wifiTransfer
         ],
         .more: [DrawerMenuEntryID.settings, DrawerMenuEntryID.about]
     ]
@@ -108,7 +112,8 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
     static let candidateEntryIDs: Set<String> = [
         DrawerMenuEntryID.readingStats,
         DrawerMenuEntryID.cacheManagement,
-        DrawerMenuEntryID.themeManager
+        DrawerMenuEntryID.themeManager,
+        DrawerMenuEntryID.wifiTransfer
     ]
 
     private(set) var sections: [Section]
@@ -194,8 +199,10 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
 
     private func migratingLegacyToolOrder() -> DrawerMenuConfiguration {
         guard let toolsIndex = sections.firstIndex(where: { $0.section == .tools }),
-              let toolsOrder = Self.defaultOrder[.tools],
-              sections[toolsIndex].entries.map(\.id) == Self.legacyToolOrder else { return self }
+              let toolsOrder = Self.defaultOrder[.tools] else { return self }
+        let newToolIDs: Set<String> = [DrawerMenuEntryID.lanReading, DrawerMenuEntryID.wifiTransfer]
+        let existingLegacyOrder = sections[toolsIndex].entries.map(\.id).filter { !newToolIDs.contains($0) }
+        guard existingLegacyOrder == Self.legacyToolOrder else { return self }
         var migrated = self
         let entriesByID = Dictionary(uniqueKeysWithValues: migrated.sections[toolsIndex].entries.map { ($0.id, $0) })
         migrated.sections[toolsIndex].entries = toolsOrder.compactMap { entriesByID[$0] }

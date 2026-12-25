@@ -268,6 +268,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
+    @State private var scrollEdgeLoad: (id: UUID, targetIndex: Int, task: Task<Void, Never>)?
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @State private var sourceSwitchTask: Task<Void, Never>?
@@ -638,7 +639,7 @@ private struct ReaderScreen: View {
             AnyView(readerBody)
                 .zIndex(0)
                 .overlay(alignment: .top) {
-                    if catalogJumpTitle == nil && viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                    if catalogJumpTitle == nil && (viewModel.isLoading || scrollEdgeLoad != nil) && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
                         readerInlineLoadingOverlay
                     }
                 }
@@ -1028,6 +1029,8 @@ private struct ReaderScreen: View {
             readingSession.end()
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             toastTask?.cancel()
             toastTask = nil
             cancelCatalogJump()
@@ -1063,6 +1066,8 @@ private struct ReaderScreen: View {
             isSuspended: typographyEditorSession != nil
         )
         .readerOnChange(of: viewModel.bookID) { newBookID in
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             clearChapterCacheBatch()
             let oldBookID = readAloudTrackedBookID ?? ""
             readerPreferences.inheritDialogueHighlight(from: oldBookID, to: newBookID)
@@ -1090,6 +1095,8 @@ private struct ReaderScreen: View {
             currentPageLocation = .initial
             visibleChapterContext = nil
             pendingEdgeRecenter = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             lastVisiblePageSelectionKey = ""
             if currentBookmarkPageRangeSnapshot.chapterURL != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
                 currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
@@ -1129,7 +1136,7 @@ private struct ReaderScreen: View {
             guard phase == .inactive || phase == .background else { return }
             logReaderEvent("scenePhase=\(phase.readerLogName) flushProgress+pausePrefetch page=\(currentPage + 1)/\(max(totalPages, 1))")
             viewModel.pauseAutomaticChapterWorkForBackground()
-            flushVisibleProgressInBackground(reason: "scenePhase")
+            flushVisibleProgressInBackground(reason: "scenePhase", protectInBackground: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             readingSession.pause()
@@ -1516,12 +1523,8 @@ private struct ReaderScreen: View {
         return ZStack {
             topOverlay
                 .frame(height: topHeight, alignment: .bottom)
-                .offset(y: barsYield && !reduceMotion ? -topHeight : 0)
-                .opacity(barsYield ? 0 : 1)
-                .animation(readerChromeAnimation, value: barsYield)
+                .readerChromeBarVisibility(!barsYield, hiddenOffset: -topHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .allowsHitTesting(!barsYield)
-                .accessibilityHidden(barsYield)
 
             if showsLoadingExit {
                 Button {
@@ -1561,12 +1564,8 @@ private struct ReaderScreen: View {
 
             bottomOverlay
                 .frame(height: bottomHeight, alignment: .bottom)
-                .offset(y: barsYield && !reduceMotion ? bottomHeight : 0)
-                .opacity(barsYield ? 0 : 1)
-                .animation(readerChromeAnimation, value: barsYield)
+                .readerChromeBarVisibility(!barsYield, hiddenOffset: bottomHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .allowsHitTesting(!barsYield)
-                .accessibilityHidden(barsYield)
         }
         .overlay(alignment: .bottomTrailing) {
             // 右下听书/夜间只在阅读菜单可见且没有卡片面板时出现；锚点使用完整底栏常量。
@@ -2074,7 +2073,7 @@ private struct ReaderScreen: View {
                     onExitCompleted: completeCatalogExitFromAnimator
                 ) {
                     catalogFullScreenOverlay
-                        .environmentObject(container)
+                        .appContainerEnvironment(container)
                         .environmentObject(authCoordinator)
                 }
             case .tutorial:
@@ -3685,7 +3684,7 @@ private struct ReaderScreen: View {
                 SourceSwitchAuthLauncher.openLogin(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onCompleted: {
                         if !viewModel.isLoadingSources,
@@ -3701,7 +3700,7 @@ private struct ReaderScreen: View {
                 SourceSwitchAuthLauncher.openOriginWebPage(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onDisableSource: {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
@@ -4460,7 +4459,10 @@ private struct ReaderScreen: View {
     }
 
     private func maybeAcceleratePrefetch(for pageIndex: Int) {
-        if totalPages > 1, pageIndex >= max(totalPages - 2, 0) {
+        if readerPreferences.turnPageType == 3, pageIndex <= 1 {
+            viewModel.ensurePreviousChapterVisible(before: visibleChapterIndex)
+        }
+        if (totalPages > 1 || readerPreferences.turnPageType == 3), pageIndex >= max(totalPages - 2, 0) {
             viewModel.ensureNextChapterVisible(after: visibleChapterIndex)
         }
         if totalPages > 1, pageIndex >= max(totalPages - 3, 0) {
@@ -4554,10 +4556,14 @@ private struct ReaderScreen: View {
         currentVisibleChapterContext.chapterTitle
     }
 
-    private func flushVisibleProgressInBackground(reason: String, notifyBookshelf: Bool = false) {
+    private func flushVisibleProgressInBackground(
+        reason: String,
+        notifyBookshelf: Bool = false,
+        protectInBackground: Bool = false
+    ) {
         let context = currentVisibleChapterContext
         logReaderEvent("\(reason) flushVisibleProgress chapterIndex=\(context.chapterIndex) page=\(currentPage + 1)/\(max(totalPages, 1))")
-        viewModel.flushProgressSaveInBackground(
+        let saveTask = viewModel.flushProgressSaveInBackground(
             chapterID: context.chapterID,
             chapterURL: context.chapterURL,
             chapterTitle: context.chapterTitle,
@@ -4566,6 +4572,13 @@ private struct ReaderScreen: View {
             update: currentProgressUpdate(),
             notifyBookshelfWhenSaved: notifyBookshelf
         )
+        #if canImport(UIKit)
+        if protectInBackground {
+            AppBackgroundTaskLease.run(name: "mtsk.reader.flush") {
+                await saveTask.value
+            }
+        }
+        #endif
     }
 
     private func recenterPageWindowIfNeeded(around chapterIndex: Int, keep pageID: ReaderPageID) {
@@ -5595,7 +5608,7 @@ private struct ReaderScreen: View {
     }
 
     private var readerChromeAnimation: Animation {
-        AppMotion.panel(reduceMotion: reduceMotion)
+        ReaderChromePolicy.animation(reduceMotion: reduceMotion)
     }
 
     private func openTutorialPanel() {
@@ -5793,7 +5806,7 @@ private struct ReaderScreen: View {
 
     private func flushReaderProgressForLifecycle(reason: String) {
         logReaderEvent("\(reason) flushProgress page=\(currentPage + 1)/\(max(totalPages, 1))")
-        flushVisibleProgressInBackground(reason: reason)
+        flushVisibleProgressInBackground(reason: reason, protectInBackground: true)
     }
 
     /// 换源后 bookID 变了：听书进度和正在播的会话还绑在旧 bookID 上，结果底部“原进度 | 从本页听”
@@ -6096,6 +6109,29 @@ private struct ReaderScreen: View {
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
         }
+        if readerPreferences.turnPageType == 3, request == nil, abs(target - source) == 1 {
+            if viewModel.hasWindowContent(at: target) {
+                Task {
+                    _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+                }
+                return
+            }
+            if scrollEdgeLoad?.targetIndex == target {
+                return
+            }
+            scrollEdgeLoad?.task.cancel()
+            let loadID = UUID()
+            let task = Task { @MainActor in
+                defer {
+                    if scrollEdgeLoad?.id == loadID {
+                        scrollEdgeLoad = nil
+                    }
+                }
+                _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+            }
+            scrollEdgeLoad = (id: loadID, targetIndex: target, task: task)
+            return
+        }
         request?.target = target
         Task {
             guard slideLoad.pending === request else { return }
@@ -6322,221 +6358,6 @@ private struct ReaderScreen: View {
     }
 }
 
-
-
-
-
-struct ReaderPagingPanel: View {
-    let progress: Double
-    let totalPages: Int
-    let currentPage: Int
-    @Binding var turnPageType: Int
-    @Binding var pageTurnAnimationEnabled: Bool
-    @Binding var followsSystemReduceMotion: Bool
-    var onBack: (() -> Void)? = nil
-    let onProgressChange: (Double) -> Void
-    let onPreviousChapter: () -> Void
-    let onNextChapter: () -> Void
-    let onShowTutorial: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if let onBack {
-                ReaderDrawerHeader(title: "翻页方式", onBack: onBack)
-            }
-
-            HStack(spacing: AppSpacing.compact) {
-                pagingStepButton("上一章", action: onPreviousChapter)
-
-                ReaderSettingsValueSlider(
-                    value: progress,
-                    onChange: onProgressChange,
-                    accessibilityLabelText: "阅读进度",
-                    accessibilityValueText: pageText
-                )
-                    .frame(height: 42)
-
-                pagingStepButton("下一章", action: onNextChapter)
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.top, 14)
-            .padding(.bottom, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
-                pagingModeButton(
-                    title: "平移",
-                    subtitle: turnPageType == 0 ? "当前" : "左右",
-                    isSelected: turnPageType == 0
-                ) {
-                    turnPageType = 0
-                }
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "仿真",
-                    subtitle: turnPageType == 1 ? "当前" : "3D",
-                    isSelected: turnPageType == 1
-                ) {
-                    turnPageType = 1
-                }
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "纸页",
-                    subtitle: turnPageType == MTSKReadPageContainer.paperTurnPageType ? "当前" : "覆盖",
-                    isSelected: turnPageType == MTSKReadPageContainer.paperTurnPageType
-                ) {
-                    turnPageType = MTSKReadPageContainer.paperTurnPageType
-                }
-                .accessibilityIdentifier("reader.turnPage.paper")
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "微光",
-                    subtitle: turnPageType == MTSKReadPageContainer.lightWipeTurnPageType ? "当前" : "渐隐",
-                    isSelected: turnPageType == MTSKReadPageContainer.lightWipeTurnPageType
-                ) {
-                    turnPageType = MTSKReadPageContainer.lightWipeTurnPageType
-                }
-                .accessibilityIdentifier("reader.turnPage.lightWipe")
-            }
-            .padding(.horizontal, AppSpacing.compact)
-            .padding(.vertical, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
-                pagingModeButton(
-                    title: "上下",
-                    subtitle: turnPageType == 2 ? "当前" : "平移",
-                    isSelected: turnPageType == 2
-                ) {
-                    turnPageType = 2
-                }
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "滚动",
-                    subtitle: turnPageType == 3 ? "当前" : "连续",
-                    isSelected: turnPageType == 3
-                ) {
-                    turnPageType = 3
-                }
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "水波纹",
-                    subtitle: turnPageType == MTSKReadPageContainer.waterRippleTurnPageType ? "当前" : "左右",
-                    isSelected: turnPageType == MTSKReadPageContainer.waterRippleTurnPageType
-                ) {
-                    turnPageType = MTSKReadPageContainer.waterRippleTurnPageType
-                }
-                .accessibilityIdentifier("reader.turnPage.waterRipple")
-            }
-            .padding(.horizontal, AppSpacing.compact)
-            .padding(.vertical, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            HStack {
-                Label("轻点翻页动画", systemImage: "sparkles")
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.82))
-                Spacer()
-                Toggle(
-                    "轻点翻页动画",
-                    isOn: $pageTurnAnimationEnabled
-                )
-                .labelsHidden()
-                .tint(.orange)
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-
-            ReaderSettingsDivider()
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Label("跟随系统减弱动态效果", systemImage: "figure.walk.motion")
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.82))
-                    Spacer()
-                    Toggle(
-                        "跟随系统减弱动态效果",
-                        isOn: $followsSystemReduceMotion
-                    )
-                    .labelsHidden()
-                    .tint(.orange)
-                    .accessibilityIdentifier("reader.paging.followSystemReduceMotion")
-                }
-                Text("关闭后，即使系统开启减弱动态效果，阅读器仍播放所选翻页动画。")
-                    .appChromeFont(size: 12, weight: .regular)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.46))
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-
-            Text(pageText)
-                .appChromeFont(size: 13, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.46))
-                .monospacedDigit()
-                .frame(maxWidth: .infinity)
-                .padding(.top, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
-    }
-
-    private var pageText: String {
-        guard totalPages > 0 else { return "正在分页" }
-        return "第 \(min(currentPage + 1, totalPages)) / \(totalPages) 页"
-    }
-
-    private func pagingStepButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .appChromeFont(size: 16, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.iconTint)
-                .frame(width: 62, height: 42)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
-    }
-
-    private func pagingModeButton(
-        title: String,
-        subtitle: String,
-        isSelected: Bool,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(spacing: AppSpacing.xSmall) {
-                Text(title)
-                    .appChromeFont(size: 18, weight: isSelected ? .semibold : .regular)
-                Text(subtitle)
-                    .appChromeFont(size: 11, weight: .regular)
-                    .opacity(0.7)
-            }
-            .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.58))
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(ReaderSettingsStyle.accent.opacity(isSelected ? 0.10 : 0))
-            }
-            .opacity(isEnabled ? 1 : 0.35)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
-        .disabled(!isEnabled)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-
-
-
-
-
-
 /// 香色主题色块：54pt 圆角方块，选中时右下角红底白勾。
 
 
@@ -6711,277 +6532,5 @@ private extension Array {
     subscript(safe index: Int) -> Element? {
         guard indices.contains(index) else { return nil }
         return self[index]
-    }
-}
-
-/// 「上次听到」和「现在读到」位置不同的选择项。
-struct ReadAloudPositionChoice: Identifiable, Equatable {
-    let id = UUID()
-    let resume: ReadAloudProgressEntry
-    let listenTitle: String
-    let readingTitle: String
-    var resumesPausedSession = false
-}
-
-/// “从哪里开始听？”：听书记录和阅读位置不同时让用户选。
-/// 居中的卡片加遮罩，不再用系统动作面板，避免压在听书面板和工具栏上。
-struct ReadAloudPositionChoiceCard: View {
-    let choice: ReadAloudPositionChoice
-    let onResume: () -> Void
-    let onFromReading: () -> Void
-    let onCancel: () -> Void
-    @State private var rememberChoice = false
-    @AppStorage(ReadAloudPositionPreference.defaultsKey) private var positionPreference = ReadAloudPositionPreference.ask
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.45)
-                .ignoresSafeArea()
-                .onTapGesture(perform: onCancel)
-
-            VStack(spacing: 0) {
-                VStack(spacing: 6) {
-                    Text("从哪里开始听？")
-                        .appChromeFont(size: 17, weight: .semibold)
-                    Text("听书进度和当前阅读位置不同")
-                        .appChromeFont(size: 13)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 20)
-                .padding(.bottom, 14)
-
-                row(
-                    icon: "headphones",
-                    title: "继续上次听到的",
-                    subtitle: choice.listenTitle,
-                    identifier: "reader.speech.choice.resume",
-                    action: {
-                        if rememberChoice { positionPreference = .lastListened }
-                        onResume()
-                    }
-                )
-                Divider().padding(.leading, 56)
-                row(
-                    icon: "book",
-                    title: "从现在读到的开始",
-                    subtitle: choice.readingTitle,
-                    identifier: "reader.speech.choice.reading",
-                    action: {
-                        if rememberChoice { positionPreference = .currentReading }
-                        onFromReading()
-                    }
-                )
-                Divider()
-                Toggle("记住此选择", isOn: $rememberChoice)
-                    .appChromeFont(size: 14)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
-                    .accessibilityIdentifier("reader.speech.choice.remember")
-                Divider()
-                Button(action: onCancel) {
-                    Text("取消")
-                        .appChromeFont(size: 16)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("reader.speech.choice.cancel")
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color(.systemBackground))
-            )
-            .padding(.horizontal, 32)
-            .frame(maxWidth: 420)
-        }
-    }
-
-    private func row(icon: String, title: String, subtitle: String, identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .appChromeFont(size: 20)
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .appChromeFont(size: 16, weight: .medium)
-                    Text(subtitle)
-                        .appChromeFont(size: 13)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
-    }
-}
-
-private enum ReaderCatalogJumpOverlayPhase: Equatable {
-    case loading(title: String, showsChrome: Bool)
-    case waitingForFirstFrame(title: String, showsChrome: Bool)
-    case failed(title: String, message: String)
-
-    var title: String {
-        switch self {
-        case .loading(let title, _), .waitingForFirstFrame(let title, _), .failed(let title, _):
-            return title
-        }
-    }
-}
-
-enum ReaderCatalogJumpRecoveryPolicy {
-    static func actions(for issue: ReaderIssue?, canSwitchSource: Bool) -> [ReaderRecoveryAction] {
-        guard let issue else {
-            var fallback: [ReaderRecoveryAction] = [.retryFailedLoad]
-            if canSwitchSource {
-                fallback.append(.switchSource)
-            }
-            fallback.append(.openCatalog)
-            return fallback
-        }
-
-        var result = issue.actions
-        if issue.context != .catalogLoad && result.contains(.openCatalog) {
-            result.removeAll { $0 == .reloadCatalog }
-        }
-        if canSwitchSource, !result.contains(.switchSource) {
-            let insertIndex = result.firstIndex(where: { $0 == .reloadCatalog || $0 == .openCatalog || $0 == .copyDiagnostics || $0 == .dismiss || $0 == .closeReader }) ?? result.endIndex
-            result.insert(.switchSource, at: insertIndex)
-        }
-        if !canSwitchSource {
-            result.removeAll { $0 == .switchSource }
-        }
-        if !result.contains(.openCatalog) {
-            let insertIndex = result.firstIndex(where: { $0 == .copyDiagnostics || $0 == .dismiss || $0 == .closeReader }) ?? result.endIndex
-            result.insert(.openCatalog, at: insertIndex)
-        }
-
-        let priorityOrder: [ReaderRecoveryAction] = [
-            .openLogin, .openPayment, .retryFailedLoad, .switchSource, .openCatalog,
-            .reloadCatalog, .skipFailedChapter, .recoverFirstChapter, .copyDiagnostics, .dismiss, .closeReader
-        ]
-        var seen = Set<ReaderRecoveryAction>()
-        var ordered: [ReaderRecoveryAction] = []
-        for candidate in priorityOrder where result.contains(candidate) && seen.insert(candidate).inserted {
-            ordered.append(candidate)
-        }
-        for candidate in result where seen.insert(candidate).inserted {
-            ordered.append(candidate)
-        }
-        return ordered
-    }
-
-    static func isPrimary(_ action: ReaderRecoveryAction) -> Bool {
-        switch action {
-        case .openLogin, .openPayment, .retryFailedLoad, .switchSource, .openCatalog:
-            return true
-        case .reloadCatalog, .skipFailedChapter, .recoverFirstChapter, .copyDiagnostics, .dismiss, .closeReader:
-            return false
-        }
-    }
-
-    static func displayTitle(for action: ReaderRecoveryAction) -> String {
-        action.rawValue
-    }
-
-    static func accessibilityIdentifier(for action: ReaderRecoveryAction) -> String {
-        switch action {
-        case .retryFailedLoad:
-            return "reader.catalog.jump.retry"
-        case .switchSource:
-            return "reader.catalog.jump.switchSource"
-        case .openCatalog:
-            return "reader.catalog.jump.backToCatalog"
-        case .openLogin:
-            return "reader.catalog.jump.login"
-        case .openPayment:
-            return "reader.catalog.jump.payment"
-        case .reloadCatalog:
-            return "reader.catalog.jump.reloadCatalog"
-        case .skipFailedChapter:
-            return "reader.catalog.jump.skip"
-        case .recoverFirstChapter:
-            return "reader.catalog.jump.recoverFirst"
-        case .copyDiagnostics:
-            return "reader.catalog.jump.diagnostics"
-        case .dismiss:
-            return "reader.catalog.jump.dismiss"
-        case .closeReader:
-            return "reader.catalog.jump.close"
-        }
-    }
-}
-
-/// 目录跳转等待与失败恢复页：先铺与正文一致的不透明纸张承托退场目录，
-/// 杜绝旧正文闪现；首帧真正落页后再撤下纸面。失败态统一复用 `ReaderMessageCard`。
-private struct ReaderCatalogJumpLoadingPage: View {
-    let phase: ReaderCatalogJumpOverlayPhase
-    let theme: ReaderThemeOption
-    let textColor: Color
-    let backgroundColor: Color
-    let failureIssue: ReaderIssue?
-    let recoveryActions: [ReaderRecoveryAction]
-    let failureActionDescriptors: [ReaderActionDescriptor]
-    let hidesFailureCard: Bool
-    let onCancel: () -> Void
-    let onAction: (ReaderRecoveryAction) -> Void
-
-    private var canSwitchSource: Bool {
-        recoveryActions.contains(.switchSource)
-    }
-
-    var body: some View {
-        ReaderCatalogJumpSurface(theme: theme, backgroundColor: backgroundColor) {
-            switch phase {
-            case .loading(let title, let showsChrome), .waitingForFirstFrame(let title, let showsChrome):
-                if showsChrome {
-                    ReaderCatalogJumpWaitingView(
-                        message: "正在加载《\(title)》",
-                        textColor: textColor,
-                        accessibilityIdentifier: "reader.catalog.jump.loading"
-                    ) {
-                        if canSwitchSource {
-                            ReaderCatalogJumpActionButton(
-                                title: "换源",
-                                textColor: textColor,
-                                identifier: "reader.catalog.jump.switchSource",
-                                action: { onAction(.switchSource) }
-                            )
-                        }
-                        ReaderCatalogJumpActionButton(
-                            title: "取消",
-                            textColor: textColor,
-                            identifier: "reader.catalog.jump.cancel",
-                            action: onCancel
-                        )
-                    }
-                }
-
-            case .failed(let title, let message):
-                if !hidesFailureCard {
-                    let cardTitle = failureIssue?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ReaderMessageCard(
-                        iconName: "exclamationmark.triangle.fill",
-                        title: (cardTitle?.isEmpty == false ? cardTitle : nil) ?? "《\(title)》加载失败",
-                        message: message,
-                        suggestion: failureIssue?.recoverySuggestion,
-                        actions: failureActionDescriptors,
-                        compact: true
-                    )
-                    .padding(.horizontal, AppSpacing.standard)
-                    .transition(.opacity)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("reader.catalog.jump.loading")
-                }
-            }
-        }
     }
 }

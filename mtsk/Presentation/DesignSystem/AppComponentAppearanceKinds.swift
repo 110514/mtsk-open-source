@@ -390,9 +390,6 @@ enum HomeHeaderAppearanceKind: Equatable {
     /// 顶栏按钮底色：灯下不铺底，只留图标和字。
     var headerButtonFill: Color { self == .dengxia ? .clear : InkPaper.fill }
 
-    /// 书架页左上角打开抽屉的图标。
-    var drawerButtonSymbol: String { self == .dengxia ? "line.3.horizontal" : "folder" }
-
     /// 发现页顶栏书源名使用灯下的系统字体样式。
     var usesDengxiaDiscoverTitleStyle: Bool { self == .dengxia }
 

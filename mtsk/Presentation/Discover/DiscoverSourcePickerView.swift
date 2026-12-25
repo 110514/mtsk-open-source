@@ -14,6 +14,8 @@ struct DiscoverSourcePickerView: View {
     let current: SourceSummary?
     let selectedAlias: String?
     var isSearching = false
+    /// 底部半屏小窗模式：收紧卡片与行高，在半屏高度下展示更多书源。
+    var compactSheet = false
     var onOpenSourceSettings: ((String) -> Void)? = nil
     let onSelect: (SourceSummary) -> Void
 
@@ -251,13 +253,13 @@ struct DiscoverSourcePickerView: View {
                 scrollToTarget(sourceID: source.alias, proxy: proxy, animated: true, revealCollapsed: true)
             } label: {
                 HStack(spacing: AppSpacing.compact) {
-                    SourceMonogram(name: source.name, tint: accent, size: 48)
-                    VStack(alignment: .leading, spacing: 3) {
+                    SourceMonogram(name: source.name, tint: accent, size: compactSheet ? 40 : 48)
+                    VStack(alignment: .leading, spacing: compactSheet ? 2 : 3) {
                         Text("当前书源")
                             .appFont(size: 12, weight: .medium)
                             .foregroundStyle(accent)
                         Text(Self.displayName(source))
-                            .appFont(size: 17, weight: .semibold)
+                            .appFont(size: compactSheet ? 16 : 17, weight: .semibold)
                             .foregroundStyle(InkPaper.primaryStyle)
                             .lineLimit(1)
                         if let host = Self.host(source) {
@@ -290,8 +292,8 @@ struct DiscoverSourcePickerView: View {
                 .accessibilityIdentifier("discover.sourcePicker.settings")
             }
         }
-        .padding(AppSpacing.standard)
-        .appGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous),
+        .padding(compactSheet ? 12 : AppSpacing.standard)
+        .appGlass(in: RoundedRectangle(cornerRadius: compactSheet ? 18 : 22, style: .continuous),
                   fallback: Color.skin(.sourcePickerCurrentFill))
     }
 
@@ -321,7 +323,7 @@ struct DiscoverSourcePickerView: View {
                     AppSelectionCheckmark(isSelected: true, style: .circle)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: compactSheet ? 46 : 52, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppRowHighlightButtonStyle())

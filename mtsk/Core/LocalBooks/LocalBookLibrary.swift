@@ -148,7 +148,9 @@ actor LocalBookLibraryWorker {
                                                           maximumBytes: 2 * Int64(LocalBook.maximumImportBytes))
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
-                             chapters: publication.chapters, navigation: publication.navigation, coverPath: publication.cover.map { "contents/" + $0 }, importedAt: Date())
+                             chapters: publication.chapters, navigation: publication.navigation,
+                             coverPath: publication.cover.map { "contents/" + $0 },
+                             introduction: publication.introduction, tags: publication.tags, importedAt: Date())
         case .txt:
             if forBackupRestore {
                 let catalog = try LocalTXTChapterCatalog.build(
@@ -303,6 +305,18 @@ actor LocalBookLibraryWorker {
             book.comicPageOffset = safeComic
             book.lastReadAt = record.lastReadAt ?? Date()
             return true
+        }
+    }
+
+    /// Check the exact snapshot and commit on this actor without an intervening suspension.
+    func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) throws -> [LocalBook] {
+        let current = try load().first(where: { $0.id == expected.id })
+        return try permit.withActive {
+            guard let current, current == expected, current.pendingArchiveRestore != true else { throw LANReadingError.conflict }
+            try Task.checkCancellation()
+            return try updateProgress(id: current.id, chapter: chapter, progression: progression,
+                                      resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
         }
     }
 
@@ -678,7 +692,18 @@ final class LocalBookLibrary: ObservableObject {
         )
     }
     func lastReadBook() async throws -> LocalBook? { try await worker.lastReadBook() }
-    func snapshotForBackup() async throws -> [LocalBook] { try await worker.load() }
+    func currentSnapshot() async throws -> [LocalBook] { try await worker.load() }
+    func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
+
+    func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) async throws -> LocalBook {
+        let updated = try await worker.saveSharedProgress(expected: expected, chapter: chapter, progression: progression,
+            resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, permit: permit)
+        guard let saved = updated.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
+        LastActualReadingStore.shared.record(bookID: saved.id, sourceID: "", mediaKind: comicPageOffset != nil ? "comic" : "text", isLocal: true)
+        books = updated
+        return saved
+    }
     func exportBackup(to directory: URL, premiumGate: PremiumGate? = nil) async throws -> URL {
         try await PremiumBackupAccess.requireExport(using: premiumGate)
         let books = try await snapshotForBackup()

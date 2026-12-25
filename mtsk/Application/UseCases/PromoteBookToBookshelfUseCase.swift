@@ -48,7 +48,7 @@ struct PromoteBookToBookshelfUseCase {
             )
             try await progressRepository.save(promoted)
             await MainActor.run {
-                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
             }
             return promoted
         }
@@ -69,7 +69,7 @@ struct PromoteBookToBookshelfUseCase {
         )
         try await progressRepository.save(entry)
         await MainActor.run {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
         }
         return entry
     }

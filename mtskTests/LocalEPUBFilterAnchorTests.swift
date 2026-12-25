@@ -343,5 +343,140 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
             ).text,
             inlineAttachmentHeading
         )
+
+        let illustrationWithUnrelatedBody = "\u{FFFC}\n第一段正文\n第二段正文。"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: illustrationWithUnrelatedBody,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第三十一章 敲山"
+            ).text,
+            illustrationWithUnrelatedBody
+        )
+
+        let attachmentBetweenSplitTitle = "\u{FFFC}\n第三十一章\n\u{FFFC}\n敲山\n正文内容。"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: attachmentBetweenSplitTitle,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第三十一章 敲山"
+            ).text,
+            attachmentBetweenSplitTitle
+        )
+
+        let illustrationAndTitleOnly = "\u{FFFC}\n第三十一章\n敲山\n   \n"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: illustrationAndTitleOnly,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第三十一章 敲山"
+            ).text,
+            illustrationAndTitleOnly
+        )
+    }
+
+    func testDeduplicatingLeadingTitleHandlesLeadingIllustrationsAndSplitTwoLineHeadings() {
+        let noFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: []))
+
+        // 1. 插图 + 单行标题：保留前导插图占位符，仅移除重复标题，前后偏移与锚点同步映射。
+        let singleRaw = "\u{FFFC}\n  第三十一章　敲山  \n\n陈平安推开院门\u{FFFC}。"
+        let singleNS = singleRaw as NSString
+        let singleBodyRange = singleNS.range(of: "陈平安推开院门")
+        let singleTrailingAttachment = singleNS.range(of: "\u{FFFC}", options: .backwards).location
+        let single = LocalBookFilteredContentResolver.resolve(
+            text: singleRaw,
+            anchors: [
+                "art": 0,
+                "heading": singleNS.range(of: "第三十一章").location,
+                "body": singleBodyRange.location
+            ],
+            filter: noFilter,
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第三十一章 敲山"
+        )
+        XCTAssertEqual(single.text, "\u{FFFC}\n陈平安推开院门\u{FFFC}。")
+        let singleDisplayBody = (single.text as NSString).range(of: "陈平安推开院门")
+        XCTAssertEqual(single.anchors["art"], 0)
+        XCTAssertEqual(single.anchors["heading"], singleDisplayBody.location)
+        XCTAssertEqual(single.anchors["body"], singleDisplayBody.location)
+        XCTAssertEqual(single.displayOffset(forSourceOffset: 0), 0)
+        XCTAssertEqual(single.sourceOffset(forDisplayOffset: 0), 0)
+        XCTAssertEqual(single.displayRange(forSourceRange: singleBodyRange), singleDisplayBody)
+        XCTAssertEqual(single.sourceRange(forDisplayRange: singleDisplayBody), singleBodyRange)
+        XCTAssertEqual(
+            single.displayOffset(forSourceOffset: singleTrailingAttachment),
+            (single.text as NSString).range(of: "\u{FFFC}", options: .backwards).location
+        )
+
+        // 2. 插图 + 双行标题（《剑来》第三十一章「敲山」结构），并验证与净化规则叠加。
+        let splitRaw = "\u{FFFC}\n\n第三十一章\n敲山\n\n广告词。陈平安推开院门。\n山风吹过青石阶。"
+        let splitNS = splitRaw as NSString
+        let splitBodyRange = splitNS.range(of: "陈平安推开院门")
+        let splitTailRange = splitNS.range(of: "青石阶")
+        let splitAnchors = [
+            "art": 0,
+            "heading": splitNS.range(of: "第三十一章").location,
+            "body": splitBodyRange.location,
+            "tail": splitTailRange.location
+        ]
+        let splitPlain = LocalBookFilteredContentResolver.resolve(
+            text: splitRaw,
+            anchors: splitAnchors,
+            filter: noFilter,
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第三十一章 敲山"
+        )
+        XCTAssertEqual(splitPlain.text, "\u{FFFC}\n广告词。陈平安推开院门。\n山风吹过青石阶。")
+        XCTAssertEqual(splitPlain.anchors["art"], 0)
+        XCTAssertEqual(splitPlain.anchors["body"], (splitPlain.text as NSString).range(of: "陈平安推开院门").location)
+        XCTAssertEqual(splitPlain.sourceRange(forDisplayRange: (splitPlain.text as NSString).range(of: "青石阶")), splitTailRange)
+
+        let adRule = ReaderFilterRule(
+            name: "去广告",
+            pattern: "广告词。",
+            replacement: "",
+            isRegex: false,
+            isEnabled: true,
+            scopeTitle: false,
+            scopeContent: true
+        )
+        let splitFiltered = LocalBookFilteredContentResolver.resolve(
+            text: splitRaw,
+            anchors: splitAnchors,
+            filter: ReaderContentFilter(config: ReaderFilterConfig(rules: [adRule])),
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第三十一章 敲山"
+        )
+        XCTAssertEqual(splitFiltered.text, "\u{FFFC}\n陈平安推开院门。\n山风吹过青石阶。")
+        let filteredBodyDisplay = (splitFiltered.text as NSString).range(of: "陈平安推开院门")
+        let filteredTailDisplay = (splitFiltered.text as NSString).range(of: "青石阶")
+        XCTAssertEqual(splitFiltered.anchors["art"], 0)
+        XCTAssertEqual(splitFiltered.anchors["body"], filteredBodyDisplay.location)
+        XCTAssertEqual(splitFiltered.anchors["tail"], filteredTailDisplay.location)
+        XCTAssertEqual(splitFiltered.displayRange(forSourceRange: splitBodyRange), filteredBodyDisplay)
+        XCTAssertEqual(splitFiltered.sourceRange(forDisplayRange: filteredBodyDisplay), splitBodyRange)
+        XCTAssertEqual(splitFiltered.sourceRange(forDisplayRange: filteredTailDisplay), splitTailRange)
+
+        // 3. 纯双行标题（无前导插图）：移除开头的空行与两行标题，保留真实正文。
+        let pureSplitRaw = "\n  第三十一章  \r\n  敲山  \r\n\r\n陈平安推开院门。"
+        let pureSplitNS = pureSplitRaw as NSString
+        let pureSplitBodyRange = pureSplitNS.range(of: "陈平安推开院门")
+        let pureSplit = LocalBookFilteredContentResolver.resolve(
+            text: pureSplitRaw,
+            anchors: ["body": pureSplitBodyRange.location],
+            filter: noFilter,
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第三十一章 敲山"
+        )
+        XCTAssertEqual(pureSplit.text, "陈平安推开院门。")
+        XCTAssertEqual(pureSplit.anchors["body"], 0)
+        XCTAssertEqual(pureSplit.displayRange(forSourceRange: pureSplitBodyRange), NSRange(location: 0, length: pureSplitBodyRange.length))
+        XCTAssertEqual(pureSplit.sourceRange(forDisplayRange: NSRange(location: 0, length: pureSplitBodyRange.length)), pureSplitBodyRange)
     }
 }

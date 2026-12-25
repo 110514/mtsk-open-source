@@ -1413,7 +1413,8 @@ struct LegadoAccessActionService {
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
               let host = url.host, !host.isEmpty,
-              url.scheme == "http" || url.scheme == "https" else {
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
             return nil
         }
         return url

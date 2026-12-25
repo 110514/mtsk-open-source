@@ -23,7 +23,11 @@ actor SQLiteCacheRepository: CacheMaintenanceRepositoryProtocol {
     let fileStore: ChapterContentFileStore
     private let operationGate: ChapterCacheOperationGate
     let markScanObserver: (@Sendable (ChapterCacheMarkScanEvent) async throws -> Void)?
-    static let markScanBatchSize = 32
+    static let markScanBatchSize = 128
+    /// `last_access_at` 写入最小间隔（1 小时）：避免每次翻页命中都把纯读放大成 SQLite 写锁。
+    static let lastAccessTouchInterval: TimeInterval = 3600
+    /// 是否可能仍存在旧版绝对路径行；一旦确认库内为空后续删缓存不再全表扫描 `GLOB '/*'`。
+    var mayContainLegacyAbsoluteFilePaths = true
 
     init(
         database: Database,
@@ -83,16 +87,43 @@ actor SQLiteCacheRepository: CacheMaintenanceRepositoryProtocol {
             try Task.checkCancellation()
             let end = min(start + Self.markScanBatchSize, lookup.queryIDs.count)
             let keys = Array(lookup.queryIDs[start..<end])
-            let found = try await withExclusiveCacheAccess {
-                try await cachedChapterIDsLocked(
-                    sourceID: sourceID, queryIDs: keys, requestedByQueryID: lookup.requestedByQueryID
-                )
+            // 仅在独占门内读取数据库元数据行，立即释放门后再做磁盘 stat，避免阻塞前台读/写。
+            let candidates = try await withExclusiveCacheAccess {
+                try await fetchMarkScanRowsLocked(sourceID: sourceID, queryIDs: keys)
             }
-            cachedIDs.formUnion(found)
+            var staleIDs = Set<String>()
+            for candidate in candidates {
+                try Task.checkCancellation()
+                let hasPayload: Bool
+                if candidate.filePath.isEmpty {
+                    hasPayload = candidate.hasInlineContent
+                } else {
+                    try await markScanObserver?(.willReadPayload)
+                    try Task.checkCancellation()
+                    hasPayload = fileStore.hasNonEmptyPayload(filePath: candidate.filePath)
+                    try Task.checkCancellation()
+                    try await markScanObserver?(.didReadPayload)
+                    try Task.checkCancellation()
+                }
+                if hasPayload {
+                    cachedIDs.formUnion(lookup.requestedByQueryID[candidate.id] ?? [])
+                } else {
+                    staleIDs.insert(candidate.id)
+                }
+            }
+            if !staleIDs.isEmpty {
+                try Task.checkCancellation()
+                // 重新进门核验后仅删除依然缺失载荷的陈旧行，避免误删并发写入的新缓存。
+                let recovered = try await withExclusiveCacheAccess {
+                    try await removeConfirmedStaleRowsLocked(
+                        ids: Array(staleIDs),
+                        requestedByQueryID: lookup.requestedByQueryID
+                    )
+                }
+                cachedIDs.formUnion(recovered)
+            }
             start = end
             batchNumber += 1
-            // The shared gate is already released here. A queued foreground
-            // fetch/save gets its turn before the next integrity batch.
             try Task.checkCancellation()
             try await markScanObserver?(.finishedBatch(batchNumber))
             await Task.yield()
@@ -282,6 +313,42 @@ actor SQLiteCacheRepository: CacheMaintenanceRepositoryProtocol {
         return rows.map { $0.double("fetched_at") }
     }
 
+    func chapterListFetchedAtBatch(_ keys: [ChapterListTimestampKey]) async throws -> [ChapterListTimestampKey: [Double]] {
+        let uniqueKeys = Array(Set(keys))
+        guard !uniqueKeys.isEmpty else { return [:] }
+        var rowIDsByKey: [ChapterListTimestampKey: [String]] = [:]
+        var allRowIDs = Set<String>()
+        for key in uniqueKeys {
+            let normalizedID = "\(key.sourceID)::\(normalizedChapterURLMatchText(key.chapterListURL))"
+            let legacyID = "\(key.sourceID)::\(key.chapterListURL)"
+            let ids = normalizedID == legacyID ? [normalizedID] : [normalizedID, legacyID]
+            rowIDsByKey[key] = ids
+            allRowIDs.formUnion(ids)
+        }
+        let sortedRowIDs = Array(allRowIDs)
+        var fetchedAtByRowID: [String: Double] = [:]
+        // SQLite 默认绑定参数上限 999，分批取 900。
+        let chunkSize = 900
+        for start in stride(from: 0, to: sortedRowIDs.count, by: chunkSize) {
+            let chunk = Array(sortedRowIDs[start..<min(start + chunkSize, sortedRowIDs.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let rows = try await database.query(
+                "SELECT id, fetched_at FROM chapter_list_cache WHERE id IN (\(placeholders));",
+                bindings: chunk.map(SQLiteValue.text)
+            )
+            for row in rows {
+                fetchedAtByRowID[row.string("id")] = row.double("fetched_at")
+            }
+        }
+        var result: [ChapterListTimestampKey: [Double]] = [:]
+        result.reserveCapacity(uniqueKeys.count)
+        for key in uniqueKeys {
+            let ids = rowIDsByKey[key] ?? []
+            result[key] = ids.compactMap { fetchedAtByRowID[$0] }
+        }
+        return result
+    }
+
     func chapterListTocHtml(sourceID: String, chapterListURL: String) async throws -> String? {
         // 与 fetchChapterListLocked 同一套选行规则：有规范 id 的行就用它（即便它没存 HTML），没有才看旧 id。
         let normalizedID = "\(sourceID)::\(normalizedChapterURLMatchText(chapterListURL))"
@@ -353,8 +420,10 @@ actor SQLiteCacheRepository: CacheMaintenanceRepositoryProtocol {
         try await withExclusiveCacheAccess {
             try await database.executeTransaction([
                 SQLiteStatement("DELETE FROM chapter_cache;"),
-                SQLiteStatement("DELETE FROM chapter_list_cache;")
+                SQLiteStatement("DELETE FROM chapter_list_cache;"),
+                SQLiteStatement("DELETE FROM bookshelf_catalog_summary;")
             ])
+            mayContainLegacyAbsoluteFilePaths = false
             notifyChapterContentChange()
             try fileStore.clear()
         }

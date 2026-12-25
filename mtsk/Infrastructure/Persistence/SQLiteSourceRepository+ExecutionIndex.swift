@@ -104,6 +104,9 @@ extension SQLiteSourceRepository {
         executionIndex = nil
         resolvedByAlias.removeAll()
         decodedByRowID.removeAll()
+        rowIDByAlias.removeAll()
+        rowIDByBookSourceURL.removeAll()
+        cachedSummaries = nil
         cachedAll = nil
     }
 
@@ -209,4 +212,9 @@ extension SQLiteSourceRepository {
 /// Wraps an optional so "no such source" can be cached as well.
 struct ResolvedExecutionSource {
     let source: StoredSource?
+}
+
+/// Wraps an optional row ID so alias lookup misses can be memoized within a generation.
+struct CachedRowIDLookup {
+    let rowID: String?
 }

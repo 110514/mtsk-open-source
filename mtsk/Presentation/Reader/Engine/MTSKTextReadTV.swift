@@ -27,6 +27,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var selectedRange: NSRange? {
         didSet {
+            guard oldValue != selectedRange else { return }
             updateSelectionRects()
             setNeedsDisplay()
         }
@@ -34,6 +35,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var speakingRange: NSRange? {
         didSet {
+            guard oldValue != speakingRange else { return }
             updateSpeakingRects()
             setNeedsDisplay()
         }
@@ -62,10 +64,12 @@ public final class MTSKTextReadTV: UIView {
     }
 
     var onInlineAction: ((String) -> Void)?
+    var inlineMediaViewFactory: ((ReaderInlineMediaAttachment, CGRect) -> UIView?)?
     var inlineMediaColor: UIColor = .secondaryLabel {
         didSet { guard oldValue != inlineMediaColor else { return }; mediaButtons.compactMap { $0 as? ReaderInlineMediaButton }.forEach { $0.commentColor = inlineMediaColor } }
     }
     private var mediaButtons: [UIView] = []
+    private var mediaViewsByKey: [String: UIView] = [:]
     private var lastMediaString: NSAttributedString?
     private var lastMediaBounds = CGRect.zero
     private lazy var accessibleText = UIAccessibilityElement(accessibilityContainer: self)
@@ -75,7 +79,6 @@ public final class MTSKTextReadTV: UIView {
     /// 命中、选区与朗读高亮必须统一读这里。
     private(set) var laidOutLines: MTSKLaidOutLines?
     private var drawsLinesIndividually = false
-    private var framesetterRef: CTFramesetter?
     private var lastFrameString: NSAttributedString?
     private var lastFrameBounds = CGRect.null
     private var selectedRects: [CGRect] = []
@@ -98,65 +101,49 @@ public final class MTSKTextReadTV: UIView {
         backgroundColor = .clear
         isOpaque = false
         contentMode = .redraw
+        layer.drawsAsynchronously = true
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        updateFrameRef()
-        updateAnnotationRects()
-        updateSelectionRects()
-        updateSpeakingRects()
-        setNeedsDisplay()
+        if updateFrameRef() {
+            updateAnnotationRects()
+            updateSelectionRects()
+            updateSpeakingRects()
+            setNeedsDisplay()
+        }
     }
 
-    public func updateFrameRef() {
+    @discardableResult
+    public func updateFrameRef() -> Bool {
         guard bounds.width > 1, bounds.height > 1,
               let attributedString, attributedString.length > 0 else {
+            let hadFrame = (frameRef != nil || lastFrameString != nil)
             lastFrameString = nil
             lastFrameBounds = .null
             frameRef = nil
-            framesetterRef = nil
             laidOutLines = nil
             drawsLinesIndividually = false
+            stopInlineMedia()
             mediaButtons.forEach { $0.removeFromSuperview() }; mediaButtons.removeAll()
+            mediaViewsByKey.removeAll()
             lastMediaString = nil
             updateAccessibilityElements()
-            return
+            return hadFrame
         }
 
-        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return }
+        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return false }
         lastFrameString = attributedString
         lastFrameBounds = bounds
         let id = ReaderPerformance.begin("TextFrameBuild")
         defer { ReaderPerformance.end("TextFrameBuild", id: id) }
-        let layout = MTSKHyphenatedLayout(attributedString)
-        let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
-        self.framesetterRef = framesetter
 
-        let path = CGPath(rect: bounds, transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, layout.text.length), path, nil)
-        self.frameRef = frame
-        updateLaidOutLines(in: frame, attributedString: layout.text, offsets: layout.offsets)
-        updateInlineMedia(in: frame, attributedString: attributedString)
-    }
-
-    private func updateLaidOutLines(in frame: CTFrame, attributedString: NSAttributedString, offsets: MTSKHyphenationOffsets) {
-        var lines = CTFrameGetLines(frame) as! [CTLine]
-        var origins = [CGPoint](repeating: .zero, count: lines.count)
-        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
-        drawsLinesIndividually = false
-        if let justified = MTSKCJKTypesetter.justifiedContinuationLine(
-            lines: lines, origins: origins, attributedString: attributedString, frameWidth: bounds.width, offsets: offsets) {
-            lines[lines.count - 1] = justified
-            drawsLinesIndividually = true
-        }
-        if attributedString.attribute(MTSKCJKTypesetter.verticalJustifyAttribute, at: 0, effectiveRange: nil) != nil {
-            let adjusted = MTSKCJKTypesetter.verticallyJustifiedOrigins(
-                lines: lines, origins: origins, string: attributedString.string as NSString, frameMinY: 0, offsets: offsets)
-            if adjusted != origins { drawsLinesIndividually = true }
-            origins = adjusted
-        }
-        laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: offsets)
+        let resolved = MTSKReaderTextFrameCache.frame(for: attributedString, size: bounds.size)
+        self.frameRef = resolved.frame
+        self.laidOutLines = resolved.laidOutLines
+        self.drawsLinesIndividually = resolved.drawsLinesIndividually
+        updateInlineMedia(in: resolved.frame, attributedString: attributedString)
+        return true
     }
 
     /// A line anchor survives width/font changes without estimating character
@@ -191,14 +178,28 @@ public final class MTSKTextReadTV: UIView {
         return nil
     }
 
+    func stopInlineMedia() {
+        for view in mediaButtons {
+            (view as? ReaderInlineCustomMediaView)?.stopInlineMediaPlayback()
+        }
+    }
+
     private func updateInlineMedia(in frame: CTFrame, attributedString: NSAttributedString) {
         guard lastMediaString !== attributedString || lastMediaBounds != bounds else { return }
+        let sameDocument = lastMediaString === attributedString
         lastMediaString = attributedString
         lastMediaBounds = bounds
-        mediaButtons.forEach { $0.removeFromSuperview() }; mediaButtons.removeAll()
+        if !sameDocument {
+            stopInlineMedia()
+            mediaButtons.forEach { $0.removeFromSuperview() }
+            mediaButtons.removeAll()
+            mediaViewsByKey.removeAll()
+        }
         guard let layout = laidOutLines else { return }
         let lines = layout.lines
         let origins = layout.origins
+        var nextViewsByKey: [String: UIView] = [:]
+        var nextMediaButtons: [UIView] = []
         for (index, line) in lines.enumerated() {
             for run in CTLineGetGlyphRuns(line) as! [CTRun] {
                 let attributes = CTRunGetAttributes(run) as NSDictionary
@@ -213,19 +214,42 @@ public final class MTSKTextReadTV: UIView {
                 let buttonWidth = runLayout?.bubbleSize.width ?? max(1, width - leadingGap)
                 let buttonHeight = runLayout?.bubbleSize.height ?? (ascent + descent)
                 let buttonAscent = runLayout?.ascent ?? ascent
-                let button = ReaderInlineMediaButton(frame: CGRect(
+                let rect = CGRect(
                     x: origins[index].x + position.x + leadingGap,
                     y: bounds.height - origins[index].y - position.y - buttonAscent,
-                    width: buttonWidth, height: buttonHeight))
-                button.commentColor = inlineMediaColor
-                button.media = media
-                button.onAction = { [weak self] script in self?.onInlineAction?(script) }
-                let mediaView: UIView = media.action.hasPrefix("local-image:") || media.action.hasPrefix("local-pdf:")
-                    ? ReaderPublicationMediaView(bitmap: button) : button
-                addSubview(mediaView)
-                mediaButtons.append(mediaView)
+                    width: buttonWidth, height: buttonHeight
+                )
+                let key = "\(CTRunGetStringRange(run).location)|\(media.action)"
+                let mediaView: UIView
+                if sameDocument, let existing = mediaViewsByKey.removeValue(forKey: key) {
+                    existing.frame = rect
+                    mediaView = existing
+                } else if let customView = inlineMediaViewFactory?(media, rect) {
+                    customView.frame = rect
+                    addSubview(customView)
+                    mediaView = customView
+                } else {
+                    let button = ReaderInlineMediaButton(frame: rect)
+                    button.commentColor = inlineMediaColor
+                    button.media = media
+                    button.onAction = { [weak self] script in self?.onInlineAction?(script) }
+                    let wrapped: UIView = media.action.hasPrefix("local-image:") || media.action.hasPrefix("local-pdf:")
+                        ? ReaderPublicationMediaView(bitmap: button) : button
+                    addSubview(wrapped)
+                    mediaView = wrapped
+                }
+                nextViewsByKey[key] = mediaView
+                nextMediaButtons.append(mediaView)
             }
         }
+        if sameDocument {
+            for stale in mediaViewsByKey.values {
+                (stale as? ReaderInlineCustomMediaView)?.stopInlineMediaPlayback()
+                stale.removeFromSuperview()
+            }
+        }
+        mediaViewsByKey = nextViewsByKey
+        mediaButtons = nextMediaButtons
         updateAccessibilityElements()
     }
 

@@ -94,7 +94,8 @@ extension AppSkinTokens {
         t.navigation = .timingCurve(0.32, 0.72, 0, 1, duration: 0.36)
         t.interactiveNavigation = .interactiveSpring(response: 0.36, damping: 0.95, blend: 0.04)
         t.panel = .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.3)
-        t.drawer = .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.32)
+        // 与 t.spring 同源临界阻尼，消除定时曲线收尾切断带来的列表末帧轻抖。
+        t.drawer = t.spring
         return t
     }()
 }

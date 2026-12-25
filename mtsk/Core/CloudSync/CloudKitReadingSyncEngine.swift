@@ -60,7 +60,10 @@ final class CloudKitReadingSyncEngine: ObservableObject {
     private var store: SQLiteReadingSyncStore?
     private var gate: PremiumGate?
     private var preparedAccount: String?
-    private var debounceTask: Task<Void, Never>?
+    private var isForeground = false
+    private lazy var scheduler = ReadingSyncScheduler { [weak self] in
+        await self?.syncNow()
+    }
     private var syncTask: Task<Void, Never>?
     private var generation = 0
     private var requestedAgain = false
@@ -221,7 +224,8 @@ final class CloudKitReadingSyncEngine: ObservableObject {
 
     private func invalidateWork() {
         generation += 1
-        debounceTask?.cancel()
+        scheduler.stop()
+        requestedAgain = false
         syncTask?.cancel()
         syncTask = nil
         preparedAccount = nil
@@ -232,17 +236,28 @@ final class CloudKitReadingSyncEngine: ObservableObject {
         self.gate = gate
     }
 
+    func setForeground(_ active: Bool) {
+        guard store != nil, active != isForeground else { return }
+        isForeground = active
+        scheduler.setForeground(active && isEnabled)
+        if active && isEnabled { Task { await syncNow() } }
+    }
+
+    var hasPendingSave: Bool { isEnabled && scheduler.hasPendingSave }
+
+    var needsBackgroundFlush: Bool {
+        hasPendingSave || (isEnabled && syncTask != nil)
+    }
+
     func scheduleSync() {
         guard isEnabled, store != nil else { return }
-        debounceTask?.cancel()
-        debounceTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
-            await self?.syncNow()
-        }
+        scheduler.localChange()
     }
 
     func syncNow() async {
         guard isEnabled, let store, let gate else { return }
+        scheduler.cancelPendingSave()
+        scheduler.setForeground(isForeground)
         if case .unavailable(let reason) = resolvedAvailability() {
             disableForMissingEntitlement(reason)
             return
@@ -289,6 +304,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
                 }
                 defaults.set(account, forKey: Self.accountKey)
                 try await store.prepare()
+                try validate(account)
                 repeat {
                     requestedAgain = false
                     try await prepareZone(for: account, store: store, cloud: cloud)
@@ -348,7 +364,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
         guard preparedAccount != account else { return }
         do {
             _ = try await cloud.recordZone(for: CloudSyncZone.zoneID)
-        } catch let error as CKError where [.zoneNotFound, .userDeletedZone].contains(error.code) {
+        } catch let error as CKError where [.zoneNotFound, .userDeletedZone, .unknownItem].contains(error.code) {
             try validate(account)
             defaults.removeObject(forKey: tokenKey(account))
             try await store.resetVersions(account: account)
@@ -367,7 +383,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
             try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
         }
         var applied = false
-        defer { if applied { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) } }
+        defer { if applied { BookshelfChangeEvent.post(.bulkReload) } }
         while true {
             try validate(account)
             do {
@@ -418,7 +434,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
                 }
                 try validate(account)
                 try await store.acknowledge(remoteWinner ?? record, account: account, applyingRemote: remoteWinner != nil)
-                if remoteWinner != nil { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) }
+                if remoteWinner != nil { BookshelfChangeEvent.post(.bulkReload) }
             }
         }
     }

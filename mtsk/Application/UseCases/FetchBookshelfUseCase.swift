@@ -54,16 +54,29 @@ struct FetchBookshelfUseCase {
             let provisional = output
             await onProvisional(provisional)
         }
-        let sourceTypes = BookshelfSourceTypeLookup(repository: sourceRepository)
-        let concurrency = min(Self.maxConcurrentEnrichment, progressEntries.count)
 
-        await withTaskGroup(of: BookshelfEnrichment.self) { group in
+        // 批量查书源默认类型与已存摘要对应目录的抓取时间，避免按书 N+1 查询。
+        async let sourceTypesBatch = fetchBatchSourceTypes(for: parts)
+        async let fetchedAtBatch = fetchBatchCatalogTimestamps(for: progressEntries, parts: parts)
+        let sourceTypes = await sourceTypesBatch
+        let preloadedFetchedAt = await fetchedAtBatch
+
+        let concurrency = min(Self.maxConcurrentEnrichment, progressEntries.count)
+        var prepared = Array<PreparedBookshelfEnrichment?>(repeating: nil, count: progressEntries.count)
+
+        await withTaskGroup(of: PreparedBookshelfEnrichment.self) { group in
             var iterator = progressEntries.enumerated().makeIterator()
 
             func scheduleNext() {
                 guard let (index, entry) = iterator.next() else { return }
                 group.addTask {
-                    await self.enrichedItem(index: index, entry: entry, parts: parts[index], sourceTypes: sourceTypes)
+                    await self.prepareEnrichment(
+                        index: index,
+                        entry: entry,
+                        parts: parts[index],
+                        declaredSourceType: sourceTypes[parts[index].sourceID],
+                        preloadedFetchedAt: preloadedFetchedAt
+                    )
                 }
             }
 
@@ -72,25 +85,119 @@ struct FetchBookshelfUseCase {
             }
 
             for await result in group {
-                output[result.index] = result.item
+                prepared[result.index] = result
                 scheduleNext()
             }
+        }
+
+        // 单次主线程切换批量叠加运行时识别类型，消除按书逐次 MainActor.run 往返。
+        let preparedSnapshot = prepared
+        let resolvedTypes = await MainActor.run {
+            let store = BookRuntimeKindStore.shared
+            return progressEntries.indices.map { index -> String? in
+                guard let item = preparedSnapshot[index] else { return sourceTypes[parts[index].sourceID] }
+                return store.resolvedSourceType(
+                    sourceID: parts[index].sourceID,
+                    bookID: progressEntries[index].entry.bookID,
+                    urls: [parts[index].detailURL, item.catalog?.catalogURL, item.catalog?.cacheChapterListURL],
+                    fallbackSourceType: item.declaredSourceType
+                )
+            }
+        }
+
+        for index in progressEntries.indices {
+            guard let item = prepared[index] else { continue }
+            output[index] = makeBookshelfItem(
+                from: progressEntries[index],
+                parts: parts[index],
+                cachedCoverPath: item.cachedCoverPath,
+                catalog: item.catalog,
+                sourceType: resolvedTypes[index]
+            )
         }
 
         return output
     }
 
+    /// 按 `bookID` 增量读取并补全单本在架书籍（供单书进度/资料变更后的原地刷新使用）。
+    func item(forBookID bookID: String) async throws -> BookshelfItemViewData? {
+        guard let snapshot = try await progressRepository.fetchBookshelfProgress(bookID: bookID) else {
+            return nil
+        }
+        return await enrichSingle(snapshot)
+    }
+
     func itemForResuming(_ entry: ReadingProgressEntry) async -> BookshelfItemViewData {
         let extra = try? await bookExtraRepository?.fetch(bookID: entry.bookID)
         let snapshot = BookshelfProgressSnapshot(entry: entry, comic: nil, extra: extra)
-        let types = BookshelfSourceTypeLookup(repository: sourceRepository)
-        return await enrichedItem(index: 0, entry: snapshot, parts: parsedEntryParts(from: entry), sourceTypes: types).item
+        return await enrichSingle(snapshot)
     }
 
-    private func enrichedItem(
-        index: Int, entry progress: BookshelfProgressSnapshot,
-        parts: BookshelfEntryParts, sourceTypes: BookshelfSourceTypeLookup
-    ) async -> BookshelfEnrichment {
+    private func enrichSingle(_ progress: BookshelfProgressSnapshot) async -> BookshelfItemViewData {
+        let parts = parsedEntryParts(from: progress.entry)
+        async let declaredSourceType = fetchSingleSourceType(alias: parts.sourceID)
+        async let fetchedAtBatch = fetchBatchCatalogTimestamps(for: [progress], parts: [parts])
+        let resolvedDeclaredType = await declaredSourceType
+        let preloadedFetchedAt = await fetchedAtBatch
+        let prepared = await prepareEnrichment(
+            index: 0,
+            entry: progress,
+            parts: parts,
+            declaredSourceType: resolvedDeclaredType,
+            preloadedFetchedAt: preloadedFetchedAt
+        )
+        let resolvedSourceType = await MainActor.run {
+            BookRuntimeKindStore.shared.resolvedSourceType(
+                sourceID: parts.sourceID,
+                bookID: progress.entry.bookID,
+                urls: [parts.detailURL, prepared.catalog?.catalogURL, prepared.catalog?.cacheChapterListURL],
+                fallbackSourceType: prepared.declaredSourceType
+            )
+        }
+        return makeBookshelfItem(
+            from: progress,
+            parts: parts,
+            cachedCoverPath: prepared.cachedCoverPath,
+            catalog: prepared.catalog,
+            sourceType: resolvedSourceType
+        )
+    }
+
+    private func fetchBatchSourceTypes(for parts: [BookshelfEntryParts]) async -> [String: String] {
+        guard let sourceRepository else { return [:] }
+        return (try? await sourceRepository.fetchSourceTypes(aliases: Set(parts.map(\.sourceID)))) ?? [:]
+    }
+
+    private func fetchSingleSourceType(alias: String) async -> String? {
+        guard let sourceRepository else { return nil }
+        return try? await sourceRepository.fetchSourceType(alias: alias)
+    }
+
+    private func fetchBatchCatalogTimestamps(
+        for progressEntries: [BookshelfProgressSnapshot],
+        parts: [BookshelfEntryParts]
+    ) async -> [ChapterListTimestampKey: [Double]] {
+        guard let cacheRepository else { return [:] }
+        var keys: [ChapterListTimestampKey] = []
+        for (index, progress) in progressEntries.enumerated() {
+            guard let stored = progress.catalogSummary, stored.sourceID == parts[index].sourceID else { continue }
+            keys.append(ChapterListTimestampKey(sourceID: stored.sourceID, chapterListURL: stored.cacheChapterListURL))
+            for candidate in Self.directCatalogCandidates(detailURL: parts[index].detailURL, bookID: progress.entry.bookID)
+            where candidate != stored.cacheChapterListURL {
+                keys.append(ChapterListTimestampKey(sourceID: stored.sourceID, chapterListURL: candidate))
+            }
+        }
+        guard !keys.isEmpty else { return [:] }
+        return (try? await cacheRepository.chapterListFetchedAtBatch(keys)) ?? [:]
+    }
+
+    private func prepareEnrichment(
+        index: Int,
+        entry progress: BookshelfProgressSnapshot,
+        parts: BookshelfEntryParts,
+        declaredSourceType: String?,
+        preloadedFetchedAt: [ChapterListTimestampKey: [Double]]
+    ) async -> PreparedBookshelfEnrichment {
         let entry = progress.entry
         async let coverPath = resolveCoverPath(
             localPath: entry.coverLocalPath,
@@ -100,31 +207,16 @@ struct FetchBookshelfUseCase {
             sourceID: parts.sourceID,
             bookID: entry.bookID,
             detailURL: parts.detailURL,
-            chapterURL: entry.chapterURL
+            chapterURL: entry.chapterURL,
+            joinedSummary: progress.catalogSummary,
+            hasJoinedSummary: progress.hasJoinedCatalogSummary,
+            preloadedFetchedAt: preloadedFetchedAt
         )
-        async let sourceType = sourceTypes.value(alias: parts.sourceID)
-
-        let cachedCoverPath = await coverPath
-        let catalogSummary = await catalog
-        let declaredSourceType = await sourceType
-        // 书源默认类型之外叠加自动识别结果（手动模式 > 已确认正文类型 > 目录脚本声明），
-        // 否则聚合源里的漫画/听书在书架上仍按文字书处理。
-        let resolvedSourceType = await MainActor.run {
-            BookRuntimeKindStore.shared.resolvedSourceType(
-                sourceID: parts.sourceID, bookID: entry.bookID,
-                urls: [parts.detailURL, catalogSummary?.catalogURL, catalogSummary?.cacheChapterListURL],
-                fallbackSourceType: declaredSourceType
-            )
-        }
-        return BookshelfEnrichment(
+        return PreparedBookshelfEnrichment(
             index: index,
-            item: makeBookshelfItem(
-                from: progress,
-                parts: parts,
-                cachedCoverPath: cachedCoverPath,
-                catalog: catalogSummary,
-                sourceType: resolvedSourceType
-            )
+            cachedCoverPath: await coverPath,
+            catalog: await catalog,
+            declaredSourceType: declaredSourceType
         )
     }
 
@@ -244,18 +336,35 @@ struct FetchBookshelfUseCase {
         return await coverStore.cachedPath(forRemoteURL: remoteURL) ?? ""
     }
 
-    /// 书架一本书的目录摘要。存下的摘要仍对应当前缓存行就直接用，不解码任何目录；
+    /// 书架一本书的目录摘要。联表已带回且时间戳批量核对仍有效时零查询复用，不解码任何目录；
     /// 否则按原来的顺序（详情地址直查 → 同源按当前章节查找）取一次完整目录，算出摘要存起来。
     private func catalogSummary(
         sourceID: String,
         bookID: String,
         detailURL: String?,
-        chapterURL: String
+        chapterURL: String,
+        joinedSummary: BookshelfCatalogSummary?,
+        hasJoinedSummary: Bool,
+        preloadedFetchedAt: [ChapterListTimestampKey: [Double]]
     ) async -> BookshelfCatalogSummary? {
         guard let cacheRepository else { return nil }
         let candidateURLs = Self.directCatalogCandidates(detailURL: detailURL, bookID: bookID)
-        if let stored = try? await cacheRepository.fetchBookshelfCatalogSummary(bookID: bookID),
-           await isCurrent(stored, sourceID: sourceID, directCandidates: candidateURLs, repository: cacheRepository) {
+        let stored: BookshelfCatalogSummary?
+        if let joinedSummary {
+            stored = joinedSummary
+        } else if hasJoinedSummary {
+            stored = nil
+        } else {
+            stored = try? await cacheRepository.fetchBookshelfCatalogSummary(bookID: bookID)
+        }
+        if let stored,
+           await isCurrent(
+            stored,
+            sourceID: sourceID,
+            directCandidates: candidateURLs,
+            preloadedFetchedAt: preloadedFetchedAt,
+            repository: cacheRepository
+           ) {
             return stored
         }
         guard let entry = await cachedChapterListEntry(
@@ -284,19 +393,36 @@ struct FetchBookshelfUseCase {
         _ stored: BookshelfCatalogSummary,
         sourceID: String,
         directCandidates: [String],
+        preloadedFetchedAt: [ChapterListTimestampKey: [Double]],
         repository: any CacheRepositoryProtocol
     ) async -> Bool {
-        guard stored.sourceID == sourceID,
-              let fetchedAts = try? await repository.chapterListFetchedAt(
-                sourceID: sourceID, chapterListURL: stored.cacheChapterListURL
-              ),
-              fetchedAts.contains(where: { abs($0 - stored.cacheFetchedAt) < 0.001 }) else { return false }
+        guard stored.sourceID == sourceID else { return false }
+        let summaryKey = ChapterListTimestampKey(sourceID: sourceID, chapterListURL: stored.cacheChapterListURL)
+        let fetchedAts: [Double]
+        if let preloaded = preloadedFetchedAt[summaryKey] {
+            fetchedAts = preloaded
+        } else if let queried = try? await repository.chapterListFetchedAt(
+            sourceID: sourceID, chapterListURL: stored.cacheChapterListURL
+        ) {
+            fetchedAts = queried
+        } else {
+            return false
+        }
+        guard fetchedAts.contains(where: { abs($0 - stored.cacheFetchedAt) < 0.001 }) else { return false }
         let storedKey = normalizedChapterURLMatchText(stored.cacheChapterListURL)
         for candidate in directCandidates {
             // 同一个目录刚通过时间戳校验，无需再读一次。
             if candidate == stored.cacheChapterListURL { return true }
-            guard let rows = try? await repository.chapterListFetchedAt(sourceID: sourceID, chapterListURL: candidate),
-                  !rows.isEmpty else { continue }
+            let candidateKey = ChapterListTimestampKey(sourceID: sourceID, chapterListURL: candidate)
+            let rows: [Double]
+            if let preloaded = preloadedFetchedAt[candidateKey] {
+                rows = preloaded
+            } else if let queried = try? await repository.chapterListFetchedAt(sourceID: sourceID, chapterListURL: candidate) {
+                rows = queried
+            } else {
+                continue
+            }
+            guard !rows.isEmpty else { continue }
             return normalizedChapterURLMatchText(candidate) == storedKey
         }
         return true
@@ -366,26 +492,15 @@ struct FetchBookshelfUseCase {
         }.first
     }
 
-    private struct BookshelfEntryParts {
+    private struct BookshelfEntryParts: Sendable {
         let sourceID: String
         let detailURL: String?
     }
 
-    private struct BookshelfEnrichment: Sendable {
+    private struct PreparedBookshelfEnrichment: Sendable {
         let index: Int
-        let item: BookshelfItemViewData
-    }
-}
-
-/// One lookup (including misses) per alias per load. No cache survives source edits.
-private actor BookshelfSourceTypeLookup {
-    let repository: SourceRepositoryProtocol?
-    private var tasks: [String: Task<String?, Never>] = [:]
-    init(repository: SourceRepositoryProtocol?) { self.repository = repository }
-    func value(alias: String) async -> String? {
-        if let task = tasks[alias] { return await task.value }
-        let task = Task { [repository] in try? await repository?.fetchSourceType(alias: alias) }
-        tasks[alias] = task
-        return await task.value
+        let cachedCoverPath: String
+        let catalog: BookshelfCatalogSummary?
+        let declaredSourceType: String?
     }
 }

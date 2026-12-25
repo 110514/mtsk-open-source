@@ -30,110 +30,14 @@ struct LocalBookshelfSection: View {
     let detailZoomNamespace: Namespace.ID
     let pinnedBookIDs: [String]
     let onTogglePin: (String) -> Void
-    @State private var readingBook: LocalBook?
-    /// 打开前在后台读取版式及识别漫画，呈现时直接使用结果。
-    @State private var comicBookIDs: Set<String> = []
-    @State private var epubSpineLayout = EPUBPublicationParser.SpineLayout.unknown
-    @State private var openingBookID: String?
+    /// 书架直接点书时由本分区呈现阅读器；详情页内的阅读由详情页自己呈现。
+    @StateObject private var reader = LocalBookReaderController(opensFromDetail: false)
     @State private var recognizingBook: LocalBook?
-    @State private var lastOpenedID: String?
-    @State private var preloadedPaging: (bookID: String, store: LocalBookPagingStore)?
     @State private var detailBook: LocalBook?
-    @State private var readerInitialChapter: Int?
-    @State private var readerInitialChapterPath: String?
-
-    private func open(_ book: LocalBook, initialChapter: Int? = nil, initialChapterPath: String? = nil) {
-        guard openingBookID == nil, readingBook == nil, !BookOpenAnimator.shared.isAnimating else { return }
-        readerInitialChapter = initialChapter
-        readerInitialChapterPath = initialChapterPath
-        guard book.format == .epub else { present(book); return }
-        let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
-        let root = LocalBookReaderView.contentRoot(for: book, in: library)
-        openingBookID = book.id
-        Task {
-            let (layout, isComic) = await Task.detached(priority: .userInitiated) {
-                let layout = (try? EPUBPublicationParser.spineLayout(in: root)) ?? .unknown
-                // 漫画阅读器只支持书脊章节。书脊外的目录项交给原书浏览处理。
-                let canOpenAsComic = initialChapterPath == nil || initialChapter != nil
-                let isComic = canOpenAsComic && preference != true && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
-                return (layout, isComic)
-            }.value
-            if isComic { comicBookIDs.insert(book.id) } else { comicBookIDs.remove(book.id) }
-            openingBookID = nil
-            present(book, epubSpineLayout: layout)
-        }
-    }
-
-    /// 与在线书架一样翻开封面，铺满屏幕时无动画弹出阅读器；不能播放时照常弹出。
-    private func present(_ book: LocalBook, epubSpineLayout: EPUBPublicationParser.SpineLayout = .unknown) {
-        LastActualReadingStore.shared.record(
-            bookID: book.id,
-            sourceID: "",
-            mediaKind: comicBookIDs.contains(book.id) ? "comic" : "text",
-            isLocal: true
-        )
-        self.epubSpineLayout = epubSpineLayout
-        let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
-        let opensOriginal = book.format == .epub && (preference ?? epubSpineLayout.isEntirelyFixed)
-        if book.format != .pdf, !opensOriginal, !comicBookIDs.contains(book.id), !book.chapters.isEmpty {
-            let store = LocalBookPagingStore(book: book)
-            let initialChapter = min(max(0, readerInitialChapter ?? book.chapterIndex), max(0, book.chapters.count - 1))
-            let transform = ReadAloudTextTransform(rawValue: UserDefaults.standard.integer(forKey: "fanjianZi")) ?? .original
-            Task { await store.load(index: initialChapter, count: book.chapters.count, transform: transform) }
-            preloadedPaging = (book.id, store)
-        } else {
-            preloadedPaging = nil
-        }
-        // 目录页没有可见封面，不能截取下层详情页或书架的位置。
-        if detailBook != nil, readerInitialChapter != nil || readerInitialChapterPath != nil {
-            lastOpenedID = nil
-            readingBook = book
-            return
-        }
-        let anchor = detailBook?.id == book.id ? "detail:\(book.detailBookID)" : Self.anchorID(book)
-        lastOpenedID = anchor
-        let animated = BookOpenAnimator.shared.open(bookID: anchor) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { readingBook = book }
-        }
-        if !animated { readingBook = book }
-    }
-
-    /// 阅读器的返回：合上封面再缩回书架。返回 false 时阅读器自己 dismiss。
-    private func close(_ book: LocalBook) -> Bool {
-        guard readingBook?.id == book.id, let lastOpenedID else { return false }
-        return BookOpenAnimator.shared.close(bookID: lastOpenedID, pop: {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { readingBook = nil }
-        })
-    }
-
-    /// 本地书与在线书共用封面锚点表，加前缀避免撞 ID。
-    private static func anchorID(_ book: LocalBook) -> String { "local:\(book.id)" }
     @State private var deletingBook: LocalBook?
 
-    private func openFromDetail(_ book: LocalBook, chapter: ChapterItem?) {
-        guard let chapter else {
-            open(book)
-            return
-        }
-        switch book.format {
-        case .epub:
-            let root = LocalBookReaderView.contentRoot(for: book, in: library)
-            if case .chapter(let index) = try? LocalBookNavigationTarget.resolve(chapter.url, book: book, root: root) {
-                open(book, initialChapter: index, initialChapterPath: chapter.url)
-            } else {
-                // 保留原路径，阅读器会打开附录等资源，或显示解析错误。
-                open(book, initialChapterPath: chapter.url)
-            }
-        case .txt:
-            let index = book.chapters.firstIndex(where: { $0.path == chapter.url }) ?? chapter.index
-            open(book, initialChapter: book.chapters.indices.contains(index) ? index : nil)
-        case .pdf:
-            open(book, initialChapter: chapter.index)
-        }
+    private func open(_ book: LocalBook) {
+        reader.open(book, in: library)
     }
 
     private func handleBookTap(_ book: LocalBook) {
@@ -175,39 +79,12 @@ struct LocalBookshelfSection: View {
                 book: book,
                 library: library,
                 authorSearchFactory: authorSearchFactory
-            ) { openedBook, chapter in
-                openFromDetail(openedBook, chapter: chapter)
-            }
+            )
             .appZoomDestination(id: BookshelfShelfEntry.local(book).id, in: detailZoomNamespace)
         }
-        .fullScreenCover(item: $readingBook) { book in
+        .fullScreenCover(item: $reader.readingBook) { book in
             // 纯图片 EPUB 按漫画打开（竖向滚动，轻点显示返回栏），其余走正文阅读器。
-            Group {
-                if comicBookIDs.contains(book.id) {
-                    LocalComicReaderView(book: book, library: library, initialChapter: readerInitialChapter)
-                } else {
-                    LocalBookReaderView(
-                        book: book,
-                        library: library,
-                        epubSpineLayout: epubSpineLayout,
-                        preloadedPaging: preloadedPaging?.bookID == book.id ? preloadedPaging?.store : nil,
-                        initialChapter: readerInitialChapter,
-                        initialChapterPath: readerInitialChapterPath
-                    )
-                }
-            }
-            // 全屏模态在 iOS 15/16 不继承自定义环境，这里显式传入。
-            .environment(\.bookCloseAction, BookCloseAction { close(book) })
-            .readerSystemStatusBarHost(defaultColorScheme: nil)
-        }
-        .onChangeCompat(of: readingBook?.id) { id in
-            if id == nil {
-                preloadedPaging = nil
-                readerInitialChapter = nil
-                readerInitialChapterPath = nil
-                if let opened = lastOpenedID { BookOpenAnimator.shared.forgetCover(bookID: opened) }
-                lastOpenedID = nil
-            }
+            LocalBookReaderCover(controller: reader, book: book, library: library)
         }
         .onChangeCompat(of: requestedOpenBookID) { id in
             guard let id else { return }
@@ -422,7 +299,7 @@ struct LocalBookshelfSection: View {
                 cover.overlay(shape.strokeBorder(AppPalette.hairline, lineWidth: 0.6))
             }
         }
-        .bookCoverAnchor(Self.anchorID(book))
+        .bookCoverAnchor(LocalBookReaderController.shelfAnchorID(book))
     }
 
     private func progressText(_ book: LocalBook) -> String {

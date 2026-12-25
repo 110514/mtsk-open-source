@@ -10,7 +10,6 @@ import SwiftUI
 struct DiscoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
@@ -29,7 +28,6 @@ struct DiscoverView: View {
     /// 沉浸式顶部内边距：内容顶到屏幕最上沿后，初始内容靠它让开状态栏 + 透明顶栏。0 = 旧布局。
     let topContentInset: CGFloat
     let onManageSources: () -> Void
-    let onOpenSourceSettings: (String) -> Void
     let onSearch: (String, String?) -> Void
     let onSelectBook: (SearchBookItem) -> Void
     /// 精选/分类卡进入某个入口的完整列表页。iOS 16.x（path 驱动根栈）经根路由值注册推入，
@@ -47,7 +45,6 @@ struct DiscoverView: View {
         bottomSafeAreaInset: CGFloat,
         topContentInset: CGFloat = 0,
         onManageSources: @escaping () -> Void,
-        onOpenSourceSettings: @escaping (String) -> Void,
         onSearch: @escaping (String, String?) -> Void,
         onSelectBook: @escaping (SearchBookItem) -> Void,
         onOpenCollectionList: @escaping (DiscoverFilterEntry) -> Void,
@@ -57,7 +54,6 @@ struct DiscoverView: View {
         self.bottomSafeAreaInset = bottomSafeAreaInset
         self.topContentInset = topContentInset
         self.onManageSources = onManageSources
-        self.onOpenSourceSettings = onOpenSourceSettings
         self.onSearch = onSearch
         self.onSelectBook = onSelectBook
         self.onOpenCollectionList = onOpenCollectionList
@@ -172,10 +168,6 @@ struct DiscoverView: View {
                 ) {
                     if placesActionsInlineInCollections {
                         DiscoverCollectionTrailingActions {
-                            discoverSettingsTrigger {
-                                DiscoverDengxiaSettingsLabel()
-                            }
-                        } controls: {
                             discoverControlsTrigger { _, activeSummary in
                                 DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                             }
@@ -197,7 +189,7 @@ struct DiscoverView: View {
     }
 
     private var canBrowseCollections: Bool {
-        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty
+        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty || !viewModel.dataEntries.isEmpty
     }
 
     private var resolvedDiscoverDisplayMode: DiscoverDisplayMode {
@@ -215,27 +207,13 @@ struct DiscoverView: View {
         resolvedDiscoverDisplayMode == .curated
     }
 
-    private var discoverSourceIdentifier: String {
-        guard let alias = viewModel.selectedSource?.alias, !alias.isEmpty else {
-            return "discover.source.none"
-        }
-        return "discover.source.\(alias)"
-    }
-
-    private var placesSettingsInlineWithTabs: Bool {
-        !appearance.keepsActionsInSourceRow
-            && !(prefersCurated && canBrowseCollections)
-            && viewModel.exploreControls.isEmpty
-            && !resolveTopTabs().isEmpty
-    }
-
     private var placesActionsInlineInCollections: Bool {
-        !appearance.keepsActionsInSourceRow
-            && prefersCurated
+        prefersCurated
             && canBrowseCollections
             && DiscoverCollectionsLayout.hasMultipleTabs(
                 categoryEntries: viewModel.categoryEntries,
-                rankingEntries: viewModel.rankingEntries
+                rankingEntries: viewModel.rankingEntries,
+                dataEntries: viewModel.dataEntries
             )
     }
 
@@ -259,49 +237,18 @@ struct DiscoverView: View {
         .padding(.bottom, AppSpacing.large)
     }
 
-    /// 新界面（悬浮导航栏）里，顶栏已经放了「换书源胶囊 + 登录按钮」，
-    /// 灯下的书源行再画一遍就是重复入口，这里只保留设置与筛选。
-    private var embedsInDockHeader: Bool { scrollHeader != nil }
-
+    /// 书源切换、登录与书源设置均已由统一发现顶栏承接；正文顶部仅在存在源筛选且未并入标签行时展示筛选入口。
     @ViewBuilder
     private var sourceActionBar: some View {
-        switch appearance {
-        case .dengxia:
-            if embedsInDockHeader {
+        if viewModel.selectedSource != nil, !placesActionsInlineInCollections, !viewModel.exploreControls.isEmpty {
+            switch appearance {
+            case .dengxia:
                 DiscoverDengxiaTrailingActions {
-                    discoverSettingsTrigger {
-                        DiscoverDengxiaSettingsLabel()
-                    }
-                } controls: {
                     discoverControlsTrigger { _, activeSummary in
                         DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                     }
                 }
-            } else {
-                DiscoverDengxiaSourceRow {
-                    discoverSourceSwitchTrigger {
-                        DiscoverDengxiaSourceTitleLabel(title: currentSourceName)
-                    }
-                } login: {
-                    discoverLoginTrigger { source in
-                        DiscoverDengxiaLoginCapsule {
-                            SourceLoginStatusLabel(source: source, compact: true)
-                        }
-                    }
-                } settings: {
-                    discoverSettingsTrigger {
-                        DiscoverDengxiaSettingsLabel()
-                    }
-                } controls: {
-                    discoverControlsTrigger { _, activeSummary in
-                        DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
-                    }
-                }
-            }
-        case .classic, .ink, .yelan:
-            if viewModel.selectedSource != nil,
-               !placesActionsInlineInCollections,
-               !viewModel.exploreControls.isEmpty {
+            case .classic, .ink, .yelan:
                 DiscoverStandardSourceActionBar(
                     accent: accent,
                     showsDivider: !(prefersCurated && canBrowseCollections)
@@ -309,38 +256,8 @@ struct DiscoverView: View {
                     discoverControlsTrigger { summary, _ in
                         DiscoverStandardControlsLabel(summary: summary)
                     }
-                } settings: {
-                    discoverSettingsTrigger {
-                        DiscoverStandardSettingsLabel()
-                    }
                 }
             }
-        }
-    }
-
-    private func discoverSourceSwitchTrigger<Label: View>(
-        @ViewBuilder label: () -> Label
-    ) -> some View {
-        Button {
-            viewModel.isSourceSheetPresented = true
-        } label: {
-            label()
-        }
-        .buttonStyle(AppPressableButtonStyle())
-        .accessibilityLabel("当前书源\(currentSourceName)，切换书源")
-        .accessibilityIdentifier(discoverSourceIdentifier)
-    }
-
-    private func discoverLoginTrigger<Label: View>(
-        @ViewBuilder label: @escaping (StoredSource) -> Label
-    ) -> some View {
-        DiscoverSourceLoginButton(
-            source: viewModel.selectedSource,
-            container: container,
-            viewModel: viewModel,
-            authCoordinator: authCoordinator
-        ) { source in
-            label(source)
         }
     }
 
@@ -361,23 +278,6 @@ struct DiscoverView: View {
             .accessibilityLabel("筛选")
             .accessibilityValue(Text(summary))
             .accessibilityIdentifier("discover.source.controls")
-        }
-    }
-
-    @ViewBuilder
-    private func discoverSettingsTrigger<Label: View>(
-        @ViewBuilder label: () -> Label
-    ) -> some View {
-        if let source = viewModel.selectedSource {
-            Button {
-                viewModel.beginSettingsRoundTrip(for: source)
-                onOpenSourceSettings(source.alias)
-            } label: {
-                label()
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("书源设置")
-            .accessibilityIdentifier("discover.source.settings")
         }
     }
 
@@ -459,21 +359,10 @@ struct DiscoverView: View {
         let tabs = resolveTopTabs()
         if !tabs.isEmpty {
             VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    if appearance.tabBarStyle != .classicUnderline {
-                        inkTopTabBar(tabs)
-                    } else {
-                        classicTopTabBar(tabs)
-                    }
-                    if placesSettingsInlineWithTabs {
-                        discoverSettingsTrigger {
-                            DiscoverStandardSettingsLabel()
-                                .foregroundStyle(accent)
-                        }
-                        .padding(.trailing, AppSpacing.small)
-                    }
-                }
-                if appearance.tabBarStyle == .classicUnderline {
+                if appearance.tabBarStyle != .classicUnderline {
+                    inkTopTabBar(tabs)
+                } else {
+                    classicTopTabBar(tabs)
                     Divider()
                         .overlay(Color(.separator).opacity(0.35))
                 }
@@ -904,6 +793,41 @@ struct DiscoverView: View {
     }
 }
 
+/// 发现页顶栏菜单共用的书源设置入口：统一点击动作（记录设置往返基线 → 打开书源详情）与无障碍标识；无已选书源时不显示。
+struct DiscoverSourceSettingsButton<Label: View>: View {
+    let source: StoredSource?
+    @ObservedObject var viewModel: DiscoverViewModel
+    let onOpenSettings: (String) -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        if let source {
+            Button {
+                viewModel.beginSettingsRoundTrip(for: source)
+                onOpenSettings(source.alias)
+            } label: {
+                label()
+            }
+            .accessibilityLabel("书源设置")
+            .accessibilityIdentifier("discover.source.settings")
+        }
+    }
+}
+
+/// 发现页顶栏与无悬浮栏切页的行为策略（集中决策，便于单测验证）。
+enum DiscoverHeaderPolicy {
+    /// 顶栏是否展示搜索按钮：
+    /// - 无底部悬浮栏时常驻展示（否则发现页无快捷搜索入口）；
+    /// - 开启底部悬浮栏时，仅在用户手动关闭底栏搜索按钮后自动补位，避免与底栏重复。
+    static func showsSearchButton(isDockMode: Bool, dockHasSearch: Bool) -> Bool {
+        !isDockMode || !dockHasSearch
+    }
+
+    /// 无悬浮栏模式下切入发现页是否启用不透明右滑推入（减弱动态效果时改用零重影瞬切）。
+    static func usesOpaqueTrailingSlide(isStandaloneLegacy: Bool, reduceMotion: Bool) -> Bool {
+        isStandaloneLegacy && !reduceMotion
+    }
+}
 private struct DiscoverWidthPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -918,12 +842,13 @@ private enum CategoryFlowMetrics {
     static let lineHeight: CGFloat = 28
 }
 
-private extension View {
-    /// iOS 16+ 用半屏/全屏两档；iOS 15 保持系统默认的全屏弹窗。
+extension View {
+    /// iOS 16+ 用半屏/全屏两档（可选拖拽指示条）；iOS 15 保持系统默认的全屏弹窗。
     @ViewBuilder
-    func discoverSheetDetents() -> some View {
+    func discoverSheetDetents(showsDragIndicator: Bool = false) -> some View {
         if #available(iOS 16.0, *) {
             presentationDetents([.medium, .large])
+                .presentationDragIndicator(showsDragIndicator ? .visible : .automatic)
         } else {
             self
         }

@@ -281,6 +281,13 @@ struct BookDetailView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         bookSummarySection(detail: detail)
                         if viewModel.detail != nil {
+                            let statistics = BookStatisticsPresentation.items(from: detail.statistics)
+                            if !statistics.isEmpty {
+                                separator
+                                detailSection(title: "数据") {
+                                    BookDetailStatisticsGrid(items: statistics)
+                                }
+                            }
                             separator
                             detailSection(title: "简介") {
                                 introSection(detail: detail)
@@ -372,7 +379,8 @@ struct BookDetailView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
-            guard notification.object as? String == viewModel.bookID else { return }
+            let event = BookshelfChangeEvent.decode(from: notification)
+            guard event == .bulkReload || event.affectedBookID == viewModel.bookID else { return }
             Task { await viewModel.refreshReadingProgress() }
         }
         // 有声书播放器在根视图全屏呈现：收起后刷新「收听至」。
@@ -457,6 +465,12 @@ struct BookDetailView: View {
                         if viewModel.detail != nil {
                             if let list = viewModel.chapterListViewModel {
                                 InkDetailReadingProgress(list: list, progress: viewModel.currentProgress, accent: Self.inkGreen)
+                            }
+                            let statistics = BookStatisticsPresentation.items(from: detail.statistics)
+                            if !statistics.isEmpty {
+                                inkCard(title: "数据") {
+                                    BookDetailStatisticsGrid(items: statistics)
+                                }
                             }
                             inkCard(title: "简介") {
                                 inkIntro(detail: detail)
@@ -1733,7 +1747,7 @@ struct BookDetailView: View {
                 SourceSwitchAuthLauncher.openLogin(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in showTip(message) },
                     onCompleted: {
                         if !viewModel.isLoadingSources,
@@ -1749,7 +1763,7 @@ struct BookDetailView: View {
                 SourceSwitchAuthLauncher.openOriginWebPage(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in showTip(message) },
                     onDisableSource: {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
@@ -1996,7 +2010,7 @@ struct BookDetailView: View {
             reason: reason,
             kind: .reloadBookDetail,
             bookID: viewModel.bookID,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { showTip($0) },
             resume: { await viewModel.reloadAfterAuthentication() }
         )

@@ -24,6 +24,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
     case readingStats
     case cacheManagement
     case themeManager
+    case lanReading
+    case wifiTransfer
 
     var id: String {
         switch self {
@@ -40,6 +42,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .readingStats: return DrawerMenuEntryID.readingStats
         case .cacheManagement: return DrawerMenuEntryID.cacheManagement
         case .themeManager: return DrawerMenuEntryID.themeManager
+        case .lanReading: return DrawerMenuEntryID.lanReading
+        case .wifiTransfer: return DrawerMenuEntryID.wifiTransfer
         }
     }
 
@@ -59,6 +63,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .readingStats: return String(localized: "阅读统计")
         case .cacheManagement: return String(localized: "存储与缓存")
         case .themeManager: return String(localized: "主题广场")
+        case .lanReading: return String(localized: "局域网阅读")
+        case .wifiTransfer: return String(localized: "WiFi 传书与字体")
         }
     }
 
@@ -77,6 +83,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .readingStats: return "chart.bar"
         case .cacheManagement: return "externaldrive.badge.timemachine"
         case .themeManager: return "paintpalette"
+        case .lanReading: return "desktopcomputer"
+        case .wifiTransfer: return "wifi"
         }
     }
 
@@ -94,6 +102,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case DrawerMenuEntryID.readingStats: self = .readingStats
         case DrawerMenuEntryID.cacheManagement: self = .cacheManagement
         case DrawerMenuEntryID.themeManager: self = .themeManager
+        case DrawerMenuEntryID.lanReading: self = .lanReading
+        case DrawerMenuEntryID.wifiTransfer: self = .wifiTransfer
         default:
             guard let groupID = DrawerMenuEntryID.customGroupID(from: menuEntryID),
                   let group = customGroups.first(where: { $0.id == groupID }) else { return nil }

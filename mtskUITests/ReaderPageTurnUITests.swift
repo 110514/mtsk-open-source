@@ -57,7 +57,7 @@ final class ReaderPageTurnUITests: XCTestCase {
 
         let discover: XCUIElement
         if #available(iOS 26.0, *) {
-            discover = app.buttons["home.dock.discover"].firstMatch
+            discover = app.dockItem("home.dock.discover")
         } else {
             let picker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
             discover = picker.buttons["发现"]

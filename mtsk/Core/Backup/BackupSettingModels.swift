@@ -70,6 +70,13 @@ enum SettingValueRule: Sendable {
         default: return true
         }
     }
+
+    func accepts(stringArray values: [String]) -> Bool {
+        if case .allowedStrings(let allowed) = self {
+            return !values.isEmpty && values.allSatisfy(allowed.contains)
+        }
+        return true
+    }
 }
 
 struct AppSettingDescriptor: Sendable {
@@ -99,6 +106,7 @@ enum AppSettingRegistry {
     private static let discoverModes: Set<String> = ["followTheme", "list", "curated"]
     private static let resumeCardModes: Set<String> = ["followTheme", "show", "hide"]
     private static let appearanceModes: Set<String> = ["system", "day", "night"]
+    private static let localBackupItemRawValues: Set<String> = Set(LocalBackupItemID.allCases.map(\.rawValue))
 
     static let all: [AppSettingDescriptor] = [
         // 当前排版（currentLayout）
@@ -218,6 +226,7 @@ enum AppSettingRegistry {
         .init("autoCloud", .bool, owner: .bookshelfAndHomeSettings),
         .init("incCloud", .bool, owner: .bookshelfAndHomeSettings),
         .init("icloud.backup.includeLocalBooks", .bool, owner: .bookshelfAndHomeSettings),
+        .init("icloud.backup.selectedItems.v1", .stringArray, .localSelective, owner: .bookshelfAndHomeSettings, rule: .allowedStrings(localBackupItemRawValues)),
         .init("icloud.backup.intervalHours", .int, owner: .bookshelfAndHomeSettings, rule: .intRange(1...168)),
 
         // 搜索设置（searchSettings）
@@ -436,7 +445,7 @@ enum BackupSettingFormatLimits {
     static let rssSubscriptionsKey = "rss.subscriptions"
     static let rssArticlesKey = "rss.articles"
 
-    /// 由 `AppSettingRegistry` 派生的整机/云端备份设置类型清单（保持原有 136 键作用域不变）。
+    /// 由 `AppSettingRegistry` 派生的整机/云端备份设置类型清单。
     static let settingKinds: [String: BackupSettingKind] = AppSettingRegistry.fullBackupKinds
 }
 

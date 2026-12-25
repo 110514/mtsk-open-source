@@ -47,6 +47,9 @@ final class ChapterListViewModel: ObservableObject {
     private var didAttemptInitialLoad = false
     private var didAttemptProgressHydration = false
     private(set) var loadTask: Task<Void, Never>?
+    private var activeLoadID: UUID?
+    private var activeLoadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var activeLoadWaiterCount: Int { activeLoadWaiters.count }
     private var stateGeneration = UUID()
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "mtsk", category: "chapter-list")
     /// When set, warnings/errors go to AppLogger and land in diagnostic
@@ -123,6 +126,29 @@ final class ChapterListViewModel: ObservableObject {
         self.commitPreparedSourceSwitchUseCase = commitPreparedSourceSwitchUseCase
     }
 
+    deinit {
+        loadTask?.cancel()
+    }
+
+    func cancelInFlightLoad() {
+        activeLoadID = nil
+        loadTask?.cancel()
+        loadTask = nil
+        if chapters.isEmpty {
+            didAttemptInitialLoad = false
+        }
+        isLoading = false
+        resumeAllLoadWaiters()
+    }
+
+    private func resumeAllLoadWaiters() {
+        let continuations = Array(activeLoadWaiters.values)
+        activeLoadWaiters.removeAll()
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
     /// 目录页每次出现都重读进度：这个 view model 在详情页里复用，
     /// 读完书回来时手里的还是进详情页那一刻的进度，目录会定位到旧章节。
     func refreshProgress() async {
@@ -169,13 +195,15 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
+        guard !Task.isCancelled else { return }
         guard !didAttemptInitialLoad else {
             await refreshProgress()
             await hydrateBookExtraIfNeeded()
-            await loadTask?.value
+            if let existing = loadTask {
+                await awaitLoadTask(existing)
+            }
             return
         }
-        didAttemptInitialLoad = true
         await load()
     }
 
@@ -189,30 +217,85 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func load(forceRefresh: Bool = false) async {
-        if let loadTask {
-            await loadTask.value
+        guard !Task.isCancelled else { return }
+        if let existing = loadTask {
+            await awaitLoadTask(existing)
             return
         }
-        if forceRefresh {
-            didAttemptInitialLoad = true
-        }
+        didAttemptInitialLoad = true
         let generation = stateGeneration
-        let task = Task { @MainActor in
-            await performLoad(forceRefresh: forceRefresh, generation: generation)
+        let loadID = UUID()
+        activeLoadID = loadID
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoad(forceRefresh: forceRefresh, generation: generation, loadID: loadID)
+            if self.activeLoadID == loadID {
+                self.activeLoadID = nil
+                self.loadTask = nil
+                self.resumeAllLoadWaiters()
+            }
         }
         loadTask = task
-        await task.value
-        if stateGeneration == generation {
-            loadTask = nil
+        await awaitLoadTask(task)
+    }
+
+    private func awaitLoadTask(_ task: Task<Void, Never>) async {
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if loadTask != task {
+                    continuation.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    if activeLoadWaiters.isEmpty {
+                        activeLoadID = nil
+                        loadTask?.cancel()
+                        loadTask = nil
+                        if chapters.isEmpty {
+                            didAttemptInitialLoad = false
+                        }
+                        isLoading = false
+                    }
+                    continuation.resume()
+                    return
+                }
+                activeLoadWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task<Void, Never> { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelLoadWaiter(waiterID, matching: task)
+            }
         }
     }
 
-    private func performLoad(forceRefresh: Bool, generation: UUID) async {
-        guard stateGeneration == generation else { return }
+    private func cancelLoadWaiter(_ waiterID: UUID, matching task: Task<Void, Never>) {
+        guard let continuation = activeLoadWaiters.removeValue(forKey: waiterID) else { return }
+        if activeLoadWaiters.isEmpty, loadTask == task {
+            activeLoadID = nil
+            loadTask?.cancel()
+            loadTask = nil
+            if chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
+            isLoading = false
+        }
+        continuation.resume()
+    }
+
+    private func performLoad(forceRefresh: Bool, generation: UUID, loadID: UUID) async {
+        guard stateGeneration == generation, activeLoadID == loadID else { return }
+        if Task.isCancelled {
+            if chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
+            return
+        }
         isLoading = true
         errorMessage = nil
         defer {
-            if stateGeneration == generation {
+            if stateGeneration == generation, activeLoadID == loadID {
                 isLoading = false
             }
         }
@@ -223,7 +306,8 @@ final class ChapterListViewModel: ObservableObject {
             let loadedProgress = try await progressRepository.fetch(bookID: loadBookID)
             let extraRevision = bookExtraRevision
             let loadedExtra = try? await bookExtraRepository?.fetch(bookID: loadBookID)
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID else { return }
+            try Task.checkCancellation()
             let chapterListURL = preferredChapterListURL(for: loadDetail)
             guard !chapterListURL.isEmpty else {
                 errorMessage = "目录 URL 为空，无法加载目录"
@@ -243,7 +327,8 @@ final class ChapterListViewModel: ObservableObject {
                 bookContext: tocContext
             )
             let catalog = try await ChapterCatalogSnapshot.prepare(chapters: output.0)
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID else { return }
+            try Task.checkCancellation()
             progress = loadedProgress
             if let loadedProgress {
                 isPersistedBookshelfEntry = loadedProgress.isInBookshelf
@@ -257,9 +342,12 @@ final class ChapterListViewModel: ObservableObject {
                 errorMessage = "目录为空，未生成详情页占位章节。"
             }
         } catch is CancellationError {
+            if stateGeneration == generation, activeLoadID == loadID, chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
             return
         } catch {
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID, !Task.isCancelled else { return }
             errorMessage = "加载目录失败：\(error.localizedDescription)"
             logError(
                 "load failed: sourceID=\(loadDetail.sourceID), chapterListUrl=\(loadDetail.chapterListUrl ?? "nil"), url=\(loadDetail.url ?? "nil"), error=\(String(describing: error))"
@@ -486,8 +574,10 @@ final class ChapterListViewModel: ObservableObject {
     ) {
         let newGeneration = UUID()
         stateGeneration = newGeneration
+        activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
 
         // The cancelled load can no longer clear its own spinner: `performLoad` only resets
         // `isLoading` when its generation still matches, and the generation just changed. The
@@ -502,7 +592,7 @@ final class ChapterListViewModel: ObservableObject {
         progress = commitResult.targetProgress
         isPersistedBookshelfEntry = commitResult.didReplaceBookshelfEntry
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         didAttemptProgressHydration = true
         availableSources.removeAll { $0.sourceID == sourceID }
@@ -518,8 +608,10 @@ final class ChapterListViewModel: ObservableObject {
         sourceSwitchConflict = nil
         let newGeneration = UUID()
         stateGeneration = newGeneration
+        activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
         isLoading = false
 
         // Read into locals first; shared state is only touched after the
@@ -762,7 +854,8 @@ final class ChapterListViewModel: ObservableObject {
             fetchChapterContentUseCase: fetchChapterContentUseCase,
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
-            isPersistedBookshelfEntry: isPersistedBookshelfEntry
+            isPersistedBookshelfEntry: isPersistedBookshelfEntry,
+            diagnosticLogger: appLogger
         )
     }
 

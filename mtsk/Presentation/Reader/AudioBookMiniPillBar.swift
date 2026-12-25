@@ -15,6 +15,7 @@ struct AudioBookMiniPillBar: View {
             content: ListeningMiniPillContent(
                 bookTitle: viewModel.bookTitle,
                 chapterOrdinal: viewModel.currentChapterOrdinal,
+                chapterTitle: viewModel.currentChapterTitle,
                 sourceID: viewModel.currentChapter.sourceID,
                 coverURL: viewModel.bookCoverURL ?? "",
                 coverLocalPath: viewModel.bookCoverLocalPath,

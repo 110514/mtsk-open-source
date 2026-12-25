@@ -95,16 +95,51 @@ final class DependencyContainer: ObservableObject {
     /// 付费功能判断；Pro 入口隐藏时不加锁。
     lazy var premiumGate = PremiumGate(entitlements: entitlementStore)
     lazy var localBookLibrary = LocalBookLibrary()
-    lazy var iCloudBackupController: ICloudBackupController = {
-        let viewModel = MeViewModel(
-            sourceRepository: sourceRepository, cacheRepository: cacheRepository,
-            progressRepository: progressRepository, coverStore: coverStore,
-            fetchSearchHistoryUseCase: fetchSearchHistoryUseCase, saveSearchHistoryUseCase: saveSearchHistoryUseCase,
-            fetchBookDetailUseCase: fetchBookDetailUseCase, fetchChapterListUseCase: fetchChapterListUseCase,
-            fetchChapterContentUseCase: fetchChapterContentUseCase, appLogger: logger, bookDataStore: backupBookDataStore,
-            premiumGate: premiumGate
+    /// 局域网网页阅读服务由 App 容器持有：退出手机分享页后仍可继续保活，App 终止时再停止。
+    private var lanReadingServiceStorage: LANReadingService?
+    var lanReadingService: LANReadingService {
+        if let existing = lanReadingServiceStorage { return existing }
+        let service = LANReadingService(
+            library: localBookLibrary,
+            makeOnlineReading: { [weak self] in
+                guard let self else { return nil }
+                return LANOnlineReading(
+                    cache: self.cacheRepository,
+                    progress: self.progressRepository,
+                    fetchList: self.fetchChapterListUseCase,
+                    fetchContent: self.fetchChapterContentUseCase
+                )
+            }
         )
-        return ICloudBackupController(library: localBookLibrary, gate: premiumGate, makeViewModel: { viewModel })
+        lanReadingServiceStorage = service
+        return service
+    }
+
+    /// App 即将终止时主动关闭局域网服务；未打开过该页面时无需创建服务。
+    func stopLANReadingIfNeeded() {
+        lanReadingServiceStorage?.stop()
+    }
+    lazy var iCloudBackupController: ICloudBackupController = {
+        // 延迟在真正执行备份/恢复时才构造协调器与旧版恢复所需的 MeViewModel，避免冷启动注册后台任务时提前拉起全部仓储。
+        ICloudBackupController(
+            library: localBookLibrary,
+            gate: premiumGate,
+            makeViewModel: { [weak self] in
+                guard let self else { return nil }
+                return MeViewModel(
+                    sourceRepository: self.sourceRepository, cacheRepository: self.cacheRepository,
+                    progressRepository: self.progressRepository, coverStore: self.coverStore,
+                    fetchSearchHistoryUseCase: self.fetchSearchHistoryUseCase, saveSearchHistoryUseCase: self.saveSearchHistoryUseCase,
+                    fetchBookDetailUseCase: self.fetchBookDetailUseCase, fetchChapterListUseCase: self.fetchChapterListUseCase,
+                    fetchChapterContentUseCase: self.fetchChapterContentUseCase, appLogger: self.logger, bookDataStore: self.backupBookDataStore,
+                    premiumGate: self.premiumGate
+                )
+            },
+            makeCoordinator: { [weak self] in
+                guard let self else { return nil }
+                return self.makeLocalBackupCoordinator(localLibrary: self.localBookLibrary)
+            }
+        )
     }()
     // MARK: - Eager (lightweight, needed for bookshelf display)
 
@@ -160,7 +195,8 @@ final class DependencyContainer: ObservableObject {
             removeBookFromBookshelfUseCase: removeBookFromBookshelfUseCase,
             commitPreparedSourceSwitchUseCase: commitPreparedSourceSwitchUseCase,
             bookExtraRepository: bookExtraRepository,
-            sourceRepository: sourceRepository
+            sourceRepository: sourceRepository,
+            appLogger: logger
         )
     }
 

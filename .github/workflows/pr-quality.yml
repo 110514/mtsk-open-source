@@ -1,0 +1,61 @@
+name: PR quality
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-quality-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    name: Architecture, docs, themes & static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # PR merge commit includes both parents: HEAD^1 is exact base, HEAD^2 is PR head.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Resolve base commit
+        id: base
+        shell: bash
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+          else
+            BASE_SHA="$EVENT_BASE_SHA"
+          fi
+          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "Resolved base commit: $BASE_SHA"
+
+      - name: Check diff whitespace and conflict markers
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # git diff --check 同时校验新增行尾空白与未解决的合并冲突标记。
+          git diff --check "$BASE_SHA"...HEAD
+          echo "Diff whitespace and conflict marker checks passed."
+
+      - name: Run build-free collaboration and static checks
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: python3 -X utf8 -B tools/check_collaboration.py --base "$BASE_SHA"
+
+      - name: Validate PR description template
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: python3 -X utf8 -B tools/check_pr_body.py

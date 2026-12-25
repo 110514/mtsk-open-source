@@ -16,6 +16,8 @@ final class DiscoverViewModel: ObservableObject {
     @Published private(set) var currentDiscoverMode: DiscoverMode = .category
     @Published private(set) var categoryEntries: [DiscoverFilterEntry] = []
     @Published private(set) var rankingEntries: [DiscoverFilterEntry] = []
+    /// 书源 `discoverData` 声明的统计入口（喜欢数、观看量等），只在精选布局的「数据」标签展示。
+    @Published private(set) var dataEntries: [DiscoverFilterEntry] = []
     @Published private(set) var sourceActionTabs: [DiscoverFilterEntry] = []
     @Published private(set) var activeEntries: [DiscoverFilterEntry] = [] {
         didSet { activeEntriesRevision &+= 1 }
@@ -59,6 +61,8 @@ final class DiscoverViewModel: ObservableObject {
     private let sourceRepository: SQLiteSourceRepository
     private let fetchSourceBookWorldUseCase: FetchSourceBookWorldUseCase
     private let discoverEntryResolver: DiscoverEntryResolver
+    /// 「数据」标签按需读取作品详情统计；未注入时数据页仍显示书单但不显示数值。
+    private let fetchBookDetailUseCase: FetchBookDetailUseCase?
     private var catalogRefreshesInFlight = 0
     private var initialSourceCatalogLoad: Task<Void, Never>?
     private let userDefaults: UserDefaults
@@ -77,6 +81,7 @@ final class DiscoverViewModel: ObservableObject {
     private var entryActionOverrides: [String: NormalizedSourceAction] = [:]
     private var activeRequestKey: DiscoverBookWorldRequestKey?
     private var bookWorldCache = DiscoverBookWorldCache()
+    private let inFlightBookWorldRequests = SharedAsyncRequestStore<FetchSourceBookWorldOutput>()
     private var allEntries: [DiscoverFilterEntry] = []
     private var sourceActionEntries: [String: [DiscoverFilterEntry]] = [:]
     private var resolvedMenuSourceAlias: String?
@@ -134,11 +139,13 @@ final class DiscoverViewModel: ObservableObject {
         onInvalidateResponseCache: ((StoredSource) -> Void)? = nil,
         cookieManager: CookieManager = .shared,
         exploreInfoStore: ExploreInfoStore = .shared,
-        fetchSourceForSync: (@Sendable (String) async throws -> StoredSource?)? = nil
+        fetchSourceForSync: (@Sendable (String) async throws -> StoredSource?)? = nil,
+        fetchBookDetailUseCase: FetchBookDetailUseCase? = nil
     ) {
         self.sourceRepository = sourceRepository
         self.fetchSourceBookWorldUseCase = fetchSourceBookWorldUseCase
         self.discoverEntryResolver = discoverEntryResolver
+        self.fetchBookDetailUseCase = fetchBookDetailUseCase
         self.userDefaults = userDefaults
         self.appLogger = appLogger
         self.onInvalidateResponseCache = onInvalidateResponseCache
@@ -526,6 +533,7 @@ final class DiscoverViewModel: ObservableObject {
                 selectedSource = nil
                 categoryEntries = []
                 rankingEntries = []
+                dataEntries = []
                 sourceActionTabs = []
                 sourceActionEntries = [:]
                 allEntries = []
@@ -744,6 +752,7 @@ final class DiscoverViewModel: ObservableObject {
         allEntries = []
         categoryEntries = []
         rankingEntries = []
+        dataEntries = []
         sourceActionTabs = []
         sourceActionEntries = [:]
         activeEntries = []
@@ -1011,12 +1020,15 @@ final class DiscoverViewModel: ObservableObject {
         // The visible list is about to be replaced. If this request is
         // cancelled, an older entry must not prevent loading on re-entry.
         loadedEntryKey = nil
+        let entryMode = entry.group.mode
         if let filters = sourceActionEntries[entry.actionKey] {
             if selectedEntry?.actionKey != entry.actionKey { activeEntries = filters }
-        } else if currentDiscoverMode != entry.group.mode {
-            activeEntries = entry.group == .category ? categoryEntries : rankingEntries
+        } else if let entryMode, currentDiscoverMode != entryMode {
+            activeEntries = entryMode == .category ? categoryEntries : rankingEntries
         }
-        currentDiscoverMode = entry.group.mode
+        if let entryMode {
+            currentDiscoverMode = entryMode
+        }
         selectedEntry = entry
         if sourceActionEntries[entry.actionKey] != nil {
             var keys = userDefaults.dictionary(forKey: StorageKey.preferredActionKeysBySource) as? [String: String] ?? [:]
@@ -1026,7 +1038,7 @@ final class DiscoverViewModel: ObservableObject {
         bookListIdentity = requestKey.listIdentity
         activeRequestKey = requestKey
         persistPreferredEntryLabel(entry.label, for: sourceAlias)
-        persistPreferredMode(entry.group.mode)
+        persistPreferredMode(entryMode)
         isLoading = true
         errorMessage = nil
         defer {
@@ -1082,16 +1094,17 @@ final class DiscoverViewModel: ObservableObject {
         do {
             activeBookWorldTask?.cancel()
             let cacheGeneration = bookWorldCache.generation
+            let actionOverride = entryActionOverrides[entry.id]
             let task = Task {
-                try await fetchSourceBookWorldUseCase.execute(
+                try await self.executeCoalescedBookWorld(
+                    requestKey: requestKey,
                     sourceAlias: source.alias,
-                    category: entry.actionKey,
-                    filterKey: entry.filterKey,
-                    filterValue: entry.filterValue,
-                    extraFilters: entry.additionalFilters,
-                    preferredGroup: entry.group,
-                    actionOverride: entryActionOverrides[entry.id],
-                    allowAutoFallback: allowAutoFallback
+                    entry: entry,
+                    actionOverride: actionOverride,
+                    pageIndex: 1,
+                    allowAutoFallback: allowAutoFallback,
+                    priority: .interactive,
+                    cacheGeneration: cacheGeneration
                 )
             }
             activeBookWorldTask = task
@@ -1191,7 +1204,11 @@ final class DiscoverViewModel: ObservableObject {
             filterKey: entry.filterKey,
             filterValue: entry.filterValue,
             group: entry.group,
-            additionalFilters: filters
+            additionalFilters: filters,
+            metricKey: entry.metricKey,
+            localSort: entry.localSort,
+            candidateLimit: entry.candidateLimit,
+            metricNote: entry.metricNote
         )
     }
 
@@ -1238,17 +1255,17 @@ final class DiscoverViewModel: ObservableObject {
         do {
             activeBookWorldTask?.cancel()
             let cacheGeneration = bookWorldCache.generation
+            let actionOverride = sourceResolution?.fallbackApplied == true ? nil : entryActionOverrides[entry.id]
             let task = Task {
-                try await fetchSourceBookWorldUseCase.execute(
+                try await self.executeCoalescedBookWorld(
+                    requestKey: requestKey,
                     sourceAlias: requestSourceAlias,
-                    category: entry.actionKey,
-                    filterKey: entry.filterKey,
-                    filterValue: entry.filterValue,
-                    extraFilters: entry.additionalFilters,
-                    preferredGroup: entry.group,
-                    actionOverride: sourceResolution?.fallbackApplied == true ? nil : entryActionOverrides[entry.id],
+                    entry: entry,
+                    actionOverride: actionOverride,
                     pageIndex: nextPage,
-                    allowAutoFallback: false
+                    allowAutoFallback: false,
+                    priority: .interactive,
+                    cacheGeneration: cacheGeneration
                 )
             }
             activeBookWorldTask = task
@@ -1288,17 +1305,15 @@ final class DiscoverViewModel: ObservableObject {
             output = cached
         } else {
             let cacheGeneration = bookWorldCache.generation
-            output = try await fetchSourceBookWorldUseCase.execute(
+            output = try await executeCoalescedBookWorld(
+                requestKey: requestKey,
                 sourceAlias: source.alias,
-                category: entry.actionKey,
-                filterKey: entry.filterKey,
-                filterValue: entry.filterValue,
-                extraFilters: entry.additionalFilters,
-                preferredGroup: entry.group,
+                entry: entry,
                 actionOverride: entryActionOverrides[entry.id],
                 pageIndex: pageIndex,
                 allowAutoFallback: false,
-                priority: priority
+                priority: priority,
+                cacheGeneration: cacheGeneration
             )
             bookWorldCache.store(output, for: requestKey, ifGeneration: cacheGeneration)
         }
@@ -1306,11 +1321,59 @@ final class DiscoverViewModel: ObservableObject {
         return DiscoverEntryPage(items: output.items, canLoadMore: canLoadMore(after: output))
     }
 
+    private func executeCoalescedBookWorld(
+        requestKey: DiscoverBookWorldRequestKey,
+        sourceAlias: String,
+        entry: DiscoverFilterEntry,
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int,
+        allowAutoFallback: Bool,
+        priority: BookWorldRequestPriority,
+        cacheGeneration: Int
+    ) async throws -> FetchSourceBookWorldOutput {
+        let coalesceKey = "\(cacheGeneration)|\(requestKey.listIdentity)|page=\(requestKey.pageIndex)|fallback=\(allowAutoFallback ? 1 : 0)|override=\(actionOverride != nil ? 1 : 0)"
+        let useCase = fetchSourceBookWorldUseCase
+        let sharedRequests = inFlightBookWorldRequests
+        return try await sharedRequests.value(for: coalesceKey) {
+            try await useCase.execute(
+                sourceAlias: sourceAlias,
+                category: entry.actionKey,
+                filterKey: entry.filterKey,
+                filterValue: entry.filterValue,
+                extraFilters: entry.additionalFilters,
+                preferredGroup: entry.group,
+                actionOverride: actionOverride,
+                pageIndex: pageIndex,
+                allowAutoFallback: allowAutoFallback,
+                priority: priority
+            )
+        }
+    }
+
     var sourceHintText: String? {
         guard let sourceResolution, sourceResolution.fallbackApplied else {
             return nil
         }
         return String(localized: "当前书源不可用，已自动切到 \(sourceResolution.activeSource)。")
+    }
+
+    /// 发现页「数据」按需读取作品详情里的统计值（含喜欢数、观看量等），不写阅读相关的运行时缓存。
+    func fetchBookStatistics(for item: SearchBookItem) async -> [String: String]? {
+        guard let fetchBookDetailUseCase,
+              let source = selectedSource,
+              item.sourceID == source.alias else { return nil }
+        do {
+            let (detail, _) = try await fetchBookDetailUseCase.execute(
+                sourceID: source.alias,
+                detailURL: item.detailUrl,
+                book: [:],
+                persistsRuntimeState: false
+            )
+            guard !Task.isCancelled, selectedSource?.alias == source.alias else { return nil }
+            return detail.statistics
+        } catch {
+            return nil
+        }
     }
 
     @discardableResult
@@ -1360,22 +1423,25 @@ final class DiscoverViewModel: ObservableObject {
         let visibleEntries = allEntries.filter { !hiddenEntryIDs.contains($0.id) }
         categoryEntries = visibleEntries.filter { $0.group == .category }
         rankingEntries = visibleEntries.filter { $0.group == .ranking }
+        dataEntries = visibleEntries.filter { $0.group == .data }
         hiddenEmptyEntryCount = hiddenEntryIDs.count
+        // 经典发现页只处理分类/榜单；「数据」入口仅在精选的独立标签展示。
+        let classicEntries = visibleEntries.filter { $0.group != .data }
 
         if let sourceAlias = selectedSource?.alias,
            SourceRuntimeEngine.isNativeXiangse(selectedSource?.normalized.ruleEngine),
-           visibleEntries.contains(where: { !$0.additionalFilters.isEmpty }) {
+           classicEntries.contains(where: { !$0.additionalFilters.isEmpty }) {
             var seen = Set<String>()
-            let tabs = visibleEntries.filter { seen.insert($0.actionKey).inserted }
+            let tabs = classicEntries.filter { seen.insert($0.actionKey).inserted }
             // The canonical category/ranking pair already uses localized mode tabs.
             if tabs.count > 1, !seen.isSubset(of: ["category", "ranking"]), let first = tabs.first {
                 sourceActionTabs = tabs
-                sourceActionEntries = Dictionary(grouping: visibleEntries, by: \.actionKey)
+                sourceActionEntries = Dictionary(grouping: classicEntries, by: \.actionKey)
                 let restoredKeys = userDefaults.dictionary(forKey: StorageKey.preferredActionKeysBySource)
                 let preferredAction = selectedEntry?.actionKey ?? (restoredKeys?[sourceAlias] as? String)
                 let action = preferredAction.flatMap { sourceActionEntries[$0] }
                     ?? preferredLabel.flatMap { label in
-                        visibleEntries.first(where: { $0.label == label }).flatMap { sourceActionEntries[$0.actionKey] }
+                        classicEntries.first(where: { $0.label == label }).flatMap { sourceActionEntries[$0.actionKey] }
                     }
                     ?? sourceActionEntries[first.actionKey] ?? []
                 activeEntries = action
@@ -1388,8 +1454,8 @@ final class DiscoverViewModel: ObservableObject {
         sourceActionTabs = []
         sourceActionEntries = [:]
 
-        if let preferredGroup {
-            currentDiscoverMode = preferredGroup.mode
+        if let preferredGroup, let mode = preferredGroup.mode {
+            currentDiscoverMode = mode
         } else {
             currentDiscoverMode = categoryEntries.isEmpty ? .ranking : .category
         }
@@ -1706,13 +1772,16 @@ private extension DiscoverMode {
     }
 }
 
+/// 纯分类/榜单入口在经典发现页的展示分组；「数据」入口没有经典模式，返回 nil。
 extension DiscoverFilterGroup {
-    var mode: DiscoverMode {
+    var mode: DiscoverMode? {
         switch self {
         case .category:
             return .category
         case .ranking:
             return .ranking
+        case .data:
+            return nil
         }
     }
 }

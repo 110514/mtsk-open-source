@@ -35,6 +35,8 @@ enum DiscoverMode: String, Codable, Hashable {
 enum DiscoverFilterGroup: String, Codable, Hashable {
     case category
     case ranking
+    /// 发现页「数据」标签：书籍按详情统计指标排行，不进分类/榜单。
+    case data
 }
 
 struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
@@ -45,6 +47,14 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
     let filterValue: String?
     let group: DiscoverFilterGroup
     let additionalFilters: [String: String]
+    /// 数据入口对应的统计键（匹配 `ruleBookInfo.statistics`）；普通分类/榜单为 nil。
+    let metricKey: String?
+    /// 列表接口不支持该指标排序时，取回列表后按统计值在本地从高到低排列。
+    let localSort: Bool?
+    /// 本地排序只取候选列表前 N 部；nil 表示整页。
+    let candidateLimit: Int?
+    /// 数据入口的补充说明，显示在数据页。
+    let metricNote: String?
 
     init(
         id: String,
@@ -53,7 +63,11 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
         filterKey: String?,
         filterValue: String?,
         group: DiscoverFilterGroup,
-        additionalFilters: [String: String] = [:]
+        additionalFilters: [String: String] = [:],
+        metricKey: String? = nil,
+        localSort: Bool? = nil,
+        candidateLimit: Int? = nil,
+        metricNote: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -62,6 +76,10 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
         self.filterValue = filterValue
         self.group = group
         self.additionalFilters = additionalFilters
+        self.metricKey = metricKey
+        self.localSort = localSort
+        self.candidateLimit = candidateLimit
+        self.metricNote = metricNote
     }
 }
 
