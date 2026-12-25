@@ -174,6 +174,7 @@ enum AppSettingRegistry {
         .init("reader.appearance.nightThemeCustomID", .string, owner: .readingColors),
         .init("reader.wallpaper.index", .int, owner: .readingColors, rule: .intRange(-10_000...64)),
         .init("reader.wallpaper.customID", .string, owner: .readingColors),
+        .init("reader.wallpaper.version", .int, owner: .readingColors, rule: .intRange(1...1)),
         .init("tr_autoDarkModel", .bool, owner: .readingColors),
         .init("reader.brightness.followsSystem", .bool, owner: .readingColors),
         .init("reader.brightness.manualValue", .double, owner: .readingColors, rule: .doubleRange(0.0...1.0)),

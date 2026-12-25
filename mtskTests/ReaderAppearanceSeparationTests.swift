@@ -552,6 +552,295 @@ final class ReaderAppearanceSeparationTests: XCTestCase {
         XCTAssertTrue(fallbackC.noticeMessage?.contains("默认日间") == true)
     }
 
+    // MARK: - 恢复兼容性（已迁移目标 / 无壁纸语义 / 活跃 store 同步）
+
+    func testLegacyBackupRestoreMigratesIntoNewSlotsOnMigratedTarget() throws {
+        // 已升级并落盘新槽的目标：日间配色 0、模式 day、带壁纸 22。
+        let storeBefore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        storeBefore.setAppearanceMode(.day)
+        XCTAssertTrue(storeBefore.applyColorThemeSelection(index: 0, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(storeBefore.applyWallpaperSelection(index: 22, customID: nil))
+        XCTAssertEqual(defaults.string(forKey: ReaderPreferencesStore.appearanceModeStorageKey), "day")
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 0)
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, 22)
+        let activeStore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+
+        // 旧包只含旧键：另一内置日间主题 4 + 自动深色开启。
+        let legacyRecords = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "reader.theme.index", kind: .int, value: "4"),
+            BackupSettingRecord(key: "tr_autoDarkModel", kind: .bool, value: "true")
+        ])
+        _ = try MeViewModel.applyBackupSettings(
+            legacyRecords,
+            userDefaults: defaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+
+        XCTAssertEqual(defaults.string(forKey: ReaderPreferencesStore.appearanceModeStorageKey), "system")
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 4)
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.nightThemeIndexStorageKey) as? Int, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+        XCTAssertEqual(defaults.integer(forKey: "reader.theme.index"), 4)
+        XCTAssertEqual(defaults.object(forKey: "tr_autoDarkModel") as? Bool, true)
+
+        let recreated = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        XCTAssertEqual(recreated.activeAppearanceSelection.mode, .system)
+        XCTAssertEqual(recreated.activeAppearanceSelection.dayThemeIndex, 4)
+        XCTAssertEqual(recreated.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertNil(recreated.activeAppearanceSelection.wallpaperIndex)
+        XCTAssertTrue(recreated.autoDarkMode)
+
+        // 已打开的活跃 store 经通知同步到相同结果。
+        XCTAssertEqual(activeStore.standardAppearanceMode, .system)
+        XCTAssertEqual(activeStore.standardDayThemeIndex, 4)
+        XCTAssertEqual(activeStore.standardNightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertNil(activeStore.standardWallpaperIndex)
+    }
+
+    func testLegacyBackupRestoreMapsPaperAndDarkThemesIntoNewSlots() throws {
+        // 已迁移目标（日间 3、壁纸 24）恢复旧包中的纸张主题 22。
+        let paperSuite = "\(suiteName!).legacyPaperRestore"
+        let paperDefaults = try XCTUnwrap(UserDefaults(suiteName: paperSuite))
+        defer { paperDefaults.removePersistentDomain(forName: paperSuite) }
+        let paperStore = ReaderPreferencesStore(defaults: paperDefaults, premiumGate: nil)
+        paperStore.setAppearanceMode(.day)
+        XCTAssertTrue(paperStore.applyColorThemeSelection(index: 3, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(paperStore.applyWallpaperSelection(index: 24, customID: nil))
+        let paperLegacyRecords = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "reader.theme.index", kind: .int, value: "22"),
+            BackupSettingRecord(key: "tr_autoDarkModel", kind: .bool, value: "true")
+        ])
+        _ = try MeViewModel.applyBackupSettings(
+            paperLegacyRecords,
+            userDefaults: paperDefaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+        let paperRecreated = ReaderPreferencesStore(defaults: paperDefaults, premiumGate: nil)
+        XCTAssertEqual(paperRecreated.activeAppearanceSelection.mode, .system)
+        XCTAssertEqual(paperRecreated.activeAppearanceSelection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(paperRecreated.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(paperRecreated.activeAppearanceSelection.wallpaperIndex, 22)
+        XCTAssertEqual(paperDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+
+        // 空目标恢复旧包：固定夜间的深色配色 21。
+        let darkSuite = "\(suiteName!).legacyDarkRestore"
+        let darkDefaults = try XCTUnwrap(UserDefaults(suiteName: darkSuite))
+        defer { darkDefaults.removePersistentDomain(forName: darkSuite) }
+        let darkLegacyRecords = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "reader.theme.index", kind: .int, value: "21"),
+            BackupSettingRecord(key: "tr_autoDarkModel", kind: .bool, value: "false")
+        ])
+        _ = try MeViewModel.applyBackupSettings(
+            darkLegacyRecords,
+            userDefaults: darkDefaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+        let darkRecreated = ReaderPreferencesStore(defaults: darkDefaults, premiumGate: nil)
+        XCTAssertEqual(darkRecreated.activeAppearanceSelection.mode, .night)
+        XCTAssertEqual(darkRecreated.activeAppearanceSelection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(darkRecreated.activeAppearanceSelection.nightThemeIndex, 21)
+        XCTAssertNil(darkRecreated.activeAppearanceSelection.wallpaperIndex)
+        XCTAssertEqual(darkDefaults.integer(forKey: "reader.theme.index"), 21)
+        XCTAssertEqual(darkDefaults.object(forKey: "tr_autoDarkModel") as? Bool, false)
+    }
+
+    func testLayoutOnlyRestoreKeepsMigratedAppearanceAndWallpaper() throws {
+        let store = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        store.setAppearanceMode(.day)
+        XCTAssertTrue(store.applyColorThemeSelection(index: 3, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(store.applyWallpaperSelection(index: 22, customID: nil))
+
+        _ = try MeViewModel.applyBackupSettings(
+            [BackupSettingRecord(key: "tr_fontSize", kind: .double, value: "26")],
+            userDefaults: defaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+
+        XCTAssertEqual(defaults.string(forKey: ReaderPreferencesStore.appearanceModeStorageKey), "day")
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 3)
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.nightThemeIndexStorageKey) as? Int, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.dayThemeCustomIDStorageKey))
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.nightThemeCustomIDStorageKey))
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, 22)
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+        XCTAssertEqual(defaults.integer(forKey: "reader.theme.index"), 3)
+        XCTAssertEqual(defaults.object(forKey: "tr_autoDarkModel") as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: "tr_fontSize") as? Double, 26)
+    }
+
+    func testNewFormatBackupWithoutWallpaperClearsTargetWallpaper() throws {
+        // 源设备：先选壁纸 24，再切回纯色主题 3（清除壁纸）。
+        let sourceSuite = "\(suiteName!).noWallpaperSource"
+        let sourceDefaults = try XCTUnwrap(UserDefaults(suiteName: sourceSuite))
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
+        let sourceStore = ReaderPreferencesStore(defaults: sourceDefaults, premiumGate: nil)
+        sourceStore.setAppearanceMode(.day)
+        XCTAssertTrue(sourceStore.applyColorThemeSelection(index: 5, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(sourceStore.applyWallpaperSelection(index: 24, customID: nil))
+        XCTAssertTrue(sourceStore.applyColorThemeSelection(index: 3, isDark: false, customID: nil, clearsWallpaper: true))
+        XCTAssertNil(sourceDefaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertEqual(sourceDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+
+        let records = try MeViewModel.collectBackupSettings(userDefaults: sourceDefaults, appearanceLibrary: library)
+        XCTAssertTrue(records.contains { $0.key == ReaderPreferencesStore.wallpaperVersionStorageKey && $0.value == "1" })
+        XCTAssertFalse(records.contains { $0.key == ReaderPreferencesStore.wallpaperIndexStorageKey })
+        let validated = try BackupPackage.validatedSettings(records)
+
+        // 目标设备：已升级，带壁纸 22 与日间配色 5。
+        let targetStore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        targetStore.setAppearanceMode(.day)
+        XCTAssertTrue(targetStore.applyColorThemeSelection(index: 5, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(targetStore.applyWallpaperSelection(index: 22, customID: nil))
+        let activeTarget = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+
+        _ = try MeViewModel.applyBackupSettings(
+            validated,
+            userDefaults: defaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+
+        // 源设备明确无壁纸 → 清掉目标旧壁纸并同步活跃 store。
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 3)
+        XCTAssertNil(activeTarget.standardWallpaperIndex)
+        XCTAssertNil(activeTarget.activeAppearanceSelection.wallpaperIndex)
+
+        // 对照：不含外观槽键的恢复（仅排版）不触碰目标壁纸。
+        let untouchedStore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        XCTAssertTrue(untouchedStore.applyWallpaperSelection(index: 24, customID: nil))
+        _ = try MeViewModel.applyBackupSettings(
+            [BackupSettingRecord(key: "reader.line.spacing", kind: .double, value: "10")],
+            userDefaults: defaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, 24)
+    }
+
+    func testNewFormatBackupWithAppearanceKeysButNoVersionRecordStillClearsTargetWallpaper() throws {
+        // 兼容尚未写入版本标记的新格式记录：含配色槽键但无壁纸记录，同样视为源设备明确无壁纸。
+        let compatSuite = "\(suiteName!).compatNoVersion"
+        let compatDefaults = try XCTUnwrap(UserDefaults(suiteName: compatSuite))
+        defer { compatDefaults.removePersistentDomain(forName: compatSuite) }
+        let compatStore = ReaderPreferencesStore(defaults: compatDefaults, premiumGate: nil)
+        compatStore.setAppearanceMode(.day)
+        XCTAssertTrue(compatStore.applyColorThemeSelection(index: 3, isDark: false, customID: nil, clearsWallpaper: false))
+        XCTAssertTrue(compatStore.applyWallpaperSelection(index: 24, customID: nil))
+
+        _ = try MeViewModel.applyBackupSettings(
+            [
+                BackupSettingRecord(key: ReaderPreferencesStore.appearanceModeStorageKey, kind: .string, value: "day"),
+                BackupSettingRecord(key: ReaderPreferencesStore.dayThemeIndexStorageKey, kind: .int, value: "5"),
+                BackupSettingRecord(key: ReaderPreferencesStore.nightThemeIndexStorageKey, kind: .int, value: "11")
+            ],
+            userDefaults: compatDefaults,
+            appearanceLibrary: library,
+            migrationSafeArea: .zero
+        )
+
+        XCTAssertNil(compatDefaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertNil(compatDefaults.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+        XCTAssertEqual(compatDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+        XCTAssertEqual(compatDefaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 5)
+    }
+
+    func testRestoringCustomThemeIntoActiveStoreKeepsUUIDAndReexportsIt() async throws {
+        // 设备 A：导入自定义日间纯色主题并选为默认日间主题。
+        let suiteA = "\(suiteName!).activeRestoreA"
+        let defaultsA = try XCTUnwrap(UserDefaults(suiteName: suiteA))
+        let dirA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderAppearanceSeparationTests-activeRestoreA-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            try? FileManager.default.removeItem(at: dirA)
+        }
+        let libraryA = ReaderAppearanceLibrary(directory: dirA, defaults: defaultsA)
+        let storeA = ReaderPreferencesStore(defaults: defaultsA, premiumGate: nil)
+        let imported = try await libraryA.addTheme(
+            title: "自定义日间纯色",
+            imageData: nil,
+            background: "F4EFE4",
+            text: "222222",
+            secondary: "666666"
+        )
+        let paletteA = try XCTUnwrap(libraryA.colorThemes.first(where: { $0.storageIndex == imported.storageIndex }))
+        XCTAssertTrue(try await libraryA.selectColorTheme(paletteA, for: storeA, systemScheme: .light))
+        let recordsA = try MeViewModel.collectBackupSettings(userDefaults: defaultsA, appearanceLibrary: libraryA)
+        let validated = try BackupPackage.validatedSettings(recordsA)
+        XCTAssertTrue(validated.contains {
+            $0.key == ReaderPreferencesStore.dayThemeCustomIDStorageKey && $0.value == imported.id.uuidString
+        })
+
+        // 设备 B：先创建活跃 store（日间为内置色、无壁纸），再恢复同一 UUID 落在另一负索引的主题。
+        let suiteB = "\(suiteName!).activeRestoreB"
+        let defaultsB = try XCTUnwrap(UserDefaults(suiteName: suiteB))
+        let dirB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderAppearanceSeparationTests-activeRestoreB-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaultsB.removePersistentDomain(forName: suiteB)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        let unrelated = ReaderImportedTheme(
+            id: UUID(), storageIndex: -1, title: "本机其他自定义", imageFileName: nil, bundledImageName: nil,
+            style: .fill, backgroundHex: "EEF2F5", textHex: "222222", secondaryHex: "666666", imageOpacity: nil
+        )
+        let matching = ReaderImportedTheme(
+            id: imported.id, storageIndex: -2, title: imported.title, imageFileName: nil, bundledImageName: nil,
+            style: .fill, backgroundHex: "F4EFE4", textHex: "222222", secondaryHex: "666666", imageOpacity: nil
+        )
+        try JSONEncoder().encode(
+            RestoreTestManifest(fonts: [], themes: [unrelated, matching], nextThemeIndex: -3)
+        ).write(to: dirB.appendingPathComponent("manifest.json"), options: .atomic)
+        let libraryB = ReaderAppearanceLibrary(directory: dirB, defaults: defaultsB)
+        XCTAssertNil(libraryB.loadError)
+
+        let activeStore = ReaderPreferencesStore(defaults: defaultsB, premiumGate: nil)
+        activeStore.setAppearanceMode(.day)
+        XCTAssertTrue(activeStore.applyColorThemeSelection(index: 3, isDark: false, customID: nil, clearsWallpaper: true))
+        XCTAssertEqual(defaultsB.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, 3)
+        XCTAssertNil(defaultsB.object(forKey: ReaderPreferencesStore.dayThemeCustomIDStorageKey))
+
+        let fallback = try MeViewModel.applyBackupSettings(
+            validated,
+            userDefaults: defaultsB,
+            appearanceLibrary: libraryB,
+            migrationSafeArea: .zero
+        )
+        XCTAssertFalse(fallback.hasFallback)
+
+        // 落盘保留恢复的负索引与 UUID（不被活跃 store 的 didSet 用内存旧 nil 覆盖）。
+        XCTAssertEqual(defaultsB.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, -2)
+        XCTAssertEqual(defaultsB.string(forKey: ReaderPreferencesStore.dayThemeCustomIDStorageKey), imported.id.uuidString)
+        XCTAssertNil(defaultsB.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertNil(defaultsB.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+
+        // 活跃 store 同步到恢复后的内存状态。
+        XCTAssertEqual(activeStore.standardDayThemeIndex, -2)
+        XCTAssertEqual(activeStore.activeAppearanceSelection.dayThemeIndex, -2)
+        XCTAssertNil(activeStore.activeAppearanceSelection.wallpaperIndex)
+        XCTAssertEqual(libraryB.readingAppearance(for: activeStore, systemScheme: .light).palette.id, imported.id.uuidString)
+
+        // 再次导出仍携带同一 UUID，跨设备恢复不会回退为默认。
+        let reexported = try MeViewModel.collectBackupSettings(userDefaults: defaultsB, appearanceLibrary: libraryB)
+        XCTAssertTrue(reexported.contains {
+            $0.key == ReaderPreferencesStore.dayThemeIndexStorageKey && $0.value == "-2"
+        })
+        XCTAssertTrue(reexported.contains {
+            $0.key == ReaderPreferencesStore.dayThemeCustomIDStorageKey && $0.value == imported.id.uuidString
+        })
+    }
+
     private struct RestoreTestManifest: Encodable {
         let fonts: [ReaderImportedFont]
         let themes: [ReaderImportedTheme]
