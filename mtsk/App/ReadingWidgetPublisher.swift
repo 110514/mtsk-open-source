@@ -135,7 +135,9 @@ final class ReadingWidgetPublisher {
             }
             if !self.immediateRequested, self.coalescingNanoseconds > 0 {
                 let delay = self.coalescingNanoseconds
-                let sleeper = Task { try? await Task.sleep(nanoseconds: delay) }
+                let sleeper = Task<Void, Never> {
+                    _ = try? await Task.sleep(nanoseconds: delay)
+                }
                 self.sleepTask = sleeper
                 await sleeper.value
                 self.sleepTask = nil
