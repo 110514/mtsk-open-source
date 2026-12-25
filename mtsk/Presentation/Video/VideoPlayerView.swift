@@ -96,7 +96,7 @@ struct VideoPlayerView: View {
         }
         .sheet(item: $webRoute) { route in
             VideoReaderView(route: route)
-                .environmentObject(container)
+                .appContainerEnvironment(container)
         }
         .pageLifecycleLog("VideoPlayerView") {
             "chapter=\(viewModel.currentChapter.url) phase=\(viewModel.phase)"
@@ -307,7 +307,7 @@ struct VideoPlayerView: View {
             kind: .retryVideoPlayback,
             bookID: viewModel.bookID,
             chapterID: viewModel.currentChapter.id,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { authUnavailableMessage = $0 },
             resume: { await viewModel.retryAfterAuthentication() }
         )

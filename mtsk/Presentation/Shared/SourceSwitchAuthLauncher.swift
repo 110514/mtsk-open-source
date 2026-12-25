@@ -4,6 +4,14 @@ import SwiftUI
 import UIKit
 #endif
 
+struct SourceSwitchAuthDependencies {
+    let sourceRepository: SQLiteSourceRepository
+    let legadoAccessActionService: LegadoAccessActionService
+    let sourceScriptToastCenter: SourceScriptToastCenter
+    let sourceLoginRejections: SourceLoginRejectionStore
+    let invalidateXBSResponseCache: ([StoredSource]) -> Void
+}
+
 /// 换源页（正文阅读器 / 漫画阅读器 / 书籍详情 / 目录页）共用的长按「登录 / 打开原网页（过 CF 盾）」启动器。
 /// 统一从当前窗口最顶层 UIViewController 呈现，避免在 .sheet 换源页内部弹出时被父级模态视图拦截。
 @MainActor
@@ -11,24 +19,24 @@ enum SourceSwitchAuthLauncher {
     static func openLogin(
         sourceID: String,
         preferredURL: String? = nil,
-        container: DependencyContainer,
+        dependencies: SourceSwitchAuthDependencies,
         onMessage: ((String) -> Void)? = nil,
         onCompleted: @escaping @MainActor () async -> Void
     ) {
         Task { @MainActor in
-            guard let stored = await resolveSource(sourceID: sourceID, container: container) else {
+            guard let stored = await resolveSource(sourceID: sourceID, sourceRepository: dependencies.sourceRepository) else {
                 onMessage?("未找到该书源，可能已被删除")
                 return
             }
             let authSource = LegadoExecutionSourceFactory.makeForAuthentication(from: stored)
-            let hasLogin = container.legadoAccessActionService.hasLoginEntry(for: authSource)
+            let hasLogin = dependencies.legadoAccessActionService.hasLoginEntry(for: authSource)
                 || LegadoAccessActionService.manualSiteLoginRequest(for: authSource) != nil
             guard hasLogin else {
                 // 未单独配置登录入口时，直接打开书源原网页供用户过 CF 盾或手动登录。
                 openOriginWebPage(
                     sourceID: stored.alias,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: dependencies,
                     onMessage: onMessage,
                     onCompleted: onCompleted
                 )
@@ -42,18 +50,18 @@ enum SourceSwitchAuthLauncher {
             let payload = SourceLoginSheetPayload(source: stored, requestID: UUID())
             let sheet = LegadoSourceLoginSheet(
                 payload: payload,
-                service: container.legadoAccessActionService,
+                service: dependencies.legadoAccessActionService,
                 coordinator: nil,
-                toastCenter: container.sourceScriptToastCenter,
-                loginRejections: container.sourceLoginRejections,
-                sourceRepository: container.sourceRepository,
+                toastCenter: dependencies.sourceScriptToastCenter,
+                loginRejections: dependencies.sourceLoginRejections,
+                sourceRepository: dependencies.sourceRepository,
                 onInvalidateSourceCache: { sources in
-                    container.invalidateXBSResponseCache(for: sources)
+                    dependencies.invalidateXBSResponseCache(sources)
                 },
                 onAuthenticated: {
                     Task { @MainActor in
-                        container.sourceLoginRejections.clear(alias: stored.alias)
-                        container.invalidateXBSResponseCache(for: [stored])
+                        dependencies.sourceLoginRejections.clear(alias: stored.alias)
+                        dependencies.invalidateXBSResponseCache([stored])
                         await onCompleted()
                     }
                 }
@@ -70,13 +78,13 @@ enum SourceSwitchAuthLauncher {
     static func openOriginWebPage(
         sourceID: String,
         preferredURL: String? = nil,
-        container: DependencyContainer,
+        dependencies: SourceSwitchAuthDependencies,
         onMessage: ((String) -> Void)? = nil,
         onDisableSource: (@MainActor () async throws -> Void)? = nil,
         onCompleted: @escaping @MainActor () async -> Void
     ) {
         Task { @MainActor in
-            guard let stored = await resolveSource(sourceID: sourceID, container: container) else {
+            guard let stored = await resolveSource(sourceID: sourceID, sourceRepository: dependencies.sourceRepository) else {
                 onMessage?("未找到该书源，可能已被删除")
                 return
             }
@@ -112,7 +120,7 @@ enum SourceSwitchAuthLauncher {
                                 if let onDisableSource {
                                     try await onDisableSource()
                                 } else {
-                                    try await container.sourceRepository.disableSourceByID(stored.alias)
+                                    try await dependencies.sourceRepository.disableSourceByID(stored.alias)
                                 }
                                 onMessage?("已禁用 \(sourceName)")
                             } catch {
@@ -120,8 +128,8 @@ enum SourceSwitchAuthLauncher {
                             }
                         case .deleteSource:
                             do {
-                                try await container.sourceRepository.deleteSourceByID(stored.alias)
-                                container.invalidateXBSResponseCache(for: [stored])
+                                try await dependencies.sourceRepository.deleteSourceByID(stored.alias)
+                                dependencies.invalidateXBSResponseCache([stored])
                                 onMessage?("已删除 \(sourceName)")
                                 await onCompleted()
                             } catch {
@@ -129,8 +137,8 @@ enum SourceSwitchAuthLauncher {
                             }
                         case .confirm, .cancel:
                             // SourceBrowserViewController 在 confirm 和 cancel 时都会同步 WKWebView Cookie 到 sourceKey 分区。
-                            container.sourceLoginRejections.clear(alias: stored.alias)
-                            container.invalidateXBSResponseCache(for: [stored])
+                            dependencies.sourceLoginRejections.clear(alias: stored.alias)
+                            dependencies.invalidateXBSResponseCache([stored])
                             await onCompleted()
                         }
                     }
@@ -143,9 +151,9 @@ enum SourceSwitchAuthLauncher {
         }
     }
 
-    private static func resolveSource(sourceID: String, container: DependencyContainer) async -> StoredSource? {
+    private static func resolveSource(sourceID: String, sourceRepository: SQLiteSourceRepository) async -> StoredSource? {
         guard !sourceID.isEmpty else { return nil }
-        return try? await container.sourceRepository.fetchSourceByID(sourceID)
+        return try? await sourceRepository.fetchSourceByID(sourceID)
     }
 
     nonisolated static func canOpenOriginWebPage(sourceURL: String?, preferredURL: String? = nil) -> Bool {

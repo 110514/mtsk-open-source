@@ -190,7 +190,7 @@ struct mtskApp: App {
                 // 新版只有朱砂一个强调色：系统控件（弹窗按钮、选择器、开关）不再散装蓝。
                 .tint(AppSkinPalette.active.optional(.appTint))
                 .providesWindowMetrics()
-                .environmentObject(container)
+                .appContainerEnvironment(container)
                 .environmentObject(container.sourceAuthCoordinator)
                 .task {
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,

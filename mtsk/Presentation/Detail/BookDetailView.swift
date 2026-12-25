@@ -1746,7 +1746,7 @@ struct BookDetailView: View {
                 SourceSwitchAuthLauncher.openLogin(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in showTip(message) },
                     onCompleted: {
                         if !viewModel.isLoadingSources,
@@ -1762,7 +1762,7 @@ struct BookDetailView: View {
                 SourceSwitchAuthLauncher.openOriginWebPage(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in showTip(message) },
                     onDisableSource: {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
@@ -2009,7 +2009,7 @@ struct BookDetailView: View {
             reason: reason,
             kind: .reloadBookDetail,
             bookID: viewModel.bookID,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { showTip($0) },
             resume: { await viewModel.reloadAfterAuthentication() }
         )

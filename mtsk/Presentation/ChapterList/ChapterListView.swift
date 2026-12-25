@@ -160,7 +160,7 @@ struct ChapterListView: View {
                         SourceSwitchAuthLauncher.openLogin(
                             sourceID: sourceID,
                             preferredURL: preferredURL,
-                            container: container,
+                            dependencies: container.sourceSwitchAuthDependencies,
                             onCompleted: {
                                 if !viewModel.isLoadingSources,
                                    viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
@@ -175,7 +175,7 @@ struct ChapterListView: View {
                         SourceSwitchAuthLauncher.openOriginWebPage(
                             sourceID: sourceID,
                             preferredURL: preferredURL,
-                            container: container,
+                            dependencies: container.sourceSwitchAuthDependencies,
                             onDisableSource: {
                                 try await viewModel.disableAlternativeSource(sourceID: sourceID)
                             },

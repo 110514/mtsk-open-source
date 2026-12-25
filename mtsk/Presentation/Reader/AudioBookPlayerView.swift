@@ -166,7 +166,7 @@ struct AudioBookPlayerView: View {
             kind: .retryAudioPlayback,
             bookID: viewModel.bookID,
             chapterID: viewModel.currentChapter.id,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { authUnavailableMessage = $0 },
             resume: { await viewModel.retryAfterAuthentication() }
         )
