@@ -177,7 +177,7 @@ struct ComicReaderBootstrapView: View {
                             kind: .reloadComicChapter,
                             bookID: context.bookID,
                             chapterID: viewModel.descriptor(at: viewModel.currentChapterIndex)?.id,
-                            container: container,
+                            dependencies: container.sourceAuthRecoveryDependencies,
                             onUnavailable: { authUnavailableMessage = $0 },
                             resume: { await viewModel.retryCurrentChapter() }
                         )
@@ -216,7 +216,7 @@ struct ComicReaderBootstrapView: View {
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        .environmentObject(container)
+                        .appContainerEnvironment(container)
                     }
                 }
                 .alert("切换章节失败", isPresented: Binding(
@@ -288,7 +288,7 @@ struct ComicReaderBootstrapView: View {
                             reason: loadFailure.message ?? loadFailure.title,
                             kind: .reloadComicChapter,
                             bookID: context.bookID,
-                            container: container,
+                            dependencies: container.sourceAuthRecoveryDependencies,
                             onUnavailable: { authUnavailableMessage = $0 },
                             resume: { await retryCatalogAfterAuthentication() }
                         )

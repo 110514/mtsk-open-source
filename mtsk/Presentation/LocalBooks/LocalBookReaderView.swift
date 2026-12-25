@@ -496,7 +496,7 @@ struct LocalBookReaderView: View {
                             onExitCompleted: completeCatalogExitFromAnimator
                         ) {
                             catalog
-                                .environmentObject(container)
+                                .appContainerEnvironment(container)
                                 .environment(\.colorScheme, theme.isDark ? .dark : .light)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -961,14 +961,14 @@ struct LocalBookReaderView: View {
         // 播放页状态统一由全局会话持有（与在线阅读器一致）：根视图在本地阅读器覆盖期间让出 cover，
         // 本地阅读器自己按 readAloudSession.isFullPlayerPresented 呈现，深链/实时活动也能正常打开。
         .fullScreenCover(isPresented: $speechSession.isFullPlayerPresented) {
-            AudioBookPlayerModalView(sessionStore: speechSession).environmentObject(container)
+            AudioBookPlayerModalView(sessionStore: speechSession).appContainerEnvironment(container)
         }
         .fullScreenCover(isPresented: $audioBookSession.isFullPlayerPresented) {
             if let activeAudioVM = audioBookSession.activeViewModel {
                 CompatibleNavigationRoot {
                     AudioBookPlayerView(viewModel: activeAudioVM)
                 }
-                .environmentObject(container)
+                .appContainerEnvironment(container)
             }
         }
         // 与在线阅读器一致：位置选择卡出现时先把读到的进度写入面板展示缓存。

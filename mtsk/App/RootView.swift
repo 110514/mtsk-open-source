@@ -714,10 +714,10 @@ struct RootView: View {
                 switch route {
                 case .siteManager:
                     SiteManagerReplicaView(viewModel: sourceLibraryViewModel)
-                        .environmentObject(container)
+                        .appContainerEnvironment(container)
                 case .sourceDetail(let alias):
                     SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
-                        .environmentObject(container)
+                        .appContainerEnvironment(container)
                 case .meSettings(let initialDestination):
                     if initialDestination == .shelfCustomization {
                         BookshelfCustomizationView()
@@ -888,7 +888,7 @@ struct RootView: View {
         CompatibleNavigationRoot {
             makeBookDetailView(item, allowsRootFullScreenBack: true, presentsReadersFullScreen: true)
         }
-        .environmentObject(container)
+        .appContainerEnvironment(container)
         .environmentObject(container.sourceAuthCoordinator)
     }
     // 详情里点「开始收听」（或目录点章节）只置会话的 isFullPlayerPresented，
@@ -906,14 +906,14 @@ struct RootView: View {
     // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
     .fullScreenCover(isPresented: readAloudFullPlayerBinding) {
         AudioBookPlayerModalView(sessionStore: readAloudSession)
-            .environmentObject(container)
+            .appContainerEnvironment(container)
     }
     .fullScreenCover(isPresented: audioBookFullPlayerBinding) {
         if let activeAudioVM = audioBookSession.activeViewModel {
             CompatibleNavigationRoot {
                 AudioBookPlayerView(viewModel: activeAudioVM)
             }
-            .environmentObject(container)
+            .appContainerEnvironment(container)
         }
     }
     .task {
@@ -1771,7 +1771,7 @@ struct RootView: View {
         }
         .compatibleNestedNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
             SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
-                .environmentObject(container)
+                .appContainerEnvironment(container)
         }
         .searchable(text: $sourcePickerSearchText, prompt: String(localized: "搜索名称与 host"))
         .navigationTitle("切换书源")
@@ -3440,7 +3440,7 @@ struct RootView: View {
         case .meDestination, .meExtra:
             MeRoutePage(route: route, viewModel: makeMeViewModel(), localLibrary: localBookLibrary,
                         sourceLibrary: sourceLibraryViewModel, onNavigate: { navigationCoordinator.push($0) })
-                .environmentObject(container)
+                .appContainerEnvironment(container)
         default:
             EmptyView()
         }

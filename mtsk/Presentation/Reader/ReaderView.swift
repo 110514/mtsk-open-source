@@ -2066,7 +2066,7 @@ private struct ReaderScreen: View {
                     onExitCompleted: completeCatalogExitFromAnimator
                 ) {
                     catalogFullScreenOverlay
-                        .environmentObject(container)
+                        .appContainerEnvironment(container)
                         .environmentObject(authCoordinator)
                 }
             case .tutorial:
@@ -3677,7 +3677,7 @@ private struct ReaderScreen: View {
                 SourceSwitchAuthLauncher.openLogin(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onCompleted: {
                         if !viewModel.isLoadingSources,
@@ -3693,7 +3693,7 @@ private struct ReaderScreen: View {
                 SourceSwitchAuthLauncher.openOriginWebPage(
                     sourceID: sourceID,
                     preferredURL: preferredURL,
-                    container: container,
+                    dependencies: container.sourceSwitchAuthDependencies,
                     onMessage: { message in Task { await showToast(message) } },
                     onDisableSource: {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)

@@ -145,7 +145,7 @@ struct SourceDetailView: View {
         CompatibleNavigationRoot {
             makeDetailView(item: item)
         }
-        .environmentObject(container)
+        .appContainerEnvironment(container)
         .environmentObject(authCoordinator)
     }
 

@@ -115,6 +115,12 @@ private struct SourceLoginSheetLifetimeObserver: UIViewRepresentable {
 }
 #endif
 
+struct SourceAuthRecoveryDependencies {
+    let sourceRepository: SQLiteSourceRepository
+    let legadoAccessActionService: LegadoAccessActionService
+    let sourceAuthCoordinator: SourceAuthenticationCoordinator
+}
+
 /// 为详情页、视频、漫画、有声书等业务页提供统一的「登录后恢复」派发入口，避免各视图重复查询书源与鉴权协调器样板代码。
 @MainActor
 enum SourceAuthRecoveryLauncher {
@@ -124,7 +130,7 @@ enum SourceAuthRecoveryLauncher {
         kind: AuthResumeKind,
         bookID: String? = nil,
         chapterID: String? = nil,
-        container: DependencyContainer,
+        dependencies: SourceAuthRecoveryDependencies,
         onUnavailable: ((String) -> Void)? = nil,
         resume: @escaping @MainActor () async -> Bool
     ) {
@@ -134,20 +140,20 @@ enum SourceAuthRecoveryLauncher {
             return
         }
         Task { @MainActor in
-            var stored = try? await container.sourceRepository.fetchSource(alias: trimmedID)
+            var stored = try? await dependencies.sourceRepository.fetchSource(alias: trimmedID)
             if stored == nil {
-                stored = try? await container.sourceRepository.fetchSource(bookSourceUrl: trimmedID)
+                stored = try? await dependencies.sourceRepository.fetchSource(bookSourceUrl: trimmedID)
             }
             guard let stored else {
                 onUnavailable?("未找到该书源（\(trimmedID)），可能已被删除。")
                 return
             }
             let authSource = LegadoExecutionSourceFactory.makeForAuthentication(from: stored)
-            guard container.legadoAccessActionService.hasLoginEntry(for: authSource) || LegadoAccessActionService.manualSiteLoginRequest(for: authSource) != nil else {
+            guard dependencies.legadoAccessActionService.hasLoginEntry(for: authSource) || LegadoAccessActionService.manualSiteLoginRequest(for: authSource) != nil else {
                 onUnavailable?("该书源未配置登录入口，请检查书源设置或更换书源。")
                 return
             }
-            container.sourceAuthCoordinator.requestLoginAndResume(
+            dependencies.sourceAuthCoordinator.requestLoginAndResume(
                 source: stored,
                 reason: reason,
                 intent: AuthResumeIntent(
