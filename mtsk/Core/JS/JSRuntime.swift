@@ -200,7 +200,7 @@ struct JSTaskDeadline: Sendable {
     }
 }
 
-final class JSRuntime: @unchecked Sendable {
+final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
     private let environment: AppEnvironment
     private let cryptoBridge: CryptoBridge
     private let cookieManager: CookieManager
@@ -366,6 +366,15 @@ final class JSRuntime: @unchecked Sendable {
     private let urlNormalizer = URLNormalizer()
     private var reusableContextPool: [PooledContext] = []
     private let maxReusableContextPoolSize = 2
+    private var reusableContextCreationCount = 0
+
+    var reusableContextPoolCount: Int {
+        locked { reusableContextPool.count }
+    }
+
+    var reusableContextMissCount: Int {
+        locked { reusableContextCreationCount }
+    }
     private var jsLibRealms: [String: JSLibRealm] = [:]
     private var jsLibRealmAccessClock = 0
     private let maxJSLibContextPoolSize = 8
@@ -509,8 +518,10 @@ final class JSRuntime: @unchecked Sendable {
         let wrapperFactories = CompiledWrapperFactories()
         let jsLibStringValue = JSLibStringValueCache()
         let context: JSContext
-        let baselineKeys: Set<String>
-        let baselineKeyLiteral: String
+        /// Precompiled cleanup closure for `reusableContextPool` (`nil` for persistent `JSLibRealm`).
+        /// Removes non-baseline globals and restores overwritten baseline bindings (`java`, `cache`,
+        /// `__queryTTFObject`); returns `false` if a script left an unremovable or irrestorable mutation.
+        let cleanupFunction: CachedJSValue?
     }
 
     /// Persistent context and serialization belong to one jsLib identity.
@@ -716,9 +727,11 @@ final class JSRuntime: @unchecked Sendable {
         self.httpBridgeHandler = httpBridgeHandler
         self.lowLevelHTTPBridgeHandler = lowLevelHTTPBridgeHandler
         self.logHandler = logHandler
+        MemoryPressureCoordinator.shared.register(self)
     }
 
     deinit {
+        MemoryPressureCoordinator.shared.unregister(self)
         nativeRedirectingHTTPSession?.finishTasksAndInvalidate()
         nativeNonRedirectingHTTPSession?.finishTasksAndInvalidate()
     }
@@ -1419,14 +1432,63 @@ final class JSRuntime: @unchecked Sendable {
         context.setObject(nativeJavaGetResponse, forKeyedSubscript: "_nativeJavaGetResponse" as NSString)
     }
 
-    private func makePooledContext() -> PooledContext? {
+    private static let pooledContextCleanupFactoryScript = """
+    (function(g) {
+        var preserved = Object.create(null);
+        var baselineValues = Object.create(null);
+        var baselineKeys = Object.getOwnPropertyNames(g);
+        for (var i = 0; i < baselineKeys.length; i++) {
+            var k = baselineKeys[i];
+            preserved[k] = true;
+            try { baselineValues[k] = g[k]; } catch (_) {}
+        }
+        return function() {
+            var clean = true;
+            var keys = Object.getOwnPropertyNames(g);
+            for (var j = 0; j < keys.length; j++) {
+                var key = keys[j];
+                if (!preserved[key]) {
+                    try {
+                        if (!delete g[key]) { clean = false; }
+                    } catch (_) { clean = false; }
+                }
+            }
+            if (typeof Object.getOwnPropertySymbols === "function") {
+                var symbols = Object.getOwnPropertySymbols(g);
+                for (var s = 0; s < symbols.length; s++) {
+                    try {
+                        if (!delete g[symbols[s]]) { clean = false; }
+                    } catch (_) { clean = false; }
+                }
+            }
+            for (var m = 0; m < baselineKeys.length; m++) {
+                var bk = baselineKeys[m];
+                try {
+                    if (!Object.is(g[bk], baselineValues[bk])) {
+                        g[bk] = baselineValues[bk];
+                        if (!Object.is(g[bk], baselineValues[bk])) { clean = false; }
+                    }
+                } catch (_) { clean = false; }
+            }
+            return clean;
+        };
+    })(this)
+    """
+
+    private func makePooledContext(includeCleanup: Bool) -> PooledContext? {
         guard let context = try? makeContext() else { return nil }
-        let baselineKeys = globalKeySet(in: context)
-        guard !baselineKeys.isEmpty else { return nil }
+        guard includeCleanup else {
+            return PooledContext(context: context, cleanupFunction: nil)
+        }
+        guard let cleanup = context.evaluateScript(Self.pooledContextCleanupFactoryScript),
+              context.exception == nil,
+              !cleanup.isUndefined,
+              !cleanup.isNull else {
+            return nil
+        }
         return PooledContext(
             context: context,
-            baselineKeys: baselineKeys,
-            baselineKeyLiteral: javaScriptStringArrayLiteral(Array(baselineKeys))
+            cleanupFunction: CachedJSValue(cleanup)
         )
     }
 
@@ -1437,7 +1499,7 @@ final class JSRuntime: @unchecked Sendable {
 
     /// 只找第一个非空白字符就返回。以前用 `trimmingCharacters(...).isEmpty`，对几十 KB 的 jsLib
     /// 每次执行都要整份裁剪一遍（86KB 约 1.5ms），目录一章要执行二十多次脚本，几千章就是两分钟。
-    private static func isBlank(_ text: String) -> Bool {
+    static func isBlank(_ text: String) -> Bool {
         for scalar in text.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
             return false
         }
@@ -1580,7 +1642,7 @@ final class JSRuntime: @unchecked Sendable {
         }
 
         if realm.pooledContext == nil {
-            realm.pooledContext = makePooledContext()
+            realm.pooledContext = makePooledContext(includeCleanup: false)
         }
         guard let pooled = realm.pooledContext else {
             realm.lock.unlock()
@@ -1652,69 +1714,38 @@ final class JSRuntime: @unchecked Sendable {
     }
 
     private func acquireReusableContext() -> PooledContext? {
-        locked {
-            reusableContextPool.popLast()
-        } ?? makePooledContext()
+        if let pooled = locked({ reusableContextPool.popLast() }) {
+            return pooled
+        }
+        guard let created = makePooledContext(includeCleanup: true) else { return nil }
+        locked { reusableContextCreationCount &+= 1 }
+        return created
     }
 
     private func releaseReusableContext(_ pooledContext: PooledContext, reusable: Bool) {
-        guard reusable else { return }
+        guard reusable, let cleanupFunction = pooledContext.cleanupFunction else { return }
         let context = pooledContext.context
-        guard !pooledContext.baselineKeys.isEmpty else { return }
         context.exceptionHandler = nil
-        cleanupReusableContext(context, baselineKeyLiteral: pooledContext.baselineKeyLiteral)
         context.exception = nil
+        let cleanupResult = cleanupFunction.value.call(withArguments: [])
+        let isClean = context.exception == nil && cleanupResult?.toBool() == true
+        context.exception = nil
+        guard isClean else { return }
         locked {
             guard reusableContextPool.count < maxReusableContextPoolSize else { return }
             reusableContextPool.append(pooledContext)
         }
     }
 
-    private func cleanupReusableContext(_ context: JSContext, baselineKeyLiteral: String) {
-        context.evaluateScript(
-            """
-            (function(preservedKeys) {
-                var preserved = Object.create(null);
-                for (var i = 0; i < preservedKeys.length; i++) {
-                    preserved[preservedKeys[i]] = true;
-                }
-                var keys = Object.getOwnPropertyNames(this);
-                for (var j = 0; j < keys.length; j++) {
-                    var key = keys[j];
-                    if (!preserved[key]) {
-                        try { delete this[key]; } catch (_) {}
-                    }
-                }
-                delete this.config;
-                delete this.params;
-                delete this.result;
-                delete this.src;
-                delete this.book;
-                delete this.chapter;
-                delete this.baseUrl;
-            }).call(this, \(baselineKeyLiteral));
-            """
-        )
-    }
-
-    private func globalKeySet(in context: JSContext) -> Set<String> {
-        guard let value = context.evaluateScript("Object.getOwnPropertyNames(this)"),
-              let array = value.toArray() else {
-            return []
+    /// 内存告警时仅清空闲置池化上下文；交给后台释放队列避免主线程在 JSLock 上阻塞。
+    func releaseCachesUnderPressure() {
+        let evicted = locked { () -> [PooledContext] in
+            let snapshot = reusableContextPool
+            reusableContextPool.removeAll()
+            return snapshot
         }
-        return Set(array.compactMap { item in
-            if let string = item as? String { return string }
-            return String(describing: item)
-        })
-    }
-
-    private func javaScriptStringArrayLiteral(_ values: [String]) -> String {
-        guard JSONSerialization.isValidJSONObject(values),
-              let data = try? JSONSerialization.data(withJSONObject: values, options: []),
-              let string = String(data: data, encoding: .utf8) else {
-            return "[]"
-        }
-        return string
+        guard !evicted.isEmpty else { return }
+        CachedJSValue.releaseQueue.async { withExtendedLifetime(evicted) {} }
     }
 
     private func evaluateSynchronously(
@@ -1731,7 +1762,10 @@ final class JSRuntime: @unchecked Sendable {
         let jsLibContext = try (useSharedJSLibRealm
             ? acquireJSLibContext(config: config, deadline: deadline, diagnosticTaskId: diagnosticTaskId)
             : nil)
-        let canReuseContext = hooks == nil && jsLibContext == nil && shouldReuseContext(config: config)
+        // Evaluation hooks are dispatched dynamically per JSContext stack and
+        // popped in defer; pooled contexts reset all non-baseline globals and
+        // restore overwritten baseline bindings (`java`, `cache`) before reuse.
+        let canReuseContext = jsLibContext == nil && shouldReuseContext(config: config)
         let pooledContext = canReuseContext ? acquireReusableContext() : nil
         let context: JSContext
         if let jsLibContext {
@@ -1801,7 +1835,7 @@ final class JSRuntime: @unchecked Sendable {
         let bridgedArrayNormalization = """
         if (Array.prototype.toArray === undefined) { try { Object.defineProperty(Array.prototype, "toArray", { value: function() { return this.slice(); }, enumerable: false, configurable: true, writable: true }); } catch (_) {} }
         """
-        let factoryCache = jsLibContext?.pooledContext.wrapperFactories.values
+        let factoryCache = (jsLibContext?.pooledContext ?? pooledContext)?.wrapperFactories.values
         let factoryKey = ScriptCacheKey(script)
 
         try Task.checkCancellation()
@@ -1858,7 +1892,7 @@ final class JSRuntime: @unchecked Sendable {
             throw err
         }
         let output = convert(jsValue)
-        shouldReturnContextToPool = jsLibContext != nil || hooks == nil
+        shouldReturnContextToPool = jsLibContext != nil || pooledContext != nil
         return output
     }
 

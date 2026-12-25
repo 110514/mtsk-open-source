@@ -272,7 +272,7 @@ struct DiscoverCollections<TrailingActions: View>: View {
         let hero = heroEntry
         if let hero {
             heroCarousel(hero)
-                .task(id: "\(scope)#\(hero.id)") { await store.load(hero, using: viewModel) }
+                .task(id: "\(scope)#\(hero.id)") { await store.load(hero, using: viewModel, priority: .interactive) }
         }
         ForEach(allEntries.filter { $0.id != hero?.id }) { entry in
             featuredRow(entry)

@@ -2437,6 +2437,7 @@ final class ReaderStore: ObservableObject {
         debouncedProgressSaveTask = nil
         catalogSyncTask?.cancel()
         catalogSyncTask = nil
+        Task { await fetchChapterListUseCase.pauseCatalogSessions() }
         cancelReaderLoads()
     }
 

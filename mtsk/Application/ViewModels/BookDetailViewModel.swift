@@ -1406,6 +1406,7 @@ final class BookDetailViewModel: ObservableObject {
         guard supportsTextReader || supportsAudioPlayer || supportsComicReader else {
             chapterListPrefetchTask?.cancel()
             chapterListPrefetchTask = nil
+            chapterListViewModel?.cancelInFlightLoad()
             chapterListViewModel = nil
             chapterListViewModelKey = nil
             return
@@ -1413,6 +1414,9 @@ final class BookDetailViewModel: ObservableObject {
         let key = chapterListKey(for: detail)
         guard chapterListViewModelKey != key else { return }
         chapterListViewModelKey = key
+        chapterListPrefetchTask?.cancel()
+        chapterListPrefetchTask = nil
+        chapterListViewModel?.cancelInFlightLoad()
         let resolvedIsPersisted = isPersistedBookshelfEntry ?? isInBookshelf
         let preparedViewModel = ChapterListViewModel(
             detail: detail,

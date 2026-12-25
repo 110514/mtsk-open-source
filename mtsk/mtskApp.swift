@@ -213,6 +213,7 @@ struct mtskApp: App {
                     container.stopLANReadingIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    Task { await container.fetchChapterListUseCase.pauseCatalogSessions() }
                     CloudKitReadingSyncEngine.shared.setForeground(false)
                     Self.flushReadingSyncIfNeeded()
                     let cookieManager = container.cookieManager

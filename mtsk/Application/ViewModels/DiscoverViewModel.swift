@@ -81,6 +81,7 @@ final class DiscoverViewModel: ObservableObject {
     private var entryActionOverrides: [String: NormalizedSourceAction] = [:]
     private var activeRequestKey: DiscoverBookWorldRequestKey?
     private var bookWorldCache = DiscoverBookWorldCache()
+    private let inFlightBookWorldRequests = SharedAsyncRequestStore<FetchSourceBookWorldOutput>()
     private var allEntries: [DiscoverFilterEntry] = []
     private var sourceActionEntries: [String: [DiscoverFilterEntry]] = [:]
     private var resolvedMenuSourceAlias: String?
@@ -1093,16 +1094,17 @@ final class DiscoverViewModel: ObservableObject {
         do {
             activeBookWorldTask?.cancel()
             let cacheGeneration = bookWorldCache.generation
+            let actionOverride = entryActionOverrides[entry.id]
             let task = Task {
-                try await fetchSourceBookWorldUseCase.execute(
+                try await self.executeCoalescedBookWorld(
+                    requestKey: requestKey,
                     sourceAlias: source.alias,
-                    category: entry.actionKey,
-                    filterKey: entry.filterKey,
-                    filterValue: entry.filterValue,
-                    extraFilters: entry.additionalFilters,
-                    preferredGroup: entry.group,
-                    actionOverride: entryActionOverrides[entry.id],
-                    allowAutoFallback: allowAutoFallback
+                    entry: entry,
+                    actionOverride: actionOverride,
+                    pageIndex: 1,
+                    allowAutoFallback: allowAutoFallback,
+                    priority: .interactive,
+                    cacheGeneration: cacheGeneration
                 )
             }
             activeBookWorldTask = task
@@ -1253,17 +1255,17 @@ final class DiscoverViewModel: ObservableObject {
         do {
             activeBookWorldTask?.cancel()
             let cacheGeneration = bookWorldCache.generation
+            let actionOverride = sourceResolution?.fallbackApplied == true ? nil : entryActionOverrides[entry.id]
             let task = Task {
-                try await fetchSourceBookWorldUseCase.execute(
+                try await self.executeCoalescedBookWorld(
+                    requestKey: requestKey,
                     sourceAlias: requestSourceAlias,
-                    category: entry.actionKey,
-                    filterKey: entry.filterKey,
-                    filterValue: entry.filterValue,
-                    extraFilters: entry.additionalFilters,
-                    preferredGroup: entry.group,
-                    actionOverride: sourceResolution?.fallbackApplied == true ? nil : entryActionOverrides[entry.id],
+                    entry: entry,
+                    actionOverride: actionOverride,
                     pageIndex: nextPage,
-                    allowAutoFallback: false
+                    allowAutoFallback: false,
+                    priority: .interactive,
+                    cacheGeneration: cacheGeneration
                 )
             }
             activeBookWorldTask = task
@@ -1303,22 +1305,49 @@ final class DiscoverViewModel: ObservableObject {
             output = cached
         } else {
             let cacheGeneration = bookWorldCache.generation
-            output = try await fetchSourceBookWorldUseCase.execute(
+            output = try await executeCoalescedBookWorld(
+                requestKey: requestKey,
                 sourceAlias: source.alias,
-                category: entry.actionKey,
-                filterKey: entry.filterKey,
-                filterValue: entry.filterValue,
-                extraFilters: entry.additionalFilters,
-                preferredGroup: entry.group,
+                entry: entry,
                 actionOverride: entryActionOverrides[entry.id],
                 pageIndex: pageIndex,
                 allowAutoFallback: false,
-                priority: priority
+                priority: priority,
+                cacheGeneration: cacheGeneration
             )
             bookWorldCache.store(output, for: requestKey, ifGeneration: cacheGeneration)
         }
         try Task.checkCancellation()
         return DiscoverEntryPage(items: output.items, canLoadMore: canLoadMore(after: output))
+    }
+
+    private func executeCoalescedBookWorld(
+        requestKey: DiscoverBookWorldRequestKey,
+        sourceAlias: String,
+        entry: DiscoverFilterEntry,
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int,
+        allowAutoFallback: Bool,
+        priority: BookWorldRequestPriority,
+        cacheGeneration: Int
+    ) async throws -> FetchSourceBookWorldOutput {
+        let coalesceKey = "\(cacheGeneration)|\(requestKey.listIdentity)|page=\(requestKey.pageIndex)|fallback=\(allowAutoFallback ? 1 : 0)|override=\(actionOverride != nil ? 1 : 0)"
+        let useCase = fetchSourceBookWorldUseCase
+        let sharedRequests = inFlightBookWorldRequests
+        return try await sharedRequests.value(for: coalesceKey) {
+            try await useCase.execute(
+                sourceAlias: sourceAlias,
+                category: entry.actionKey,
+                filterKey: entry.filterKey,
+                filterValue: entry.filterValue,
+                extraFilters: entry.additionalFilters,
+                preferredGroup: entry.group,
+                actionOverride: actionOverride,
+                pageIndex: pageIndex,
+                allowAutoFallback: allowAutoFallback,
+                priority: priority
+            )
+        }
     }
 
     var sourceHintText: String? {
