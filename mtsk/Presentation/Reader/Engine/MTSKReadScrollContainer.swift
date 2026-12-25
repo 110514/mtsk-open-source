@@ -52,6 +52,7 @@ public final class MTSKReadScrollCell: UITableViewCell {
 
     public override func prepareForReuse() {
         super.prepareForReuse()
+        textView.stopInlineMedia()
         textView.selectedRange = nil
         textView.speakingRange = nil
         textView.annotations = []
@@ -121,6 +122,7 @@ public extension MTSKReadScrollContainerDelegate {
 public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     public weak var scrollDelegate: MTSKReadScrollContainerDelegate?
     var onInlineAction: ((String, String, String, String) -> Void)?
+    var inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     var annotationProvider: ((_ chapter: ChapterSlice, _ slice: MTSKTextSlice) -> [ReaderTextAnnotationItem])?
     var selectionMagnifierBackgroundColor: UIColor = .systemBackground
 
@@ -1163,6 +1165,9 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
         let action: (String) -> Void = { [weak self] script in self?.onInlineAction?(script, chapter.sourceID, chapter.chapterURL, chapter.chapterTitle) }
         cell.textView.onInlineAction = action
+        cell.textView.inlineMediaViewFactory = { [weak self] attachment, frame in
+            self?.inlineMediaViewFactory?(attachment, frame, chapter.chapterURL)
+        }
         cell.titleMediaButton.onAction = action
         cell.titleMediaButton.media = indexPath.row == 0 ? ReaderInlineMedia.titleAttachment(chapter.titleMediaSource) : nil
         let slice = chapter.slices[indexPath.row]
@@ -1239,6 +1244,10 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             return probed
         }
         return tableView.indexPathsForVisibleRows?.sorted().first
+    }
+
+    public func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        (cell as? MTSKReadScrollCell)?.textView.stopInlineMedia()
     }
 
     // 边界检测触发无缝前后章加载与页码进度同步
