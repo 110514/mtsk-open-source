@@ -1271,7 +1271,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     public func tableView(_ tableView: UITableView, prefetchRowsAt indexPaths: [IndexPath]) {
         let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
         guard width > 1 else { return }
-        var items: [(NSAttributedString, CGSize)] = []
+        var items: [MTSKTextFramePrewarmItem] = []
         items.reserveCapacity(indexPaths.count)
         for path in indexPaths {
             guard chapters.indices.contains(path.section),
@@ -1281,13 +1281,13 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             guard height > 1 else { continue }
             let attributed = chapters[path.section].slices[path.row].attributedString
             let size = CGSize(width: width, height: height)
-            guard !MTSKTextReadTV.isFrameCached(for: attributed, size: size) else { continue }
-            items.append((attributed, size))
+            guard !MTSKReaderTextFrameCache.isCached(for: attributed, size: size) else { continue }
+            items.append(MTSKTextFramePrewarmItem(attributedString: attributed, size: size))
         }
         guard !items.isEmpty else { return }
         framePrewarmQueue.async {
-            for (attributed, size) in items {
-                MTSKTextReadTV.prewarmFrame(for: attributed, size: size)
+            for item in items {
+                MTSKReaderTextFrameCache.prewarm(for: item.attributedString, size: item.size)
             }
         }
     }

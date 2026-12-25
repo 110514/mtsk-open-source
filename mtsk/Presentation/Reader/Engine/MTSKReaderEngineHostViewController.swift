@@ -582,9 +582,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         scrollContainer?.isActivelyScrolling ?? false
     }
 
-    private struct InFlightScrollSliceTask {
+    private struct InFlightScrollSliceTask: Sendable {
+        let token: UUID
         let cacheKey: String
-        let layout: PageLayoutKey
         let task: Task<Void, Never>
     }
 
@@ -874,6 +874,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
     private func rebuildContainers() {
         cancelScrollAdjacentSlicing()
+        MTSKReaderTextFrameCache.removeAll()
         let anchor = currentVisibleSourceUTF16Range?.location
         // 移除现存子容器
         if let page = pageContainer {
@@ -1167,6 +1168,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
         guard changed else { return }
         cancelScrollAdjacentSlicing()
+        MTSKReaderTextFrameCache.removeAll()
 
         // Capture the old layout before changing title metrics or reloading cells.
         // A character offset alone cannot distinguish the heading from body line 1.
@@ -1435,50 +1437,6 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         )
     }
 
-    private struct ScrollSliceJob: Sendable {
-        let text: String
-        let contentRevision: String
-        let mediaHTML: String
-        let contentTitle: String
-        let chapterTitle: String
-        let chapterIndex: Int
-        let chapterID: String
-        let chapterURL: String
-        let sourceID: String
-    }
-
-    private static func makeChapterSlice(
-        job: ScrollSliceJob,
-        tvSize: CGSize,
-        config: MTSKReaderTypesettingConfig
-    ) -> MTSKReadScrollContainer.ChapterSlice? {
-        let attrString = MTSKReaderTypesettingPipeline.makeAttributedString(
-            from: job.text,
-            html: job.mediaHTML,
-            columnSize: tvSize,
-            config: config
-        )
-        let (slices, heights) = MTSKReaderTypesettingPipeline.slicePages(
-            attrString,
-            in: tvSize,
-            firstPageReserved: 0,
-            firstPageColumnCount: 1,
-            config: config
-        )
-        guard !slices.isEmpty else { return nil }
-        return MTSKReadScrollContainer.ChapterSlice(
-            chapterIndex: job.chapterIndex,
-            chapterID: job.chapterID,
-            chapterTitle: ReaderInlineMedia.displayTitle(contentTitle: job.contentTitle, chapterTitle: job.chapterTitle),
-            slices: slices,
-            heights: heights,
-            sourceID: job.sourceID,
-            chapterURL: job.chapterURL,
-            titleMediaSource: job.contentTitle,
-            contentRevision: job.contentRevision
-        )
-    }
-
     private func syncScrollContainerNeighbors() {
         guard let scrollContainer,
               let activeSlice = scrollContainer.chapters.first(where: { $0.chapterIndex == currentChapterIndex }) else { return }
@@ -1518,6 +1476,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         let layout = pageLayoutKey(for: containerSize)
         if adjacentLayoutKey != layout {
             cancelScrollAdjacentSlicing()
+            MTSKReaderTextFrameCache.removeAll()
             adjacentChapterPageModels.removeAll()
             adjacentChapterSlices.removeAll()
             adjacentChapterRevisions.removeAll()
@@ -1532,10 +1491,8 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
                 return
             }
             for index in Array(scrollAdjacentSliceTasks.keys) {
-                guard let entry = scrollAdjacentSliceTasks[index],
-                      abs(index - currentChapterIndex) > 1 || index == currentChapterIndex || entry.layout != layout else { continue }
-                entry.task.cancel()
-                scrollAdjacentSliceTasks.removeValue(forKey: index)
+                guard abs(index - currentChapterIndex) > 1 || index == currentChapterIndex else { continue }
+                scrollAdjacentSliceTasks.removeValue(forKey: index)?.task.cancel()
             }
             var candidatesByIndex: [Int: ReaderAdjacentChapterPageCandidate] = [:]
             for candidate in adjacentCandidates where abs(candidate.chapterIndex - currentChapterIndex) <= 1 && candidate.chapterIndex != currentChapterIndex {
@@ -1578,45 +1535,59 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
                 }
                 let sliceCacheKey = "\(candidateID)|\(candidate.sourceID)|\(candidate.contentRevision)|\(candidateTitle)|\(candidate.contentTitle)"
                 if let inFlight = scrollAdjacentSliceTasks[chapterIndex],
-                   inFlight.cacheKey == sliceCacheKey,
-                   inFlight.layout == layout {
+                   inFlight.cacheKey == sliceCacheKey {
                     continue
                 }
                 scrollAdjacentSliceTasks.removeValue(forKey: chapterIndex)?.task.cancel()
-                let job = ScrollSliceJob(
-                    text: (candidate.nativeDisplayText ?? candidate.displayContent),
-                    contentRevision: candidate.contentRevision,
-                    mediaHTML: candidate.cleanContent,
-                    contentTitle: candidate.contentTitle,
-                    chapterTitle: candidate.chapter.title,
-                    chapterIndex: chapterIndex,
-                    chapterID: candidateID,
-                    chapterURL: candidate.finalURL ?? candidate.chapter.url,
-                    sourceID: candidate.sourceID
-                )
+                let token = UUID()
+                let text = candidate.nativeDisplayText ?? candidate.displayContent
+                let contentRevision = candidate.contentRevision
+                let mediaHTML = candidate.cleanContent
+                let contentTitle = candidate.contentTitle
+                let chapterTitle = candidate.chapter.title
+                let chapterID = candidateID
+                let chapterURL = candidate.finalURL ?? candidate.chapter.url
+                let sourceID = candidate.sourceID
                 let task = Task.detached(priority: .userInitiated) { [weak self] in
-                    let slice = Self.makeChapterSlice(job: job, tvSize: tvSize, config: config)
+                    let result = MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                        text: text,
+                        mediaHTML: mediaHTML,
+                        contentTitle: contentTitle,
+                        chapterTitle: chapterTitle,
+                        columnSize: tvSize,
+                        config: config,
+                        shouldCancel: { Task.isCancelled }
+                    )
                     guard !Task.isCancelled else { return }
                     await MainActor.run { [weak self] in
                         guard let self,
                               !Task.isCancelled,
                               self.turnPageType == 3,
-                              self.adjacentLayoutKey == layout,
-                              self.scrollAdjacentSliceTasks[job.chapterIndex]?.cacheKey == sliceCacheKey else { return }
-                        self.scrollAdjacentSliceTasks.removeValue(forKey: job.chapterIndex)
-                        if let slice, abs(job.chapterIndex - self.currentChapterIndex) <= 1, job.chapterIndex != self.currentChapterIndex {
-                            self.adjacentChapterSlices[job.chapterIndex] = slice
-                            self.adjacentChapterRevisions[job.chapterIndex] = job.contentRevision
+                              self.scrollAdjacentSliceTasks[chapterIndex]?.token == token else { return }
+                        self.scrollAdjacentSliceTasks.removeValue(forKey: chapterIndex)
+                        if let result, abs(chapterIndex - self.currentChapterIndex) <= 1, chapterIndex != self.currentChapterIndex {
+                            self.adjacentChapterSlices[chapterIndex] = MTSKReadScrollContainer.ChapterSlice(
+                                chapterIndex: chapterIndex,
+                                chapterID: chapterID,
+                                chapterTitle: result.displayTitle,
+                                slices: result.slices,
+                                heights: result.heights,
+                                sourceID: sourceID,
+                                chapterURL: chapterURL,
+                                titleMediaSource: contentTitle,
+                                contentRevision: contentRevision
+                            )
+                            self.adjacentChapterRevisions[chapterIndex] = contentRevision
                         } else {
-                            self.adjacentChapterSlices.removeValue(forKey: job.chapterIndex)
-                            self.adjacentChapterRevisions.removeValue(forKey: job.chapterIndex)
+                            self.adjacentChapterSlices.removeValue(forKey: chapterIndex)
+                            self.adjacentChapterRevisions.removeValue(forKey: chapterIndex)
                         }
                         self.syncScrollContainerNeighbors()
                     }
                 }
                 scrollAdjacentSliceTasks[chapterIndex] = InFlightScrollSliceTask(
+                    token: token,
                     cacheKey: sliceCacheKey,
-                    layout: layout,
                     task: task
                 )
             }
@@ -1936,6 +1907,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     }
 
     func detachAutoRead() {
+        cancelScrollAdjacentSlicing()
         scrollContainer?.stopAutoRead()
         let session = autoReadNavigation?.session
         autoReadNavigation = nil

@@ -156,23 +156,86 @@ final class ReaderScrollModeTests: XCTestCase {
         )
     }
 
-    func testTextViewFrameCachePrewarmAndAsyncDrawing() {
-        let attr = NSAttributedString(
-            string: "这是一段用于测试 CoreText 帧缓存预热与异步图层光栅化的连续滚动正文内容。",
+    func testBackgroundFramePrewarmAndFontLayoutInvalidation() async {
+        MTSKReaderTextFrameCache.removeAll()
+
+        let attr20 = NSAttributedString(
+            string: "这是一段用于测试非主执行域 CoreText 帧缓存预热、异步光栅化与字体布局失效的正文内容。",
             attributes: [.font: UIFont.systemFont(ofSize: 20)]
         )
-        let size = CGSize(width: 350, height: 120)
+        let attr24 = NSAttributedString(
+            string: attr20.string,
+            attributes: [.font: UIFont.systemFont(ofSize: 24)]
+        )
+        let sizeA = CGSize(width: 350, height: 120)
+        let sizeB = CGSize(width: 280, height: 120)
 
-        MTSKTextReadTV.prewarmFrame(for: attr, size: size)
-        XCTAssertTrue(MTSKTextReadTV.isFrameCached(for: attr, size: size))
+        let queue = DispatchQueue(label: "com.mantou.mtsk.tests.framePrewarm")
+        let prewarmResult: (offMain: Bool, didBuild: Bool) = await withCheckedContinuation { continuation in
+            queue.async {
+                let didBuild = MTSKReaderTextFrameCache.prewarm(for: attr20, size: sizeA)
+                continuation.resume(returning: (!Thread.isMainThread, didBuild))
+            }
+        }
+        XCTAssertTrue(prewarmResult.offMain)
+        XCTAssertTrue(prewarmResult.didBuild)
+        XCTAssertTrue(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeA))
 
-        let textView = MTSKTextReadTV(frame: CGRect(origin: .zero, size: size))
+        let cached = MTSKReaderTextFrameCache.frame(for: attr20, size: sizeA)
+        let textView = MTSKTextReadTV(frame: CGRect(origin: .zero, size: sizeA))
         XCTAssertTrue(textView.layer.drawsAsynchronously)
-        textView.attributedString = attr
-        XCTAssertNotNil(textView.frameRef)
+        textView.attributedString = attr20
+        XCTAssertTrue(textView.frameRef === cached.frame)
         XCTAssertNotNil(textView.laidOutLines)
         // Second layout pass with identical bounds must not rebuild frameRef.
         XCTAssertFalse(textView.updateFrameRef())
+
+        // Layout width change must miss cache and build a distinct CTFrame.
+        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeB))
+        XCTAssertFalse(MTSKReaderTextFrameCache.frame(for: attr20, size: sizeB).frame === cached.frame)
+
+        // Font change must miss cache and build a distinct CTFrame.
+        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr24, size: sizeA))
+        XCTAssertFalse(MTSKReaderTextFrameCache.frame(for: attr24, size: sizeA).frame === cached.frame)
+
+        // Explicit invalidation on typography/layout reset clears cached entries.
+        MTSKReaderTextFrameCache.removeAll()
+        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeA))
+    }
+
+    func testBackgroundScrollChapterSlicingRunsOffMainThreadAndRespectsCancellation() async throws {
+        let body = Array(repeating: "暮色沿着青石长街缓缓漫开，檐下灯笼逐一亮起，暖黄的光晕落在微湿的石板路上。", count: 24)
+            .joined(separator: "\n\n")
+        let config = MTSKReaderTypesettingConfig(
+            turnPageType: 3,
+            viewportBounds: CGRect(x: 0, y: 0, width: 390, height: 844)
+        )
+        let columnSize = CGSize(width: 350, height: 700)
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            let offMain = !Thread.isMainThread
+            let sliced = MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                text: body,
+                chapterTitle: "第一章 后台切片",
+                columnSize: columnSize,
+                config: config,
+                shouldCancel: { false }
+            )
+            let cancelled = MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                text: body,
+                chapterTitle: "第一章 后台切片",
+                columnSize: columnSize,
+                config: config,
+                shouldCancel: { true }
+            )
+            return (offMain: offMain, sliced: sliced, cancelled: cancelled)
+        }.value
+
+        XCTAssertTrue(outcome.offMain)
+        XCTAssertNil(outcome.cancelled)
+        let result = try XCTUnwrap(outcome.sliced)
+        XCTAssertFalse(result.slices.isEmpty)
+        XCTAssertEqual(result.slices.count, result.heights.count)
     }
 }
 #endif
