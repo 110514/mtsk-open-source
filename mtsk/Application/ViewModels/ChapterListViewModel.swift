@@ -762,7 +762,8 @@ final class ChapterListViewModel: ObservableObject {
             fetchChapterContentUseCase: fetchChapterContentUseCase,
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
-            isPersistedBookshelfEntry: isPersistedBookshelfEntry
+            isPersistedBookshelfEntry: isPersistedBookshelfEntry,
+            diagnosticLogger: appLogger
         )
     }
 
