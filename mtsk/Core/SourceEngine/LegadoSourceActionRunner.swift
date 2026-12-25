@@ -113,7 +113,17 @@ enum LegadoContentPostProcessor {
         return output
     }
 
-    static func accessWallKind(in text: String) -> LegadoAccessWallKind? {
+    /// 长正文不能只凭「登录后 / 付费章节」等词判墙：剧情叙述里也会出现。
+    /// 低于此长度仍按原规则拦截；达到后只认独立成句的祈使提示
+    /// （如长预览尾部的「请登录后继续阅读」），判墙后由调用方抛错保留
+    /// 登录/购买入口，且该预览不会作为完整章节缓存。
+    static let accessWallLongContentThreshold = 500
+
+    static func accessWallKind(in text: String, readableContent: String? = nil) -> LegadoAccessWallKind? {
+        if let readableContent,
+           readableCharacterCount(in: readableContent) >= accessWallLongContentThreshold {
+            return longContentAccessWallKind(in: readableContent)
+        }
         let compact = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
@@ -144,6 +154,88 @@ enum LegadoContentPostProcessor {
             return .payment
         }
         return nil
+    }
+
+    /// 长正文里区分叙述词与真实提示：只看独立成段/成句的短句，
+    /// 且须带祈使或条件语义（请/需要/才能/继续阅读等）。
+    /// 「下次登录后存活」这类叙述句不命中；预览尾部的
+    /// 「请登录后继续阅读」「请购买本章后继续阅读」命中。
+    private static func longContentAccessWallKind(in readableContent: String) -> LegadoAccessWallKind? {
+        let segments = promptSegments(in: readableContent)
+        let loginPatterns = [
+            "请登录",
+            "需要登录",
+            "登录后才能",
+            "登录后可继续",
+            "登录后继续",
+            "登录后阅读",
+            "登录后查看",
+            "登录后解锁",
+            "loginrequired",
+            "pleaselogin",
+            "signinrequired",
+            "signintocontinue",
+            "signintoread"
+        ]
+        if segments.contains(where: { segment in
+            loginPatterns.contains(where: { segment.contains($0) })
+        }) {
+            return .login
+        }
+        let payPatterns = [
+            "请购买",
+            "购买本章后",
+            "购买后继续",
+            "购买后阅读",
+            "请订阅",
+            "订阅本章后",
+            "订阅后继续",
+            "订阅后阅读",
+            "付费章节请",
+            "vip章节请",
+            "请付费",
+            "pleasesubscribe",
+            "subscribetocontinue",
+            "subscribetoread"
+        ]
+        if segments.contains(where: { segment in
+            payPatterns.contains(where: { segment.contains($0) })
+        }) {
+            return .payment
+        }
+        return nil
+    }
+
+    /// 把可读正文切成段落/句子并压成无空白小写，只保留短句：
+    /// 真实提示是独立短句，叙述长句里偶然带词不参与判定。
+    private static func promptSegments(in readableContent: String) -> [String] {
+        let withBreaks = readableContent
+            .replacingOccurrences(
+                of: "(?i)<br[^>]*>|</p>|</div>",
+                with: "\n",
+                options: .regularExpression
+            )
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        return withBreaks
+            .components(separatedBy: CharacterSet(charactersIn: "\n。！？!?；;"))
+            .map {
+                $0.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+                    .lowercased()
+            }
+            .filter { !$0.isEmpty && $0.count <= 120 }
+    }
+
+    /// 只数读者能看到的字：去掉标签（含图片 data URI 等属性）和空白，
+    /// 避免评论卡的 SVG 数据把短墙面撑成长正文。
+    static func readableCharacterCount(in text: String) -> Int {
+        let withoutTags = text.replacingOccurrences(
+            of: "<[^>]+>",
+            with: "",
+            options: .regularExpression
+        )
+        return withoutTags
+            .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+            .count
     }
 
     private static func replacementEntity(for token: String) -> String? {
@@ -1995,7 +2087,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         requestBuilder: LegadoRequestBuilder
     ) async -> ReaderError? {
         let combined = "\(cleanContent)\n\(rawContent)"
-        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined) else {
+        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined, readableContent: cleanContent) else {
             return nil
         }
         let actionBaseURL = finalURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? finalURL! : inputURL

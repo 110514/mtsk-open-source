@@ -199,6 +199,19 @@ struct LocalEPUBResumePosition {
 /// transient iCloud provider URL or an absolute app-container UUID.
 enum LocalBookFiles {
     static let txtChapterStorageName = "chapters.bin"
+    private static let storedPathAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "%#?"))
+    private static let storedFragmentAllowed = CharacterSet.urlFragmentAllowed.subtracting(CharacterSet(charactersIn: "%#"))
+    private static let externalSchemeRegex = try? NSRegularExpression(pattern: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#)
+
+    struct ResolvedResource {
+        /// Canonical percent-encoded relative path inside `root` (with optional `#fragment`),
+        /// safe to pass directly to `LocalBookFiles.resource(_:in:)`.
+        let storedPath: String
+        /// Unencoded filesystem-relative path inside `root` (without `#fragment`).
+        let relativePath: String
+        let fragment: String?
+        let url: URL
+    }
 
     static var root: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -213,10 +226,117 @@ enum LocalBookFiles {
 
     static func documentPath(_ path: String) -> Substring { path.prefix { $0 != "#" } }
 
+    static func encodeRelativePath(_ relativePath: String) -> String {
+        relativePath.addingPercentEncoding(withAllowedCharacters: storedPathAllowed) ?? relativePath
+    }
+
+    private static func encodeFragment(_ rawFragment: String) -> String {
+        let decoded = rawFragment.removingPercentEncoding ?? rawFragment
+        return decoded.addingPercentEncoding(withAllowedCharacters: storedFragmentAllowed) ?? rawFragment
+    }
+
+    /// Resolves a local relative href (tolerating `\`, unescaped spaces, literal `%`, double-encoding,
+    /// and optional case-insensitive lookup) within `root`.
+    /// - Throws `LocalBookImportError.invalid` if the href escapes `root`.
+    /// - Returns `nil` for external URIs, empty hrefs, or missing regular files.
+    static func resolveHref(
+        _ href: String,
+        relativeTo baseDirectory: URL,
+        documentFile: URL? = nil,
+        in root: URL,
+        caseInsensitiveLookup: ((String) -> String?)? = nil
+    ) throws -> ResolvedResource? {
+        let cleaned = href
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
+        let hashIndex = cleaned.firstIndex(of: "#")
+        let beforeHash = hashIndex.map { String(cleaned[..<$0]) } ?? cleaned
+        let rawFragment = hashIndex.flatMap { idx -> String? in
+            let rest = String(cleaned[cleaned.index(after: idx)...])
+            return rest.isEmpty ? nil : rest
+        }
+        let decodedFragment = rawFragment.map { $0.removingPercentEncoding ?? $0 }
+        let fragmentSuffix = rawFragment.map { "#" + encodeFragment($0) } ?? ""
+
+        let normalizedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = normalizedRoot.path + "/"
+        func makeResolved(relative: String, url: URL) -> ResolvedResource {
+            ResolvedResource(
+                storedPath: encodeRelativePath(relative) + fragmentSuffix,
+                relativePath: relative,
+                fragment: decodedFragment,
+                url: url
+            )
+        }
+
+        if beforeHash.isEmpty {
+            guard let documentFile, rawFragment != nil else { return nil }
+            let resolvedDoc = documentFile.standardizedFileURL.resolvingSymlinksInPath()
+            guard resolvedDoc.path.hasPrefix(rootPrefix),
+                  (try? resolvedDoc.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                return nil
+            }
+            let relative = String(resolvedDoc.path.dropFirst(rootPrefix.count))
+            return relative.isEmpty ? nil : makeResolved(relative: relative, url: resolvedDoc)
+        }
+
+        if let regex = externalSchemeRegex,
+           regex.firstMatch(in: beforeHash, options: [], range: NSRange(beforeHash.startIndex..., in: beforeHash)) != nil {
+            return nil
+        }
+
+        let queryIndex = beforeHash.firstIndex(of: "?")
+        let rawPath = queryIndex.map { String(beforeHash[..<$0]) } ?? beforeHash
+        guard !rawPath.isEmpty else { return nil }
+        guard !rawPath.hasPrefix("/") else {
+            throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+        }
+
+        var candidates: [String] = []
+        let onceDecoded = rawPath.removingPercentEncoding
+        for value in [onceDecoded, rawPath, onceDecoded?.removingPercentEncoding] {
+            if let value, !value.isEmpty, !candidates.contains(value) { candidates.append(value) }
+        }
+
+        let baseDir = baseDirectory.standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent("", isDirectory: true)
+        var inRootRelativeCandidates: [String] = []
+
+        for candidate in candidates {
+            guard !candidate.hasPrefix("/") else {
+                throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+            }
+            let resolvedURL = URL(fileURLWithPath: candidate, relativeTo: baseDir)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+            guard resolvedURL.path.hasPrefix(rootPrefix) else {
+                throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+            }
+            let relative = String(resolvedURL.path.dropFirst(rootPrefix.count))
+            guard !relative.isEmpty else { continue }
+            if (try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                return makeResolved(relative: relative, url: resolvedURL)
+            }
+            inRootRelativeCandidates.append(relative)
+        }
+
+        if let caseInsensitiveLookup {
+            for relative in inRootRelativeCandidates {
+                if let actualRelative = caseInsensitiveLookup(relative.lowercased()) {
+                    let validated = try resource(normalizedRoot.appendingPathComponent(actualRelative), in: normalizedRoot)
+                    return makeResolved(relative: actualRelative, url: validated)
+                }
+            }
+        }
+        return nil
+    }
+
     /// Resolves a stored spelling for comparisons. Use resource(_:in:) before reading a file.
     static func relativeURL(_ path: String, in root: URL) throws -> URL {
         guard !path.hasPrefix("/"), !path.contains("\\"),
-              let escaped = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.union(CharacterSet(charactersIn: "#%?"))) ,
+              let escaped = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.union(CharacterSet(charactersIn: "#%?"))),
               let url = URL(string: escaped, relativeTo: root.appendingPathComponent("", isDirectory: true))?.absoluteURL,
               url.isFileURL else { throw LocalBookImportError.invalid("书籍资源路径无效。") }
         return url
