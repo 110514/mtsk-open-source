@@ -53,9 +53,12 @@ struct ListeningMiniPillContent {
         let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.isEmpty else { return trimmed }
         // 空标题回退走现有本地化格式，英文界面显示 Chapter N，不退回中文。
-        var resource = LocalizedStringResource("第 \(chapterOrdinal) 章")
-        resource.locale = locale
-        return String(localized: resource)
+        if #available(iOS 16, *) {
+            var resource = LocalizedStringResource("第 \(chapterOrdinal) 章")
+            resource.locale = locale
+            return String(localized: resource)
+        }
+        return String(localized: "第 \(chapterOrdinal) 章", locale: locale)
     }
 }
 
