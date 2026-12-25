@@ -9,7 +9,6 @@ import AVFoundation
 import Combine
 import Foundation
 import MediaPlayer
-import UIKit
 
 enum AudioPlaybackMode: String, CaseIterable, Identifiable {
     case listEndStop = "顺序播放"
@@ -347,22 +346,26 @@ final class AudioBookPlayerViewModel: ObservableObject {
             self.yieldedToOtherPlayback = true
             if self.isPlaying { self.pausePlayback() }
         }
-        backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.noteEnteredBackgroundForPlayback()
+        if let backgroundName = AppLifecycleNotification.didEnterBackground {
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: backgroundName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.noteEnteredBackgroundForPlayback()
+                }
             }
         }
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.releaseBackgroundGapSustain()
+        if let foregroundName = AppLifecycleNotification.willEnterForeground {
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: foregroundName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.releaseBackgroundGapSustain()
+                }
             }
         }
     }
