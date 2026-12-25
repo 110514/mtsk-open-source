@@ -3,8 +3,7 @@
 //  mtsk
 //
 //  「备份与同步 → iCloud 备份」二级详情页。
-//  保留 ICloudBackupController 的开关默认值、调度、账户切换、忙碌互斥与独立快照逻辑。
-//  区分连接失败与“暂无备份”；记录级显示上传状态与是否含本地书原件；恢复前展示校验预览。
+//  复用本地选择性备份的 5 组 22 项配置与 `.mtskarchive` 恢复弹窗，同时完整兼容旧版 `.mtskicloud` 整包恢复。
 //
 
 import SwiftUI
@@ -14,13 +13,17 @@ struct ICloudBackupDetailView: View {
     @ObservedObject var controller: ICloudBackupController
     @ObservedObject private var store: ICloudBackupStore
     @AppStorage(ICloudBackupController.automaticKey) private var automatic = false
-    @AppStorage(ICloudBackupController.includeBooksKey) private var includeBooks = true
     @AppStorage(ICloudBackupController.intervalKey) private var intervalHours = 24
     @State private var isLoadingPreview = false
-    @State private var preparedRestore: ICloudBackupPreparedPreview?
+    @State private var isSelectionSheetPresented = false
+    @State private var preparedSelectiveRestore: PreparedLocalBackupRestore?
+    @State private var preparedLegacyRestore: ICloudBackupPreparedPreview?
+    @State private var restoreReportAlert: LocalBackupRestoreReport?
     @State private var deleteCandidate: ICloudBackupRecord?
     @State private var paywall: PremiumFeature?
     @State private var connectionError: String?
+    @State private var lastSyncedAccountID: String?
+    @State private var isRefreshingStore = false
 
     init(controller: ICloudBackupController) {
         self.controller = controller
@@ -29,6 +32,14 @@ struct ICloudBackupDetailView: View {
 
     private var showsProBadge: Bool {
         !container.entitlementStore.isUnlocked(.iCloudBackup)
+    }
+
+    private var selectionSummaryText: String {
+        let items = controller.selectedItems
+        let total = LocalBackupItemID.allCases.count
+        let originSuffix = items.contains(.localBookOriginals)
+            ? String(localized: "含本地书原件") : String(localized: "不含本地书原件")
+        return String(localized: "已选 \(items.count)/\(total) 项 · \(originSuffix)")
     }
 
     var body: some View {
@@ -46,7 +57,14 @@ struct ICloudBackupDetailView: View {
         .task {
             await refreshStore()
         }
-        .onChangeCompat(of: store.accountID) { _ in
+        .onAppear {
+            store.setUploadPollingActive(true)
+        }
+        .onDisappear {
+            store.setUploadPollingActive(false)
+        }
+        .onChangeCompat(of: store.accountID) { newAccountID in
+            guard !isRefreshingStore, newAccountID != lastSyncedAccountID else { return }
             Task { await refreshStore() }
         }
         .onChangeCompat(of: automatic) { enabled in
@@ -59,24 +77,70 @@ struct ICloudBackupDetailView: View {
             ICloudBackupScheduler.shared.schedule()
         }
         .premiumPaywallSheet(feature: $paywall)
-        .sheet(item: $preparedRestore) { preview in
+        .sheet(isPresented: $isSelectionSheetPresented) {
+            ICloudBackupSelectionSheet(
+                coordinator: container.makeLocalBackupCoordinator(localLibrary: container.localBookLibrary),
+                initialSelection: controller.selectedItems,
+                onSave: { updated in
+                    controller.updateSelectedItems(updated)
+                    isSelectionSheetPresented = false
+                },
+                onCancel: {
+                    isSelectionSheetPresented = false
+                }
+            )
+        }
+        // 取消与完成回调会显式清理暂存目录；手势下拉关闭由 PreparedLocalBackupRestore.deinit 兜底释放。
+        .sheet(item: $preparedSelectiveRestore) { prepared in
+            LocalBackupRestoreSheet(
+                coordinator: container.makeLocalBackupCoordinator(localLibrary: container.localBookLibrary),
+                prepared: prepared,
+                onRestoreCompleted: { report in
+                    preparedSelectiveRestore = nil
+                    restoreReportAlert = report
+                },
+                onCancel: {
+                    preparedSelectiveRestore = nil
+                },
+                performRestoreAction: { preparedRestore, selected in
+                    try await controller.executeSelectiveRestore(
+                        prepared: preparedRestore,
+                        selectedItems: selected
+                    )
+                }
+            )
+        }
+        .sheet(item: $preparedLegacyRestore) { preview in
             ICloudBackupRecordPreviewSheet(
                 preview: preview,
                 onConfirm: {
                     let target = preview.record
-                    preparedRestore = nil
+                    preparedLegacyRestore = nil
                     Task {
                         do {
                             try await controller.restore(target)
+                            controller.reloadSelectedItems()
                         } catch {
                             handle(error)
                         }
                     }
                 },
                 onCancel: {
-                    preparedRestore = nil
+                    preparedLegacyRestore = nil
                 }
             )
+        }
+        .alert(
+            restoreReportAlert?.headline ?? "",
+            isPresented: Binding(
+                get: { restoreReportAlert != nil },
+                set: { if !$0 { restoreReportAlert = nil } }
+            ),
+            presenting: restoreReportAlert
+        ) { _ in
+            Button("知道了", role: .cancel) { restoreReportAlert = nil }
+        } message: { report in
+            Text(report.formattedMessage)
         }
         .alert(
             "删除这份 iCloud 备份？",
@@ -102,13 +166,13 @@ struct ICloudBackupDetailView: View {
         }
         .overlay {
             if controller.isWorking || isLoadingPreview {
-                ProgressView(isLoadingPreview ? "正在读取备份信息…" : "正在处理 iCloud 备份…")
+                ProgressView(isLoadingPreview ? "正在下载并校验备份…" : "正在处理 iCloud 备份…")
                     .padding(AppSpacing.standard)
                     .appBlurBackground(in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .pageLifecycleLog("ICloudBackupDetailView") {
-            "records=\(store.records.count) automatic=\(automatic) includeBooks=\(includeBooks)"
+            "records=\(store.records.count) automatic=\(automatic) selected=\(controller.selectedItems.count)"
         }
     }
 
@@ -215,12 +279,30 @@ struct ICloudBackupDetailView: View {
                 .pickerStyle(.menu)
             }
 
-            Toggle("包含本地书原件", isOn: $includeBooks)
-                .accessibilityIdentifier("icloud.backup.includeBooks")
+            Button {
+                isSelectionSheetPresented = true
+            } label: {
+                HStack(spacing: AppSpacing.small) {
+                    Text("备份内容")
+                        .foregroundStyle(Color.skin(.primaryText))
+                    Spacer(minLength: AppSpacing.small)
+                    Text(selectionSummaryText)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.skin(.secondaryText))
+                        .multilineTextAlignment(.trailing)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.skin(.tertiaryText))
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(AppRowHighlightButtonStyle())
+            .accessibilityIdentifier("icloud.backup.selection")
         } header: {
             Text("备份选项")
         } footer: {
-            Text("包含书源、书架、阅读进度、书签、划线、笔记与阅读设置；开启「包含本地书原件」会一并打包 EPUB、PDF 和 TXT 原件。关闭原件开关时，恢复本地书笔记仍需本机已有对应书籍。")
+            Text("手动与自动备份均按「备份内容」中的勾选项打包，当前无数据的勾选项会自动跳过。不含系统字体、密码、登录状态、Cookie 或购买权益。")
         }
     }
 
@@ -271,14 +353,13 @@ struct ICloudBackupDetailView: View {
     }
 
     private func recordRow(_ record: ICloudBackupRecord) -> some View {
-        let includesBooks = !record.id.hasPrefix("mtsk-data-")
         let uploadStatus: String = {
             if let error = record.uploadError {
                 return String(localized: "上传失败：\(error)")
             }
             return record.isUploaded ? String(localized: "已上传") : String(localized: "等待上传")
         }()
-        let scopeText = includesBooks ? String(localized: "含本地书原件") : String(localized: "不含本地书原件")
+        let scopeText = Self.scopeSummary(for: record)
 
         return BackupRecordActionRow(
             title: record.modifiedAt.formatted(date: .abbreviated, time: .shortened),
@@ -290,6 +371,21 @@ struct ICloudBackupDetailView: View {
             onPreview: { Task { await openPreview(for: record) } },
             onDelete: { deleteCandidate = record }
         )
+    }
+
+    private static func scopeSummary(for record: ICloudBackupRecord) -> String {
+        switch record.format {
+        case .selectiveArchive:
+            switch record.includesLocalBooks {
+            case true: return String(localized: "选择性备份 · 含本地书原件")
+            case false: return String(localized: "选择性备份 · 不含本地书原件")
+            case nil: return String(localized: "选择性备份")
+            }
+        case .legacyPackage:
+            return record.includesLocalBooks == true
+                ? String(localized: "旧版整包 · 含本地书原件")
+                : String(localized: "旧版整包 · 不含本地书原件")
+        }
     }
 
     // MARK: - 状态与动作
@@ -319,7 +415,11 @@ struct ICloudBackupDetailView: View {
     }
 
     private func refreshStore() async {
+        guard !isRefreshingStore else { return }
+        isRefreshingStore = true
+        defer { isRefreshingStore = false }
         await controller.refresh()
+        lastSyncedAccountID = store.accountID
         if store.accountID == nil {
             connectionError = controller.message ?? ICloudBackupError.unavailable.localizedDescription
         } else {
@@ -331,11 +431,19 @@ struct ICloudBackupDetailView: View {
         guard !isLoadingPreview else { return }
         isLoadingPreview = true
         defer { isLoadingPreview = false }
-        let includesBooks = !record.id.hasPrefix("mtsk-data-")
-        preparedRestore = ICloudBackupPreparedPreview(
-            record: record,
-            includesLocalBooks: includesBooks
-        )
+        switch record.format {
+        case .selectiveArchive:
+            do {
+                preparedSelectiveRestore = try await controller.prepareSelectiveRestore(record)
+            } catch {
+                handle(error)
+            }
+        case .legacyPackage:
+            preparedLegacyRestore = ICloudBackupPreparedPreview(
+                record: record,
+                includesLocalBooks: record.includesLocalBooks == true
+            )
+        }
     }
 
     private func handle(_ error: Error) {

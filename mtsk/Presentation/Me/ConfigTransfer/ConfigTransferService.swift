@@ -628,6 +628,12 @@ enum ConfigTransferService {
             }
             undo[entry.item.key] = current
             entry.value.write(to: defaults, forKey: entry.item.key)
+            if entry.item.key == ICloudBackupController.includeBooksKey,
+               case .bool(let includeBooks) = entry.value,
+               let previousSelected = ICloudBackupController.applyLegacyIncludeLocalBooks(includeBooks, in: defaults),
+               let encodedPrevious = try? JSONEncoder().encode(previousSelected) {
+                undo[ICloudBackupController.selectedItemsKey] = .data(encodedPrevious)
+            }
             if let legacyKey, hasLegacy {
                 if let currentLegacy { undo[legacyKey] = currentLegacy }
                 defaults.removeObject(forKey: legacyKey)
@@ -653,6 +659,15 @@ enum ConfigTransferService {
             WebDAVCredentialStore.rememberLegacyScope(in: defaults)
         }
         for (key, value) in undoSnapshot where key != "webdav.autoSync" {
+            if key == ICloudBackupController.selectedItemsKey {
+                if case .data(let rawData) = value,
+                   let previousItems = try? JSONDecoder().decode([String].self, from: rawData) {
+                    defaults.set(previousItems, forKey: key)
+                } else if value == nil {
+                    defaults.removeObject(forKey: key)
+                }
+                continue
+            }
             if let value {
                 value.write(to: defaults, forKey: key)
             } else {
@@ -704,6 +719,10 @@ enum ConfigTransferService {
         }
         for key in HomeDockLegacyPreferences.allKeys where defaults.object(forKey: key) != nil {
             defaults.removeObject(forKey: key)
+            changed += 1
+        }
+        if defaults.object(forKey: ICloudBackupController.selectedItemsKey) != nil {
+            defaults.removeObject(forKey: ICloudBackupController.selectedItemsKey)
             changed += 1
         }
         defaults.synchronize()
