@@ -568,7 +568,7 @@ final class BookReadingModeOverrideStoreTests: XCTestCase {
         let sourceID = "agg-comic-source"
         // 混合源：书源默认类型是 text，实际正文确认是漫画，但书架行拿不到与确认时一致的 URL。
         let bookID = "\(sourceID)::book-uid-42"
-        let shelfDetailURL = "https://example.com/book/42?from=shelf"
+        let shelfDetailURL = "https://example.com/shelf/item/42"
         confirmedStore.record(.comic, sourceID: sourceID, bookID: bookID)
         confirmedStore.record(.comic, sourceID: sourceID, bookID: "https://example.com/book/42")
 

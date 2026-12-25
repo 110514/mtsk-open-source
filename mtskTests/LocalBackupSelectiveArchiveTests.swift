@@ -1309,8 +1309,10 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
 
     @MainActor
     func testAppSettingRegistryChannelScopesAndThreeRepresentativeSettings() throws {
-        // 整机/云端备份作用域保持 136 键不扩张，本地选择性备份不包含损坏的旧别名键 `discover.prefersCurated`
-        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 136)
+        // 整机/云端备份在原 136 键基础上新增抽屉菜单与书封自定义，本地选择性备份不包含损坏的旧别名键 `discover.prefersCurated`
+        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 138)
+        XCTAssertEqual(BackupSettingFormatLimits.settingKinds["drawer.menu.configuration.v1"], .string)
+        XCTAssertEqual(BackupSettingFormatLimits.settingKinds["bs_shelfCoverCustomization"], .string)
         XCTAssertFalse(LocalBackupSettingPartition.allSelectableSettingKeys.contains("discover.prefersCurated"))
         XCTAssertTrue(LocalBackupSettingPartition.allSelectableSettingKeys.contains("discover.displayMode"))
         XCTAssertFalse(LocalBackupSettingPartition.allSelectableSettingKeys.contains("yelan.appearance"))

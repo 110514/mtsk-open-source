@@ -445,7 +445,7 @@ enum BackupSettingFormatLimits {
     static let rssSubscriptionsKey = "rss.subscriptions"
     static let rssArticlesKey = "rss.articles"
 
-    /// 由 `AppSettingRegistry` 派生的整机/云端备份设置类型清单（保持原有 136 键作用域不变）。
+    /// 由 `AppSettingRegistry` 派生的整机/云端备份设置类型清单。
     static let settingKinds: [String: BackupSettingKind] = AppSettingRegistry.fullBackupKinds
 }
 

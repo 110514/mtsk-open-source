@@ -89,20 +89,20 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
 
         for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.stats", "home.dock.search"] {
             XCTAssertTrue(
-                app.buttons[identifier].firstMatch.waitForExistence(timeout: 5),
+                app.dockItem(identifier).waitForExistence(timeout: 5),
                 "Missing dock item: \(identifier)"
             )
         }
-        XCTAssertFalse(app.buttons["home.dock.add"].firstMatch.exists, "添加书籍默认应关闭")
+        XCTAssertFalse(app.dockItem("home.dock.add").exists, "添加书籍默认应关闭")
     }
 
     @MainActor
     func testNativeDockDragAndSearchReturnToSelectedPage() throws {
         guard systemSupportsHomeDock else { throw XCTSkip("需要 iOS 26+ 的系统标签栏") }
         XCTAssertTrue(waitForHomeDock())
-        let shelf = app.buttons["home.dock.bookshelf"].firstMatch
-        let discover = app.buttons["home.dock.discover"].firstMatch
-        let search = app.buttons["home.dock.search"].firstMatch
+        let shelf = app.dockItem("home.dock.bookshelf")
+        let discover = app.dockItem("home.dock.discover")
+        let search = app.dockItem("home.dock.search")
         XCTAssertTrue(shelf.waitForExistence(timeout: 5))
         XCTAssertTrue(discover.waitForExistence(timeout: 5))
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -125,18 +125,20 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         guard systemSupportsHomeDock else { throw XCTSkip("需要 iOS 26+ 的系统标签栏") }
         app.terminate()
         let items = #"[{"id":"discover","isEnabled":true},{"id":"shelf","isEnabled":true},{"id":"importBooks","isEnabled":true}]"#
-        app.launchArguments += ["-ui.homeDock.items.v2", items, "-home.showReadingStatsTab", "0",
+        // UserDefaults 按属性列表解析启动参数，JSON 数组必须作为字符串传入。
+        let itemsArgument = String(decoding: try JSONEncoder().encode(items), as: UTF8.self)
+        app.launchArguments += ["-ui.homeDock.items.v2", itemsArgument, "-home.showReadingStatsTab", "0",
                                 "-ui.homeDock.searchIndependent.v1", "0", "-ui.homeDock.showsText.v1", "0"]
         app.launchInSimplifiedChinese()
         XCTAssertTrue(waitForHomeDock())
-        let shelf = app.buttons["home.dock.bookshelf"].firstMatch
-        let discover = app.buttons["home.dock.discover"].firstMatch
-        let add = app.buttons["home.dock.add"].firstMatch
-        let search = app.buttons["home.dock.search"].firstMatch
+        let shelf = app.dockItem("home.dock.bookshelf")
+        let discover = app.dockItem("home.dock.discover")
+        let add = app.dockItem("home.dock.add")
+        let search = app.dockItem("home.dock.search")
         XCTAssertTrue(discover.waitForExistence(timeout: 5))
         XCTAssertTrue(add.waitForExistence(timeout: 5))
         XCTAssertTrue(search.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["home.dock.stats"].firstMatch.exists)
+        XCTAssertFalse(app.dockItem("home.dock.stats").exists)
         XCTAssertLessThan(discover.frame.midX, shelf.frame.midX)
         XCTAssertLessThan(shelf.frame.midX, add.frame.midX)
         XCTAssertLessThan(add.frame.midX, search.frame.midX)
@@ -156,8 +158,10 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
     @MainActor
     private func waitForHomeDock(timeout: TimeInterval = 25) -> Bool {
         let bar = app.tabBars.firstMatch
-        return bar.waitForExistence(timeout: timeout)
-            && bar.buttons["home.dock.bookshelf"].firstMatch.waitForExistence(timeout: 5)
+        guard bar.waitForExistence(timeout: timeout) else { return false }
+        let found = app.dockItem("home.dock.bookshelf").waitForExistence(timeout: 5)
+        if !found { print(bar.debugDescription) }
+        return found
     }
 
     /// 当前系统是否支持新首页（底部 Dock）：与 App 侧 `HomeDockSettings.systemSupportsNewUI` 一致。
