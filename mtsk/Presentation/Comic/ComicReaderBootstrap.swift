@@ -269,7 +269,9 @@ struct ComicReaderBootstrapView: View {
                     // 退后台立即落盘：防抖 1.5 s 未到点时 App 可能被系统清掉，最后几页进度会丢。
                     // 小说阅读器在同一时机落盘；已冻结/已换代的 session 不写。
                     guard !isSessionFrozen, let pendingAutosave = autosave else { return }
-                    Task { _ = await pendingAutosave.flush() }
+                    AppBackgroundTaskLease.run(name: "mtsk.comic.flush") {
+                        _ = await pendingAutosave.flush()
+                    }
                 }
             } else if let loadFailure {
                 AppPageStateView(

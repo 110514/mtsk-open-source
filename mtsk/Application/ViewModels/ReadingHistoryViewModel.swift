@@ -193,7 +193,7 @@ final class ReadingHistoryViewModel: ObservableObject {
     static let reloadCoalescingNanoseconds: UInt64 = 150_000_000
 
     /// 合并短时间内的书架变更广播，并在直接触发 `load()` 时自动取消排队中的重复重载。
-    func requestReload(limit: Int = 5_000) {
+    func requestReload(limit: Int = .max) {
         coalescedReloadTask?.cancel()
         coalescedReloadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.reloadCoalescingNanoseconds)
@@ -203,7 +203,7 @@ final class ReadingHistoryViewModel: ObservableObject {
         }
     }
 
-    func load(limit: Int = 5_000) async {
+    func load(limit: Int = .max) async {
         coalescedReloadTask?.cancel()
         coalescedReloadTask = nil
         loadRevision += 1

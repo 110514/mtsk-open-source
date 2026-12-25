@@ -653,6 +653,12 @@ private func invalidateSourceCacheStatements(aliases: [String]) -> [SQLiteStatem
                 bindings: [.text(alias)]
             )
         )
+        statements.append(
+            SQLiteStatement(
+                "DELETE FROM bookshelf_catalog_summary WHERE source_id = ?;",
+                bindings: [.text(alias)]
+            )
+        )
     }
     return statements
 }

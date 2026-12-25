@@ -251,32 +251,25 @@ struct FetchSourceBookWorldUseCase {
         }
         guard !eligible.isEmpty else { return [] }
 
-        var bestByGroup: [String: SourceSummary] = [:]
-        for summary in eligible {
+        let ranked = eligible.sorted { Self.isPreferredFallbackSummary($0, over: $1) }
+        var resolved: [StoredSource] = []
+        var usedGroups = Set<String>()
+        resolved.reserveCapacity(maxAutomaticFallbackCandidates)
+        for summary in ranked {
+            try Task.checkCancellation()
             let groupKey = SourceExecutionGrouping.groupKey(
                 alias: summary.alias,
                 sourceName: summary.name,
                 sourceUrl: summary.sourceURL
             )
-            if let existing = bestByGroup[groupKey] {
-                if Self.isPreferredFallbackSummary(summary, over: existing) {
-                    bestByGroup[groupKey] = summary
-                }
-            } else {
-                bestByGroup[groupKey] = summary
-            }
-        }
-        let ranked = bestByGroup.values.sorted { Self.isPreferredFallbackSummary($0, over: $1) }
-        var resolved: [StoredSource] = []
-        resolved.reserveCapacity(maxAutomaticFallbackCandidates)
-        for summary in ranked {
-            try Task.checkCancellation()
+            guard !usedGroups.contains(groupKey) else { continue }
             guard let stored = try await sourceRepository.fetchSource(alias: summary.alias),
                   stored.normalized.isEnabled,
                   !stored.normalized.bookWorld.isEmpty,
                   !Self.requiresWebViewForBookWorld(stored) else {
                 continue
             }
+            usedGroups.insert(groupKey)
             resolved.append(stored)
             if resolved.count >= maxAutomaticFallbackCandidates {
                 break

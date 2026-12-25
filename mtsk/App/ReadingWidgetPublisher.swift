@@ -63,14 +63,18 @@ private final class WidgetLifecycleObserverBag: @unchecked Sendable {
 }
 
 @MainActor
-private final class WidgetBackgroundTaskGuard {
+final class AppBackgroundTaskLease {
+    private let name: String
     private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        self.name = name
+    }
 
     func begin() {
         guard taskID == .invalid else { return }
-        let application = UIApplication.shared
-        taskID = application.beginBackgroundTask(withName: "ReadingWidgetRefresh") { [weak self] in
-            Task { @MainActor [weak self] in
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated {
                 self?.end()
             }
         }
@@ -81,6 +85,16 @@ private final class WidgetBackgroundTaskGuard {
         let id = taskID
         taskID = .invalid
         UIApplication.shared.endBackgroundTask(id)
+    }
+
+    /// 同步申请短时后台任务保护并执行异步落盘，完成或系统超时时幂等释放句柄。
+    static func run(name: String, operation: @escaping @MainActor () async -> Void) {
+        let lease = AppBackgroundTaskLease(name: name)
+        lease.begin()
+        Task { @MainActor in
+            defer { lease.end() }
+            await operation()
+        }
     }
 }
 
@@ -94,7 +108,7 @@ final class ReadingWidgetPublisher {
     private var sleepTask: Task<Void, Never>?
     private var coverTask: Task<Void, Never>?
     private let lifecycleObservers = WidgetLifecycleObserverBag()
-    private let backgroundTaskGuard = WidgetBackgroundTaskGuard()
+    private let backgroundTaskGuard = AppBackgroundTaskLease(name: "ReadingWidgetRefresh")
     private var currentCover = ""
     private var attemptedAt = Date.distantPast
     /// 合并短时间内的连续进度落盘与书架通知，避免单次退阅读器重复查询与写快照。

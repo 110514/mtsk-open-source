@@ -906,7 +906,201 @@ final class DataAccessPerformanceRegressionTests: XCTestCase {
         await database.closeForAppReset()
     }
 
+    // MARK: - PR #141 Review Feedback Regressions
+
+    @MainActor
+    func testGroupMutationsSurviveInFlightPatchBookAndBulkLoad() async throws {
+        let filename = "group-mutation-race-\(UUID().uuidString).sqlite"
+        let directory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("mtsk", isDirectory: true)
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(filename + suffix))
+            }
+        }
+        let container = DependencyContainer(databaseFilename: filename)
+
+        let t0 = Date(timeIntervalSince1970: 1_730_000_000)
+        let a = ReadingProgressEntry(
+            bookID: "src::https://example.com/grp-a", bookTitle: "分组书A", author: "作者A",
+            coverURL: "", coverLocalPath: "",
+            chapterURL: "https://example.com/grp-a/c1", chapterTitle: "第一章",
+            offset: 0, createdAt: t0, updatedAt: t0.addingTimeInterval(10), isInBookshelf: true
+        )
+        let b = ReadingProgressEntry(
+            bookID: "src::https://example.com/grp-b", bookTitle: "分组书B", author: "作者B",
+            coverURL: "", coverLocalPath: "",
+            chapterURL: "https://example.com/grp-b/c1", chapterTitle: "第一章",
+            offset: 0, createdAt: t0, updatedAt: t0, isInBookshelf: true
+        )
+        try await container.progressRepository.save(a)
+        try await container.progressRepository.save(b)
+        try await container.bookExtraRepository.setGroupID("G1", bookID: a.bookID)
+        try await container.bookExtraRepository.setGroupID("G1", bookID: b.bookID)
+
+        let repo = ControlledBookshelfProgressRepo(
+            initialEntries: [a, b],
+            bookExtraRepository: container.bookExtraRepository
+        )
+        let vm = makeBookshelfViewModel(container: container, progressRepository: repo)
+        await vm.load()
+        XCTAssertEqual(vm.books.first { $0.bookID == a.bookID }?.groupID, "G1")
+        XCTAssertEqual(vm.books.first { $0.bookID == b.bookID }?.groupID, "G1")
+
+        // 1. 在途 patchBook 读到旧分组 G1 + 新进度“第二章”后挂起，期间单本移组到 G2
+        let aV2 = ReadingProgressEntry(
+            bookID: a.bookID, bookTitle: "分组书A", author: "作者A",
+            coverURL: "", coverLocalPath: "",
+            chapterURL: "https://example.com/grp-a/c2", chapterTitle: "第二章",
+            offset: 1, createdAt: t0, updatedAt: t0.addingTimeInterval(20), isInBookshelf: true
+        )
+        await repo.upsertEntry(aV2)
+        await repo.armSingleFetchPause(for: a.bookID)
+
+        let patchMoveTask = Task { await vm.patchBook(bookID: a.bookID) }
+        await repo.waitUntilSingleFetchPaused()
+
+        try await vm.move(bookID: a.bookID, toGroupID: "G2")
+        XCTAssertEqual(vm.books.first { $0.bookID == a.bookID }?.groupID, "G2")
+
+        // 放行旧快照：不得回退到 G1，且补排的收敛刷新最终同时具备 G2 与“第二章”
+        await repo.releasePausedSingleFetch()
+        _ = await patchMoveTask.value
+        XCTAssertEqual(vm.books.first { $0.bookID == a.bookID }?.groupID, "G2")
+
+        let convergedAfterMove = await waitUntil(timeoutSeconds: 2.0) {
+            let item = vm.books.first { $0.bookID == a.bookID }
+            return item?.groupID == "G2" && item?.chapterTitle == "第二章"
+        }
+        XCTAssertTrue(convergedAfterMove)
+        let dbGroupAfterMove = try await container.bookExtraRepository.fetch(bookID: a.bookID)?.groupID
+        XCTAssertEqual(dbGroupAfterMove, "G2")
+
+        // 2. 在途 patchBook 读到 G2 + “第三章”后挂起，期间清空分组 G2
+        let aV3 = ReadingProgressEntry(
+            bookID: a.bookID, bookTitle: "分组书A", author: "作者A",
+            coverURL: "", coverLocalPath: "",
+            chapterURL: "https://example.com/grp-a/c3", chapterTitle: "第三章",
+            offset: 2, createdAt: t0, updatedAt: t0.addingTimeInterval(30), isInBookshelf: true
+        )
+        await repo.upsertEntry(aV3)
+        await repo.armSingleFetchPause(for: a.bookID)
+
+        let patchClearTask = Task { await vm.patchBook(bookID: a.bookID) }
+        await repo.waitUntilSingleFetchPaused()
+
+        try await vm.clearGroupID("G2")
+        XCTAssertNil(vm.books.first { $0.bookID == a.bookID }?.groupID)
+
+        await repo.releasePausedSingleFetch()
+        _ = await patchClearTask.value
+        XCTAssertNil(vm.books.first { $0.bookID == a.bookID }?.groupID)
+
+        let convergedAfterClear = await waitUntil(timeoutSeconds: 2.0) {
+            let item = vm.books.first { $0.bookID == a.bookID }
+            return item?.groupID == nil && item?.chapterTitle == "第三章"
+        }
+        XCTAssertTrue(convergedAfterClear)
+        let dbGroupAfterClear = try await container.bookExtraRepository.fetch(bookID: a.bookID)?.groupID
+        XCTAssertNil(dbGroupAfterClear)
+
+        // 3. 在途全量 load() 读到 [A(G1), B(G1)] 后挂起，期间批量移组 A->G2 并清空 G1
+        let resetMoved = await vm.move(bookIDs: [a.bookID, b.bookID], toGroupID: "G1")
+        XCTAssertEqual(resetMoved, [a.bookID, b.bookID])
+        await repo.armBulkLoadPause()
+
+        let bulkLoadTask = Task { await vm.load() }
+        await repo.waitUntilBulkLoadPaused()
+
+        let movedA = await vm.move(bookIDs: [a.bookID], toGroupID: "G2")
+        XCTAssertEqual(movedA, [a.bookID])
+        try await vm.clearGroupID("G1")
+
+        await repo.releasePausedBulkLoad()
+        await bulkLoadTask.value
+
+        XCTAssertEqual(vm.books.first { $0.bookID == a.bookID }?.groupID, "G2")
+        XCTAssertNil(vm.books.first { $0.bookID == b.bookID }?.groupID)
+        let dbGroupA = try await container.bookExtraRepository.fetch(bookID: a.bookID)?.groupID
+        let dbGroupB = try await container.bookExtraRepository.fetch(bookID: b.bookID)?.groupID
+        XCTAssertEqual(dbGroupA, "G2")
+        XCTAssertNil(dbGroupB)
+
+        await container.database.closeForAppReset()
+    }
+
+    @MainActor
+    func testReadingHistoryDoesNotTruncateAt5000AndClearsAllRemovableFootprints() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_730_000_000)
+        var entries: [ReadingProgressEntry] = []
+        entries.reserveCapacity(5_001)
+        // 1 条在架书籍 + 5,000 条未入架试读足迹（总计 5,001 条）
+        entries.append(ReadingProgressEntry(
+            bookID: "src::https://example.com/shelf-keep",
+            bookTitle: "在架保留书",
+            author: "作者",
+            coverURL: "",
+            coverLocalPath: "",
+            chapterURL: "https://example.com/shelf-keep/c1",
+            chapterTitle: "第一章",
+            offset: 0,
+            createdAt: baseDate,
+            updatedAt: baseDate.addingTimeInterval(10_000),
+            isInBookshelf: true
+        ))
+        for idx in 1...5_000 {
+            let title = idx == 5_000 ? "最早第5001条试读足迹" : "试读足迹-\(idx)"
+            entries.append(ReadingProgressEntry(
+                bookID: "src::https://example.com/trial/\(idx)",
+                bookTitle: title,
+                author: "试读作者",
+                coverURL: "",
+                coverLocalPath: "",
+                chapterURL: "https://example.com/trial/\(idx)/c1",
+                chapterTitle: "第一章",
+                offset: 0,
+                createdAt: baseDate,
+                updatedAt: baseDate.addingTimeInterval(Double(5_000 - idx)),
+                isInBookshelf: false
+            ))
+        }
+
+        let repo = StubReadingHistoryRepo(initialEntries: entries)
+        let vm = ReadingHistoryViewModel(progressRepository: repo)
+        await vm.load()
+
+        XCTAssertEqual(vm.items.count, 5_001)
+        XCTAssertEqual(vm.removableFootprintCount, 5_000)
+
+        // 第 5,001 条最早记录必须可被搜索命中
+        vm.searchQuery = "最早第5001条试读足迹"
+        XCTAssertEqual(vm.filteredItems.count, 1)
+        XCTAssertEqual(vm.filteredItems.first?.title, "最早第5001条试读足迹")
+
+        // 一键清空未入架足迹应一次性删完 5,000 条，且绝不误删在架书
+        vm.searchQuery = ""
+        await vm.clearRemovableFootprints()
+        XCTAssertEqual(vm.items.count, 1)
+        XCTAssertEqual(vm.items.first?.title, "在架保留书")
+        XCTAssertEqual(vm.items.first?.isInBookshelf, true)
+        let remainingTotal = try await repo.count()
+        XCTAssertEqual(remainingTotal, 1)
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
+    }
 
     @MainActor
     private func makeBookshelfViewModel(
@@ -1093,13 +1287,22 @@ private final class AsyncMainSignal {
 
 private actor ControlledBookshelfProgressRepo: ProgressRepositoryProtocol {
     private var entries: [String: ReadingProgressEntry] = [:]
+    private let bookExtraRepository: (any BookExtraRepositoryProtocol)?
     private var failNextBulkLoad = false
     private var pausedBookID: String?
     private var isPaused = false
     private var pausedWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pauseNextBulkLoad = false
+    private var isBulkLoadPaused = false
+    private var bulkPausedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var bulkReleaseWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(initialEntries: [ReadingProgressEntry]) {
+    init(
+        initialEntries: [ReadingProgressEntry],
+        bookExtraRepository: (any BookExtraRepositoryProtocol)? = nil
+    ) {
+        self.bookExtraRepository = bookExtraRepository
         for entry in initialEntries {
             entries[entry.bookID] = entry
         }
@@ -1133,6 +1336,26 @@ private actor ControlledBookshelfProgressRepo: ProgressRepositoryProtocol {
         waiters.forEach { $0.resume() }
     }
 
+    func armBulkLoadPause() {
+        pauseNextBulkLoad = true
+        isBulkLoadPaused = false
+    }
+
+    func waitUntilBulkLoadPaused() async {
+        if isBulkLoadPaused { return }
+        await withCheckedContinuation { continuation in
+            bulkPausedWaiters.append(continuation)
+        }
+    }
+
+    func releasePausedBulkLoad() {
+        pauseNextBulkLoad = false
+        isBulkLoadPaused = false
+        let waiters = bulkReleaseWaiters
+        bulkReleaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
     func fetch(bookID: String) async throws -> ReadingProgressEntry? {
         entries[bookID]
     }
@@ -1149,13 +1372,28 @@ private actor ControlledBookshelfProgressRepo: ProgressRepositoryProtocol {
             failNextBulkLoad = false
             throw ReaderError.storageFailure("simulated transient failure")
         }
-        return try await fetchAll(limit: limit)
-            .filter(\.isInBookshelf)
-            .map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
+        let sorted = try await fetchAll(limit: limit).filter(\.isInBookshelf)
+        var snapshots: [BookshelfProgressSnapshot] = []
+        snapshots.reserveCapacity(sorted.count)
+        for entry in sorted {
+            let extra = try? await bookExtraRepository?.fetch(bookID: entry.bookID)
+            snapshots.append(BookshelfProgressSnapshot(entry: entry, comic: nil, extra: extra))
+        }
+        if pauseNextBulkLoad {
+            isBulkLoadPaused = true
+            let waiters = bulkPausedWaiters
+            bulkPausedWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+            await withCheckedContinuation { continuation in
+                bulkReleaseWaiters.append(continuation)
+            }
+        }
+        return snapshots
     }
 
     func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
         let captured = entries[bookID]
+        let capturedExtra = captured != nil ? (try? await bookExtraRepository?.fetch(bookID: bookID)) : nil
         if pausedBookID == bookID {
             isPaused = true
             let waiters = pausedWaiters
@@ -1166,7 +1404,56 @@ private actor ControlledBookshelfProgressRepo: ProgressRepositoryProtocol {
             }
         }
         guard let entry = captured, entry.isInBookshelf else { return nil }
-        return BookshelfProgressSnapshot(entry: entry, comic: nil)
+        return BookshelfProgressSnapshot(entry: entry, comic: nil, extra: capturedExtra)
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        entries[entry.bookID] = entry
+    }
+
+    func remove(bookID: String) async throws {
+        entries.removeValue(forKey: bookID)
+    }
+
+    func count() async throws -> Int {
+        entries.count
+    }
+}
+
+private actor StubReadingHistoryRepo: ReadingHistoryRepositoryProtocol {
+    private var entries: [String: ReadingProgressEntry] = [:]
+
+    init(initialEntries: [ReadingProgressEntry]) {
+        for entry in initialEntries {
+            entries[entry.bookID] = entry
+        }
+    }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        entries[bookID]
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        let sorted = entries.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.bookID < rhs.bookID
+        }
+        return limit >= sorted.count ? sorted : Array(sorted.prefix(max(0, limit)))
+    }
+
+    func fetchAllProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        try await fetchAll(limit: limit).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
+    }
+
+    func removeTrialFootprints(bookIDs: [String]) async throws -> Int {
+        var removed = 0
+        for id in Set(bookIDs) {
+            if let existing = entries[id], !existing.isInBookshelf {
+                entries.removeValue(forKey: id)
+                removed += 1
+            }
+        }
+        return removed
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {

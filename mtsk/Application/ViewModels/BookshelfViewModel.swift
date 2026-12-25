@@ -51,11 +51,23 @@ final class BookshelfViewModel: ObservableObject {
     private(set) var loadCount = 0
     /// 增量单书刷新的次数（诊断与测试用）。
     private(set) var incrementalPatchCount = 0
-    /// 按书记录局部变更代次（删书等），防止在途 `patchBook` 在删书后把旧行写回 `books`。
+    /// 按书记录局部变更代次（删书、移组、清组等），防止在途 `patchBook` 把旧快照写回 `books`。
     private var bookMutationRevision: [String: UInt64] = [:]
+    /// 按书记录当前在途 `patchBook` 数量，用于移组/清组使旧 patch 失效后按需补排一次收敛刷新。
+    private var inFlightPatchCounts: [String: Int] = [:]
     /// 按书记录增量刷新入队序号，防止挂起中的 `patchBook` 返回后误清期间到达的新增刷新请求。
     private var patchRequestSequence: [String: UInt64] = [:]
     private var removedDuringLoad: Set<String> = []
+    private enum GroupMutationKind {
+        case setGroup(bookIDs: Set<String>, groupID: String?)
+        case clearGroup(String)
+    }
+    private struct RecordedGroupMutation {
+        let recordedAtGeneration: Int
+        let kind: GroupMutationKind
+    }
+    /// 记录在途 `load()` 期间提交成功的分组变更，防止在途全量快照覆盖刚写入 DB 的分组。
+    private var groupMutationsDuringLoad: [RecordedGroupMutation] = []
     @Published private(set) var errorMessage: String?
     @Published var isEditing = false
     /// 下拉更新进行中的进度；nil 表示没在检查。
@@ -206,6 +218,14 @@ final class BookshelfViewModel: ObservableObject {
         let capturedGeneration = loadGeneration
         let capturedBookRevision = bookMutationRevision[bookID] ?? 0
         let capturedPatchSequence = patchRequestSequence[bookID] ?? 0
+        inFlightPatchCounts[bookID, default: 0] += 1
+        defer {
+            if let remaining = inFlightPatchCounts[bookID], remaining > 1 {
+                inFlightPatchCounts[bookID] = remaining - 1
+            } else {
+                inFlightPatchCounts.removeValue(forKey: bookID)
+            }
+        }
         incrementalPatchCount += 1
         let previous = books.first(where: { $0.bookID == bookID })
         do {
@@ -283,7 +303,10 @@ final class BookshelfViewModel: ObservableObject {
         defer {
             loadsInFlight -= 1
             isLoading = loadsInFlight > 0
-            if loadsInFlight == 0 { removedDuringLoad.removeAll() }
+            if loadsInFlight == 0 {
+                removedDuringLoad.removeAll()
+                groupMutationsDuringLoad.removeAll()
+            }
         }
 
         let perfStart = ProcessInfo.processInfo.systemUptime
@@ -293,16 +316,20 @@ final class BookshelfViewModel: ObservableObject {
             if books.isEmpty {
                 onProvisional = { [weak self] provisional in
                     guard let self, self.loadGeneration == generation, self.books.isEmpty else { return }
-                    self.books = provisional
+                    let filtered = self.removedDuringLoad.isEmpty
+                        ? provisional
+                        : provisional.filter { !self.removedDuringLoad.contains($0.bookID) }
+                    self.books = self.applyingGroupMutations(since: generation, to: filtered)
                     self.identityRevision &+= 1
                     self.isShowingProvisionalBooks = true
                     self.hasLoadedOnce = true
-                    PerfTrace.markOnce("coldStart.bookshelfProvisional", "count=\(provisional.count) ms=\(PerfTrace.elapsedMs(since: perfStart))")
+                    PerfTrace.markOnce("coldStart.bookshelfProvisional", "count=\(self.books.count) ms=\(PerfTrace.elapsedMs(since: perfStart))")
                 }
             }
             let loaded = try await fetchBookshelfUseCase.execute(onProvisional: onProvisional)
             guard generation == loadGeneration, !Task.isCancelled else { return }
-            let kept = removedDuringLoad.isEmpty ? loaded : loaded.filter { !removedDuringLoad.contains($0.bookID) }
+            let filtered = removedDuringLoad.isEmpty ? loaded : loaded.filter { !removedDuringLoad.contains($0.bookID) }
+            let kept = applyingGroupMutations(since: generation, to: filtered)
             books = Self.carryingHydratedCatalogs(from: books, into: kept)
             hasLoadedSnapshot = true
             identityRevision &+= 1
@@ -776,15 +803,15 @@ final class BookshelfViewModel: ObservableObject {
     func move(bookID: String, toGroupID groupID: String?) async throws {
         guard let bookExtraRepository else { throw LocalBookImportError.invalid(String(localized: "书籍资料存储不可用。")) }
         try await bookExtraRepository.setGroupID(groupID, bookID: bookID)
-        if let index = books.firstIndex(where: { $0.bookID == bookID }) {
-            if books[index].groupID != groupID {
-                var next = books
-                next[index].groupID = groupID
-                books = next
+        let normalizedGroupID = Self.trimmedNonEmptyString(groupID)
+        applyLocalGroupMutation(.setGroup(bookIDs: [bookID], groupID: normalizedGroupID))
+        if !books.contains(where: { $0.bookID == bookID }) {
+            if loadsInFlight > 0 {
+                requestReload()
+            } else {
+                await patchBook(bookID: bookID)
             }
-            return
         }
-        await patchBook(bookID: bookID)
     }
 
     func move(bookIDs: [String], toGroupID groupID: String?) async -> Set<String> {
@@ -792,13 +819,8 @@ final class BookshelfViewModel: ObservableObject {
         do {
             let moved = try await bookExtraRepository.setGroupID(groupID, shelfBookIDs: bookIDs)
             if !moved.isEmpty {
-                var changed = false
-                var next = books
-                for index in next.indices where moved.contains(next[index].bookID) && next[index].groupID != groupID {
-                    next[index].groupID = groupID
-                    changed = true
-                }
-                if changed { books = next }
+                let normalizedGroupID = Self.trimmedNonEmptyString(groupID)
+                applyLocalGroupMutation(.setGroup(bookIDs: moved, groupID: normalizedGroupID))
             }
             return moved
         } catch {
@@ -810,13 +832,70 @@ final class BookshelfViewModel: ObservableObject {
     func clearGroupID(_ groupID: String) async throws {
         guard let bookExtraRepository else { return }
         try await bookExtraRepository.clearGroupID(groupID)
+        applyLocalGroupMutation(.clearGroup(groupID))
+    }
+
+    /// 统一收敛局部移组/清空分组状态：
+    /// 1) 立即原地更新 `books.groupID`；
+    /// 2) 对受影响书籍递增 `bookMutationRevision`，阻断持有旧分组快照的在途 `patchBook` 回写；
+    ///    若该书正有在途 `patchBook`（可能同时携带更新后的阅读进度），补排一次增量刷新使进度与分组共同收敛；
+    /// 3) 若正有全量 `load()` 在途，按代次记录该变更供 `load()` 结束前重放，防止旧全量快照覆盖分组。
+    private func applyLocalGroupMutation(_ kind: GroupMutationKind) {
+        if loadsInFlight > 0 {
+            groupMutationsDuringLoad.append(
+                RecordedGroupMutation(recordedAtGeneration: loadGeneration, kind: kind)
+            )
+        }
+        var affectedIDs = Set<String>()
         var changed = false
         var next = books
-        for index in next.indices where next[index].groupID == groupID {
-            next[index].groupID = nil
-            changed = true
+        switch kind {
+        case .setGroup(let bookIDs, let groupID):
+            affectedIDs = bookIDs
+            for index in next.indices where bookIDs.contains(next[index].bookID) && next[index].groupID != groupID {
+                next[index].groupID = groupID
+                changed = true
+            }
+        case .clearGroup(let groupID):
+            for index in next.indices where next[index].groupID == groupID {
+                affectedIDs.insert(next[index].bookID)
+                next[index].groupID = nil
+                changed = true
+            }
+            // 清空分组可能影响到尚未载入当前数组或正在 patch 的书籍，一律纳入在途 patch 失效集合。
+            affectedIDs.formUnion(inFlightPatchCounts.keys)
         }
-        if changed { books = next }
+        if changed {
+            books = next
+        }
+        for bookID in affectedIDs {
+            bumpBookMutationRevision(bookID)
+            if (inFlightPatchCounts[bookID] ?? 0) > 0 {
+                requestChange(.progressUpdated(bookID: bookID))
+            }
+        }
+    }
+
+    private func applyingGroupMutations(
+        since generation: Int,
+        to items: [BookshelfItemViewData]
+    ) -> [BookshelfItemViewData] {
+        let relevant = groupMutationsDuringLoad.filter { $0.recordedAtGeneration >= generation }
+        guard !relevant.isEmpty, !items.isEmpty else { return items }
+        var result = items
+        for entry in relevant {
+            switch entry.kind {
+            case .setGroup(let bookIDs, let groupID):
+                for index in result.indices where bookIDs.contains(result[index].bookID) {
+                    result[index].groupID = groupID
+                }
+            case .clearGroup(let groupID):
+                for index in result.indices where result[index].groupID == groupID {
+                    result[index].groupID = nil
+                }
+            }
+        }
+        return result
     }
 
     @discardableResult
