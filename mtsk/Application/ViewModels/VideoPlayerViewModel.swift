@@ -551,7 +551,7 @@ final class VideoPlayerViewModel: ObservableObject {
     private func didJoinBookshelf() {
         guard !isPersistedBookshelfEntry else { return }
         isPersistedBookshelfEntry = true
-        NotificationCenter.default.post(name: .bookshelfDidChange, object: bookID)
+        BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
     }
 
     /// - Returns: 是否真的写了（无保存能力或选集地址为空时为 false）。

@@ -20,6 +20,11 @@ struct MeTabView: View {
     let sourceLibrary: SourceLibraryViewModel
     /// iOS 16.x（path 驱动根栈）上的二级页面推入入口：走根路由值注册，页面内不再挂隐藏 `NavigationLink`（混用会让设置页点按即卡死）。
     var onNavigate: ((AppRoute) -> Void)? = nil
+    /// 作为 iOS 26 底部悬浮导航栏的独立标签页嵌入首页时为 true，保留底栏与统一沉浸顶栏。
+    let embedsInHome: Bool
+    let bottomSafeAreaInset: CGFloat
+    let topContentInset: CGFloat
+    let showsDockHeader: Bool
     @State private var selectedDestination: MeDestination?
     @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
     @State private var showsDictionaryRules = false
@@ -46,18 +51,27 @@ struct MeTabView: View {
         initialDestination: MeDestination? = nil,
         localLibrary: LocalBookLibrary? = nil,
         sourceLibrary: SourceLibraryViewModel,
-        onNavigate: ((AppRoute) -> Void)? = nil
+        onNavigate: ((AppRoute) -> Void)? = nil,
+        embedsInHome: Bool = false,
+        bottomSafeAreaInset: CGFloat = 0,
+        topContentInset: CGFloat = 0,
+        showsDockHeader: Bool = false
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.initialDestination = initialDestination
         self.localLibrary = localLibrary
         self.sourceLibrary = sourceLibrary
         self.onNavigate = onNavigate
+        self.embedsInHome = embedsInHome
+        self.bottomSafeAreaInset = bottomSafeAreaInset
+        self.topContentInset = topContentInset
+        self.showsDockHeader = showsDockHeader
     }
 
-    /// path 驱动的根栈上必须经根路由推入（见 `RootNavigationMechanism.usesPathDrivenStack`）。
+    /// iOS 16.x path 根栈，或作为 iOS 26 悬浮导航栏标签页嵌入首页时，子页面统一经根路由推入：
+    /// 避免设置内改动悬浮栏配置触发外层 `TabView` 重建时把正在编辑的子页面（如悬浮导航栏设置）意外弹出。
     private var usesRootRouteNavigation: Bool {
-        RootNavigationMechanism.usesPathDrivenStack && onNavigate != nil
+        (RootNavigationMechanism.usesPathDrivenStack || embedsInHome) && onNavigate != nil
     }
 
     private func openRoute(_ route: AppRoute) { onNavigate?(route) }
@@ -70,8 +84,24 @@ struct MeTabView: View {
         if usesRootRouteNavigation { openRoute(.meExtra(route)) }
     }
 
+    /// 灯下等透明底主题嵌入悬浮标签页时透出首页山水底，其余主题沿用常规列表画布。
+    private var settingsSurfaceTransparent: Bool {
+        showsDockHeader && HomeHeaderAppearanceKind.active.hasTransparentPageBackground
+    }
+
     var body: some View {
         List {
+            if showsDockHeader {
+                Section {
+                    // 具名顶栏避免手势每帧重建 AnyView；insetGrouped 首节默认自带约 16pt 顶部留白，相减对齐其余三页顶栏高度。
+                    HomeDockHeader(title: String(localized: "设置"), horizontalPadding: 4)
+                        .padding(.top, max(0, topContentInset - 16))
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
+
             if PremiumAvailability.isEntryVisible() {
                 PremiumEntrySection(store: container.entitlementStore)
             }
@@ -154,13 +184,20 @@ struct MeTabView: View {
                 settingsRow(title: String(localized: "搜索设置"), destination: .searchSettings)
                 settingsRow(title: String(localized: "备份与同步"), destination: .cloudBackup)
                     .accessibilityIdentifier("settings.cloudBackup")
-                NavigationLink {
-                    BookshelfBatchExportPage(viewModel: viewModel)
-                } label: {
-                    Text("书架批量导出")
-                        .foregroundStyle(.primary)
-                }
-                .accessibilityIdentifier("settings.bookshelfBatchExport")
+                MeRouteRow(
+                    usesRootRoute: usesRootRouteNavigation,
+                    identifier: "settings.bookshelfBatchExport",
+                    action: { openExtraRoute(.bookshelfBatchExport) },
+                    label: {
+                        HStack {
+                            Text("书架批量导出")
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    },
+                    destination: { BookshelfBatchExportPage(viewModel: viewModel) }
+                )
                 settingsRow(title: String(localized: "存储与缓存管理"), destination: .cacheManagement)
             } header: {
                 Text("搜索与存储")
@@ -177,15 +214,17 @@ struct MeTabView: View {
                 Text("关闭后，App 内的按键、目录和列表操作均不触发振动。")
             }
         }
-        .appReadableListWidth()
+        .modifier(MeTabChromeModifier(
+            embedsInHome: embedsInHome,
+            hasScrollHeader: showsDockHeader,
+            topContentInset: topContentInset,
+            bottomSafeAreaInset: bottomSafeAreaInset,
+            transparentSurface: settingsSurfaceTransparent
+        ))
         .compatibleNestedNavigationDestination(item: $selectedDestination) { destination in
             destinationView(for: destination)
         }
-        .inkScrollBackground()
         .sheet(isPresented: $showsDictionaryRules) { ReaderDictionaryRulesView() }
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.inline)
-        .immersiveNavigationBarCompat()
         .task {
             await viewModel.loadSummary()
         }
@@ -203,7 +242,11 @@ struct MeTabView: View {
             else if selectedDestination == nil { selectedDestination = initialDestination }
         }
         .alert("提示", isPresented: Binding(
-            get: { selectedDestination != .cloudBackup && viewModel.actionMessage != nil },
+            get: {
+                selectedDestination != .cloudBackup
+                    && selectedDestination != .cacheManagement
+                    && viewModel.actionMessage != nil
+            },
             set: { newValue in
                 if !newValue {
                     viewModel.dismissMessage()
@@ -228,7 +271,7 @@ struct MeTabView: View {
 
     private var ttsSettingsRowLabel: some View {
         HStack {
-            Text("听书设置").foregroundStyle(.primary)
+            Text("听书设置").foregroundStyle(.primary).lineLimit(1)
             Spacer()
             Text(ttsProfiles.activeProfile.name).foregroundStyle(.secondary).lineLimit(1)
         }
@@ -241,6 +284,7 @@ struct MeTabView: View {
             HStack {
                 Text(title)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
                 Spacer()
                 if let value, !value.isEmpty {
                     Text(value)
@@ -264,21 +308,89 @@ struct MeTabView: View {
     }
 }
 
-/// 设置页路由行：iOS 16.x path 驱动根栈上经根路由值推入（按钮 + 行高亮），其余系统沿用页面内 NavigationLink。
+private struct MeTabChromeModifier: ViewModifier {
+    let embedsInHome: Bool
+    let hasScrollHeader: Bool
+    let topContentInset: CGFloat
+    let bottomSafeAreaInset: CGFloat
+    let transparentSurface: Bool
+
+    func body(content: Content) -> some View {
+        applyNav(applySurface(applyEmbed(content)))
+    }
+
+    @ViewBuilder
+    private func applyEmbed<V: View>(_ view: V) -> some View {
+        if hasScrollHeader {
+            applyScrollMargins(view)
+                .ignoresSafeArea(.container, edges: Edge.Set([.top, .bottom]))
+                .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder
+    private func applyScrollMargins<V: View>(_ view: V) -> some View {
+        if #available(iOS 17.0, *) {
+            view
+                .contentMargins(.top, 0, for: .scrollContent)
+                .contentMargins(.bottom, bottomSafeAreaInset, for: .scrollContent)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder
+    private func applySurface<V: View>(_ view: V) -> some View {
+        if transparentSurface {
+            let sized = view.frame(maxWidth: AppWideLayout.listWidth).frame(maxWidth: .infinity)
+            if #available(iOS 16.0, *) { sized.scrollContentBackground(.hidden) } else { sized }
+        } else {
+            view.appReadableListWidth().inkScrollBackground()
+        }
+    }
+
+    @ViewBuilder
+    private func applyNav<V: View>(_ view: V) -> some View {
+        if embedsInHome {
+            view
+        } else {
+            view
+                .navigationTitle("设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .immersiveNavigationBarCompat()
+        }
+    }
+}
+
+/// 设置页路由行：走根路由推入时用按钮 + 披露箭头，其余沿用页面内 NavigationLink。
 private struct MeRouteRow<Label: View, Destination: View>: View {
     let usesRootRoute: Bool; var identifier: String? = nil; let action: () -> Void
     @ViewBuilder let label: () -> Label; @ViewBuilder let destination: () -> Destination
 
     var body: some View {
         if usesRootRoute {
-            Button(action: action, label: label).buttonStyle(AppRowHighlightButtonStyle()).accessibilityIdentifier(identifier ?? "")
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    label()
+                        .foregroundStyle(.primary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(AppRowHighlightButtonStyle())
+            .accessibilityIdentifier(identifier ?? "")
         } else {
             NavigationLink(destination: destination, label: label).accessibilityIdentifier(identifier ?? "")
         }
     }
 }
 
-/// 设置页推入页：一级目的地（`MeDestination`）与二级页面（`MeExtraRoute`），`MeTabView` 二级推入与 `RootView` 的 iOS 16 path 根路由共用。
+/// 设置页推入页：一级目的地（`MeDestination`）与二级页面（`MeExtraRoute`），`MeTabView` 二级推入与 `RootView` 的根路由共用。
 struct MeRoutePage: View {
     let route: AppRoute
     @ObservedObject var viewModel: MeViewModel
@@ -303,6 +415,8 @@ struct MeRoutePage: View {
             case .meDestination(.readingStats): ReadingStatsPage(viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository))
             case .meExtra(.themeManager): ThemeManagerView(store: container.skinStore)
             case .meExtra(.appIconSettings): AppIconSettingsView(gate: container.premiumGate)
+            case .meExtra(.homeDockSettings): HomeDockSettingsView()
+            case .meExtra(.bookshelfBatchExport): BookshelfBatchExportPage(viewModel: viewModel)
             case .meExtra(.ttsConfig): TTSConfigSettingsView(onOpenVoicePackManager: { onNavigate?(.meExtra(.voicePackManager)) })
             case .meExtra(.readerInteraction): ReaderInteractionSettingsPage()
             case .meExtra(.voicePackManager): VoicePackManagerView()
@@ -960,6 +1074,14 @@ private struct CacheManagementPage: View {
         } message: { action in
             Text(action.message)
         }
+        .alert("提示", isPresented: Binding(
+            get: { viewModel.actionMessage != nil },
+            set: { if !$0 { viewModel.dismissMessage() } }
+        )) {
+            Button("知道了", role: .cancel) { viewModel.dismissMessage() }
+        } message: {
+            Text(viewModel.actionMessage ?? "")
+        }
         .overlay {
             if viewModel.isClearing {
                 ProgressView("处理中…")
@@ -1469,17 +1591,33 @@ private struct AppearanceSettingsSection: View {
 
     private var themePlazaRowLabel: some View {
         HStack(spacing: 12) {
-            Text("主题广场")
+            Text("主题广场").lineLimit(1)
             Spacer(minLength: 8)
             if store.isReadingImport { ProgressView() }
-            else if !store.installed.isEmpty { Text("已导入 \(store.installed.count) 个").foregroundStyle(.secondary) }
+            else if !store.installed.isEmpty { Text("已导入 \(store.installed.count) 个").foregroundStyle(.secondary).lineLimit(1) }
         }
     }
 
-    private var appIconRowLabel: some View { HStack { Text("应用图标"); PremiumFeatureBadge() } }
+    private var appIconRowLabel: some View {
+        HStack {
+            Text("应用图标").lineLimit(1)
+            PremiumFeatureBadge()
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var homeDockRowLabel: some View {
+        HStack {
+            Text("悬浮导航栏设置").lineLimit(1)
+            Spacer(minLength: 8)
+            Text("\(HomeDockConfiguration.decoded(from: dockConfigRaw).visibleCount) 个")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
 
     var body: some View {
-        let usesRootRoute = RootNavigationMechanism.usesPathDrivenStack && openExtraRoute != nil
+        let usesRootRoute = openExtraRoute != nil
         Section {
             Picker("界面风格", selection: Binding(
                 get: { store.theme.id },
@@ -1534,17 +1672,13 @@ private struct AppearanceSettingsSection: View {
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.homeDock.mode")
 
-            NavigationLink {
-                HomeDockSettingsView()
-            } label: {
-                HStack {
-                    Text("悬浮导航栏设置")
-                    Spacer(minLength: 8)
-                    Text("\(HomeDockConfiguration.decoded(from: dockConfigRaw).visibleCount) 个")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityIdentifier("settings.homeDock.manage")
+            MeRouteRow(
+                usesRootRoute: usesRootRoute,
+                identifier: "settings.homeDock.manage",
+                action: { openExtraRoute?(.homeDockSettings) },
+                label: { homeDockRowLabel },
+                destination: { HomeDockSettingsView() }
+            )
         } header: {
             Text("主题与外观")
         } footer: {

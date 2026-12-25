@@ -126,6 +126,14 @@ actor SQLiteBookExtraRepository: BookExtraRepositoryProtocol {
         )
     }
 
+    func isCustomCoverReferenced(_ fileName: String) async throws -> Bool {
+        let rows = try await database.query(
+            "SELECT 1 AS hit FROM book_extra WHERE custom_cover = ? LIMIT 1;",
+            bindings: [.text(fileName)]
+        )
+        return !rows.isEmpty
+    }
+
     private nonisolated static func makeBookExtraEntry(from row: [String: SQLiteValue]) -> BookExtraEntry {
         BookExtraEntry(
             bookID: row.string("book_id"),
@@ -172,6 +180,10 @@ actor SQLiteBookshelfRemovalRepository: BookshelfRemovalRepositoryProtocol {
             ),
             SQLiteStatement(
                 "DELETE FROM book_extra WHERE book_id = ?;",
+                bindings: [.text(bookID)]
+            ),
+            SQLiteStatement(
+                "DELETE FROM bookshelf_catalog_summary WHERE book_id = ?;",
                 bindings: [.text(bookID)]
             ),
             SQLiteStatement(

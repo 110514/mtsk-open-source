@@ -383,7 +383,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
             try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
         }
         var applied = false
-        defer { if applied { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) } }
+        defer { if applied { BookshelfChangeEvent.post(.bulkReload) } }
         while true {
             try validate(account)
             do {
@@ -434,7 +434,7 @@ final class CloudKitReadingSyncEngine: ObservableObject {
                 }
                 try validate(account)
                 try await store.acknowledge(remoteWinner ?? record, account: account, applyingRemote: remoteWinner != nil)
-                if remoteWinner != nil { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) }
+                if remoteWinner != nil { BookshelfChangeEvent.post(.bulkReload) }
             }
         }
     }

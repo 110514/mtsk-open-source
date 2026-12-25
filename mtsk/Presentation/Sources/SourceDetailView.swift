@@ -425,7 +425,8 @@ struct SourceDetailView: View {
             .task {
                 await refreshAuthorSearchBookshelfKeys(for: vm)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { _ in
+            .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
+                guard BookshelfChangeEvent.decode(from: notification).affectsMembershipOrIdentity else { return }
                 Task { await refreshAuthorSearchBookshelfKeys(for: vm) }
             }
         }
@@ -433,11 +434,9 @@ struct SourceDetailView: View {
 
     private func refreshAuthorSearchBookshelfKeys(for vm: SearchViewModel) async {
         do {
-            let books = try await container.fetchBookshelfUseCase.execute { provisional in
-                vm.updateBookshelfKeys(from: provisional)
-            }
+            let records = try await container.progressRepository.fetchBookshelfIdentityRecords()
             guard !Task.isCancelled else { return }
-            vm.updateBookshelfKeys(from: books)
+            vm.updateBookshelfKeys(from: records)
         } catch {}
     }
 }

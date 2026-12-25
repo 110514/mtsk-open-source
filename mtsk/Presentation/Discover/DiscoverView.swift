@@ -10,7 +10,6 @@ import SwiftUI
 struct DiscoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
@@ -29,7 +28,6 @@ struct DiscoverView: View {
     /// 沉浸式顶部内边距：内容顶到屏幕最上沿后，初始内容靠它让开状态栏 + 透明顶栏。0 = 旧布局。
     let topContentInset: CGFloat
     let onManageSources: () -> Void
-    let onOpenSourceSettings: (String) -> Void
     let onSearch: (String, String?) -> Void
     let onSelectBook: (SearchBookItem) -> Void
     /// 精选/分类卡进入某个入口的完整列表页。iOS 16.x（path 驱动根栈）经根路由值注册推入，
@@ -47,7 +45,6 @@ struct DiscoverView: View {
         bottomSafeAreaInset: CGFloat,
         topContentInset: CGFloat = 0,
         onManageSources: @escaping () -> Void,
-        onOpenSourceSettings: @escaping (String) -> Void,
         onSearch: @escaping (String, String?) -> Void,
         onSelectBook: @escaping (SearchBookItem) -> Void,
         onOpenCollectionList: @escaping (DiscoverFilterEntry) -> Void,
@@ -57,7 +54,6 @@ struct DiscoverView: View {
         self.bottomSafeAreaInset = bottomSafeAreaInset
         self.topContentInset = topContentInset
         self.onManageSources = onManageSources
-        self.onOpenSourceSettings = onOpenSourceSettings
         self.onSearch = onSearch
         self.onSelectBook = onSelectBook
         self.onOpenCollectionList = onOpenCollectionList
@@ -179,13 +175,6 @@ struct DiscoverView: View {
                 ) {
                     if placesActionsInlineInCollections {
                         DiscoverCollectionTrailingActions {
-                            // 新界面吸附时齿轮已在滚动顶栏的书源名同一行，这里不再重复。
-                            if !embedsInDockHeader {
-                                discoverSettingsTrigger {
-                                    DiscoverDengxiaSettingsLabel()
-                                }
-                            }
-                        } controls: {
                             discoverControlsTrigger { _, activeSummary in
                                 DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                             }
@@ -225,25 +214,8 @@ struct DiscoverView: View {
         resolvedDiscoverDisplayMode == .curated
     }
 
-    private var discoverSourceIdentifier: String {
-        guard let alias = viewModel.selectedSource?.alias, !alias.isEmpty else {
-            return "discover.source.none"
-        }
-        return "discover.source.\(alias)"
-    }
-
-    private var placesSettingsInlineWithTabs: Bool {
-        // 新界面吸附时齿轮已移到滚动顶栏的书源名同一行，频道栏不再重复显示。
-        !embedsInDockHeader
-            && !appearance.keepsActionsInSourceRow
-            && !(prefersCurated && canBrowseCollections)
-            && viewModel.exploreControls.isEmpty
-            && !resolveTopTabs().isEmpty
-    }
-
     private var placesActionsInlineInCollections: Bool {
-        !appearance.keepsActionsInSourceRow
-            && prefersCurated
+        prefersCurated
             && canBrowseCollections
             && DiscoverCollectionsLayout.hasMultipleTabs(
                 categoryEntries: viewModel.categoryEntries,
@@ -272,48 +244,18 @@ struct DiscoverView: View {
         .padding(.bottom, AppSpacing.large)
     }
 
-    /// 新界面（悬浮导航栏）里，顶栏已经把「书源名 + 登录 + 书源设置（齿轮）」放在同一行，
-    /// 灯下的书源行再画一遍就是重复入口，这里只保留筛选。
-    private var embedsInDockHeader: Bool { scrollHeader != nil }
-
+    /// 书源切换、登录与书源设置均已由统一发现顶栏承接；正文顶部仅在存在源筛选且未并入标签行时展示筛选入口。
     @ViewBuilder
     private var sourceActionBar: some View {
-        switch appearance {
-        case .dengxia:
-            if embedsInDockHeader {
-                // 书源名、登录与设置都在滚动顶栏同一行；这里只保留筛选入口。
-                if !viewModel.exploreControls.isEmpty {
-                    DiscoverDengxiaTrailingActions {
-                        discoverControlsTrigger { _, activeSummary in
-                            DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
-                        }
-                    }
-                }
-            } else {
-                DiscoverDengxiaSourceRow {
-                    discoverSourceSwitchTrigger {
-                        DiscoverDengxiaSourceTitleLabel(title: currentSourceName)
-                    }
-                } login: {
-                    discoverLoginTrigger { source in
-                        DiscoverDengxiaLoginCapsule {
-                            SourceLoginStatusLabel(source: source, compact: true)
-                        }
-                    }
-                } settings: {
-                    discoverSettingsTrigger {
-                        DiscoverDengxiaSettingsLabel()
-                    }
-                } controls: {
+        if viewModel.selectedSource != nil, !placesActionsInlineInCollections, !viewModel.exploreControls.isEmpty {
+            switch appearance {
+            case .dengxia:
+                DiscoverDengxiaTrailingActions {
                     discoverControlsTrigger { _, activeSummary in
                         DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                     }
                 }
-            }
-        case .classic, .ink, .yelan:
-            if viewModel.selectedSource != nil,
-               !placesActionsInlineInCollections,
-               !viewModel.exploreControls.isEmpty {
+            case .classic, .ink, .yelan:
                 DiscoverStandardSourceActionBar(
                     accent: accent,
                     showsDivider: !(prefersCurated && canBrowseCollections)
@@ -321,41 +263,8 @@ struct DiscoverView: View {
                     discoverControlsTrigger { summary, _ in
                         DiscoverStandardControlsLabel(summary: summary)
                     }
-                } settings: {
-                    // 新界面里齿轮已经在书源名同一行的最右侧，这里只留筛选。
-                    if !embedsInDockHeader {
-                        discoverSettingsTrigger {
-                            DiscoverStandardSettingsLabel()
-                        }
-                    }
                 }
             }
-        }
-    }
-
-    private func discoverSourceSwitchTrigger<Label: View>(
-        @ViewBuilder label: () -> Label
-    ) -> some View {
-        Button {
-            viewModel.isSourceSheetPresented = true
-        } label: {
-            label()
-        }
-        .buttonStyle(AppPressableButtonStyle())
-        .accessibilityLabel("当前书源\(currentSourceName)，切换书源")
-        .accessibilityIdentifier(discoverSourceIdentifier)
-    }
-
-    private func discoverLoginTrigger<Label: View>(
-        @ViewBuilder label: @escaping (StoredSource) -> Label
-    ) -> some View {
-        DiscoverSourceLoginButton(
-            source: viewModel.selectedSource,
-            container: container,
-            viewModel: viewModel,
-            authCoordinator: authCoordinator
-        ) { source in
-            label(source)
         }
     }
 
@@ -377,18 +286,6 @@ struct DiscoverView: View {
             .accessibilityValue(Text(summary))
             .accessibilityIdentifier("discover.source.controls")
         }
-    }
-
-    @ViewBuilder
-    private func discoverSettingsTrigger<Label: View>(
-        @ViewBuilder label: @escaping () -> Label
-    ) -> some View {
-        DiscoverSourceSettingsButton(
-            source: viewModel.selectedSource,
-            viewModel: viewModel,
-            onOpenSettings: onOpenSourceSettings,
-            label: label
-        )
     }
 
     /// 当前已选条件的简短摘要，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值时为 nil。
@@ -469,21 +366,10 @@ struct DiscoverView: View {
         let tabs = resolveTopTabs()
         if !tabs.isEmpty {
             VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    if appearance.tabBarStyle != .classicUnderline {
-                        inkTopTabBar(tabs)
-                    } else {
-                        classicTopTabBar(tabs)
-                    }
-                    if placesSettingsInlineWithTabs {
-                        discoverSettingsTrigger {
-                            DiscoverStandardSettingsLabel()
-                                .foregroundStyle(accent)
-                        }
-                        .padding(.trailing, AppSpacing.small)
-                    }
-                }
-                if appearance.tabBarStyle == .classicUnderline {
+                if appearance.tabBarStyle != .classicUnderline {
+                    inkTopTabBar(tabs)
+                } else {
+                    classicTopTabBar(tabs)
                     Divider()
                         .overlay(Color(.separator).opacity(0.35))
                 }
@@ -914,8 +800,7 @@ struct DiscoverView: View {
     }
 }
 
-/// 发现页的书源设置（齿轮）入口：发现页书源行与悬浮顶栏（底部导航栏开启时）的书源行共用，
-/// 统一点击动作（记录设置往返基线 → 打开书源详情 / 设置）与无障碍标识；没有已选书源时不显示。
+/// 发现页顶栏菜单共用的书源设置入口：统一点击动作（记录设置往返基线 → 打开书源详情）与无障碍标识；无已选书源时不显示。
 struct DiscoverSourceSettingsButton<Label: View>: View {
     let source: StoredSource?
     @ObservedObject var viewModel: DiscoverViewModel
@@ -930,13 +815,26 @@ struct DiscoverSourceSettingsButton<Label: View>: View {
             } label: {
                 label()
             }
-            .buttonStyle(AppPressableButtonStyle())
             .accessibilityLabel("书源设置")
             .accessibilityIdentifier("discover.source.settings")
         }
     }
 }
 
+/// 发现页顶栏与无悬浮栏切页的行为策略（集中决策，便于单测验证）。
+enum DiscoverHeaderPolicy {
+    /// 顶栏是否展示搜索按钮：
+    /// - 无底部悬浮栏时常驻展示（否则发现页无快捷搜索入口）；
+    /// - 开启底部悬浮栏时，仅在用户手动关闭底栏搜索按钮后自动补位，避免与底栏重复。
+    static func showsSearchButton(isDockMode: Bool, dockHasSearch: Bool) -> Bool {
+        !isDockMode || !dockHasSearch
+    }
+
+    /// 无悬浮栏模式下切入发现页是否启用不透明右滑推入（减弱动态效果时改用零重影瞬切）。
+    static func usesOpaqueTrailingSlide(isStandaloneLegacy: Bool, reduceMotion: Bool) -> Bool {
+        isStandaloneLegacy && !reduceMotion
+    }
+}
 private struct DiscoverWidthPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -951,12 +849,13 @@ private enum CategoryFlowMetrics {
     static let lineHeight: CGFloat = 28
 }
 
-private extension View {
-    /// iOS 16+ 用半屏/全屏两档；iOS 15 保持系统默认的全屏弹窗。
+extension View {
+    /// iOS 16+ 用半屏/全屏两档（可选拖拽指示条）；iOS 15 保持系统默认的全屏弹窗。
     @ViewBuilder
-    func discoverSheetDetents() -> some View {
+    func discoverSheetDetents(showsDragIndicator: Bool = false) -> some View {
         if #available(iOS 16.0, *) {
             presentationDetents([.medium, .large])
+                .presentationDragIndicator(showsDragIndicator ? .visible : .automatic)
         } else {
             self
         }

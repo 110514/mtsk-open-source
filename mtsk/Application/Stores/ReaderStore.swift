@@ -1547,6 +1547,7 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    @discardableResult
     func flushProgressSaveInBackground(
         chapterID: String,
         chapterURL: String,
@@ -1555,7 +1556,7 @@ final class ReaderStore: ObservableObject {
         sourceID: String,
         update: ReaderProgressUpdate,
         notifyBookshelfWhenSaved: Bool = false
-    ) {
+    ) -> Task<Void, Never> {
         let clampedUpdate = clampedProgressUpdate(update)
         lastProgressUpdate = clampedUpdate
         lastSavedOffset = Double(clampedUpdate.pageIndex)
@@ -1570,12 +1571,12 @@ final class ReaderStore: ObservableObject {
         )
         debouncedProgressSaveTask?.cancel()
         debouncedProgressSaveTask = nil
-        Task { [self] in
+        return Task { [self] in
             await self.persist(snapshot: snapshot)
             // 书架只在启动、下拉和少数事件时重载，读完退回书架看到的还是旧进度；
             // 退出阅读页时进度落盘后通知一次（不在每次翻页保存时通知，避免打扰其他监听者）。
             if notifyBookshelfWhenSaved {
-                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                BookshelfChangeEvent.post(.progressUpdated(bookID: snapshot.bookID))
             }
         }
     }
@@ -2211,7 +2212,7 @@ final class ReaderStore: ObservableObject {
             )
         }
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         if prepared.isPartialCatalog {
             // 换源只解析到当前章附近：正文已经打开，后台补齐完整目录（与懒加载入口一致）。
@@ -2403,6 +2404,7 @@ final class ReaderStore: ObservableObject {
         debouncedProgressSaveTask = nil
         catalogSyncTask?.cancel()
         catalogSyncTask = nil
+        Task { await fetchChapterListUseCase.pauseCatalogSessions() }
         cancelReaderLoads()
     }
 

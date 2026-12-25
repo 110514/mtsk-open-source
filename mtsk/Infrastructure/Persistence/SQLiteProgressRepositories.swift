@@ -177,46 +177,123 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         try await fetchProgressSnapshots(bookshelfOnly: true, limit: limit)
     }
 
-    private func fetchProgressSnapshots(bookshelfOnly: Bool, limit: Int) async throws -> [BookshelfProgressSnapshot] {
-        // Read both halves of the atomic comic write in the same SQLite snapshot.
-        let whereClause = bookshelfOnly ? "WHERE p.in_bookshelf != 0 " : ""
+    func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
         let rows = try await database.query(
             """
-            SELECT p.*, c.chapter_index AS comic_chapter_index, c.chapter_url AS comic_chapter_url,
-                c.page_index AS comic_page_index, c.page_count AS comic_page_count,
-                c.progress_in_page AS comic_progress_in_page, c.mode AS comic_mode,
-                c.updated_at AS comic_updated_at, e.group_id AS shelf_group_id,
-                e.custom_cover, e.stop_update, e.total_chapter_num, e.extra_json
+            SELECT \(Self.bookshelfProgressSnapshotColumns)
             FROM reading_progress p
             LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
             LEFT JOIN book_extra e ON e.book_id = p.book_id
-            \(whereClause)ORDER BY p.updated_at DESC LIMIT ?;
+            LEFT JOIN bookshelf_catalog_summary s ON s.book_id = p.book_id
+            WHERE p.id = ? AND p.in_bookshelf != 0
+            LIMIT 1;
+            """,
+            bindings: [.text(bookID)]
+        )
+        return rows.first.map { Self.makeProgressSnapshot(from: $0, hasJoinedCatalogSummary: true) }
+    }
+
+    func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord] {
+        let rows = try await database.query(
+            """
+            SELECT p.book_id, p.book_title, p.author, e.extra_json
+            FROM reading_progress p
+            LEFT JOIN book_extra e ON e.book_id = p.book_id
+            WHERE p.in_bookshelf != 0;
+            """
+        )
+        return rows.map { row in
+            let bookID = row.string("book_id")
+            let rawTitle = row.optionalString("book_title") ?? ""
+            let fallbackTitle = rawTitle.isEmpty ? "未命名书籍" : rawTitle
+            let customTitle = BookExtraEntry(bookID: bookID, extraJSON: row.optionalString("extra_json")).customTitle
+            let rawAuthor = row.optionalString("author") ?? ""
+            return BookshelfIdentityRecord(
+                bookID: bookID,
+                title: customTitle ?? fallbackTitle,
+                originalTitle: rawTitle,
+                author: rawAuthor.isEmpty ? "未知作者" : rawAuthor
+            )
+        }
+    }
+
+    private static let baseProgressSnapshotColumns = """
+        p.*, c.chapter_index AS comic_chapter_index, c.chapter_url AS comic_chapter_url,
+        c.page_index AS comic_page_index, c.page_count AS comic_page_count,
+        c.progress_in_page AS comic_progress_in_page, c.mode AS comic_mode,
+        c.updated_at AS comic_updated_at, e.group_id AS shelf_group_id,
+        e.custom_cover, e.stop_update, e.total_chapter_num, e.extra_json
+        """
+
+    private static let bookshelfProgressSnapshotColumns = """
+        \(baseProgressSnapshotColumns),
+        s.source_id AS summary_source_id, s.cache_chapter_list_url AS summary_cache_url,
+        s.cache_fetched_at AS summary_cache_fetched_at, s.chapter_count AS summary_chapter_count,
+        s.latest_chapter_title AS summary_latest_chapter_title, s.catalog_url AS summary_catalog_url
+        """
+
+    private func fetchProgressSnapshots(bookshelfOnly: Bool, limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        // 仅书架视图需要目录摘要：足迹页走三表联查，避免无谓 JOIN bookshelf_catalog_summary。
+        let columns = bookshelfOnly ? Self.bookshelfProgressSnapshotColumns : Self.baseProgressSnapshotColumns
+        let summaryJoin = bookshelfOnly ? "LEFT JOIN bookshelf_catalog_summary s ON s.book_id = p.book_id\n            " : ""
+        let whereClause = bookshelfOnly ? "WHERE p.in_bookshelf != 0 " : ""
+        let rows = try await database.query(
+            """
+            SELECT \(columns)
+            FROM reading_progress p
+            LEFT JOIN comic_reading_progress c ON c.book_id = p.book_id
+            LEFT JOIN book_extra e ON e.book_id = p.book_id
+            \(summaryJoin)\(whereClause)ORDER BY p.updated_at DESC LIMIT ?;
             """,
             bindings: [.integer(Int64(max(1, limit)))]
         )
-        return rows.map { row in
-            let comic = row.optionalDouble("comic_updated_at").map { updatedAt in
-                BookshelfProgressSnapshot.ComicPosition(
-                    chapterIndex: Int(row.integer("comic_chapter_index")),
-                    chapterURL: row.string("comic_chapter_url"),
-                    pageIndex: Int(row.integer("comic_page_index")),
-                    pageCount: Int(row.integer("comic_page_count")),
-                    progressInPage: row.double("comic_progress_in_page"),
-                    mode: row.string("comic_mode"),
-                    updatedAt: Date(timeIntervalSince1970: updatedAt)
+        return rows.map { Self.makeProgressSnapshot(from: $0, hasJoinedCatalogSummary: bookshelfOnly) }
+    }
+
+    private static func makeProgressSnapshot(
+        from row: [String: SQLiteValue],
+        hasJoinedCatalogSummary: Bool
+    ) -> BookshelfProgressSnapshot {
+        let comic = row.optionalDouble("comic_updated_at").map { updatedAt in
+            BookshelfProgressSnapshot.ComicPosition(
+                chapterIndex: Int(row.integer("comic_chapter_index")),
+                chapterURL: row.string("comic_chapter_url"),
+                pageIndex: Int(row.integer("comic_page_index")),
+                pageCount: Int(row.integer("comic_page_count")),
+                progressInPage: row.double("comic_progress_in_page"),
+                mode: row.string("comic_mode"),
+                updatedAt: Date(timeIntervalSince1970: updatedAt)
+            )
+        }
+        let entry = Self.makeProgressEntry(from: row)
+        let display = BookExtraEntry(
+            bookID: entry.bookID,
+            customCover: row.optionalString("custom_cover"),
+            groupID: row.optionalString("shelf_group_id"),
+            stopUpdate: row.integer("stop_update") != 0,
+            totalChapterNum: Int(row.integer("total_chapter_num")),
+            extraJSON: row.optionalString("extra_json")
+        )
+        let summary: BookshelfCatalogSummary? = hasJoinedCatalogSummary
+            ? row.optionalString("summary_source_id").map { sourceID in
+                BookshelfCatalogSummary(
+                    bookID: entry.bookID,
+                    sourceID: sourceID,
+                    cacheChapterListURL: row.string("summary_cache_url"),
+                    cacheFetchedAt: row.double("summary_cache_fetched_at"),
+                    chapterCount: Int(row.integer("summary_chapter_count")),
+                    latestChapterTitle: row.optionalString("summary_latest_chapter_title"),
+                    catalogURL: row.optionalString("summary_catalog_url")
                 )
             }
-            let entry = Self.makeProgressEntry(from: row)
-            let display = BookExtraEntry(
-                bookID: entry.bookID,
-                customCover: row.optionalString("custom_cover"),
-                groupID: row.optionalString("shelf_group_id"),
-                stopUpdate: row.integer("stop_update") != 0,
-                totalChapterNum: Int(row.integer("total_chapter_num")),
-                extraJSON: row.optionalString("extra_json")
-            )
-            return BookshelfProgressSnapshot(entry: entry, comic: comic, extra: display)
-        }
+            : nil
+        return BookshelfProgressSnapshot(
+            entry: entry,
+            comic: comic,
+            extra: display,
+            catalogSummary: summary,
+            hasJoinedCatalogSummary: hasJoinedCatalogSummary
+        )
     }
 
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws {

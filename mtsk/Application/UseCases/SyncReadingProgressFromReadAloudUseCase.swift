@@ -80,7 +80,7 @@ struct SyncReadingProgressFromReadAloudUseCase {
                 isLocal: false,
                 lastReadAt: listening.updatedAt
             )
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.progressUpdated(bookID: existing.bookID))
         }
         return true
     }

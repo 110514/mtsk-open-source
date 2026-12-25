@@ -798,7 +798,9 @@ final class AudioBookPlayerViewModel: ObservableObject {
             if belongsToShelf {
                 isPersistedBookshelfEntry = true
                 if !wasInBookshelf || notifyBookshelf {
-                    NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                    BookshelfChangeEvent.post(
+                        !wasInBookshelf ? .bookUpserted(bookID: bookID) : .progressUpdated(bookID: bookID)
+                    )
                 }
             }
         } catch {
@@ -816,7 +818,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         defer { isAddingToBookshelf = false }
         try await persistProgress(isInBookshelf: true, shouldCacheCover: true)
         isPersistedBookshelfEntry = true
-        NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+        BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
     }
 
     private func persistProgress(isInBookshelf: Bool, shouldCacheCover: Bool) async throws {

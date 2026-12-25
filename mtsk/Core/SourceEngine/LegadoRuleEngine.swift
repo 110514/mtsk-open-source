@@ -2405,6 +2405,33 @@ final class LegadoRuleAnalyzer {
         return lines.joined(separator: " ")
     }
 
+    private static let legadoWrappedScriptCache: NSCache<JSRuntime.ScriptCacheKey, JSRuntime.ScriptCacheKey> = {
+        let cache = NSCache<JSRuntime.ScriptCacheKey, JSRuntime.ScriptCacheKey>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 8 * 1_024 * 1_024
+        return cache
+    }()
+
+    private func cachedLegadoWrappedScript(
+        body: String,
+        executionContext: LegadoJavaExecutionContext,
+        usesSharedJSLib: Bool
+    ) -> String {
+        let cacheKey = JSRuntime.ScriptCacheKey("\(executionContext.rawValue)|\(usesSharedJSLib ? "1" : "0")|\(body)")
+        if let cached = Self.legadoWrappedScriptCache.object(forKey: cacheKey) {
+            return cached.text
+        }
+        let executable = makeLegadoExecutable(
+            body: body,
+            dictionary: [:],
+            executionContext: executionContext,
+            usesSharedJSLib: usesSharedJSLib
+        )
+        let wrapped = JSRuntime.ScriptCacheKey("@js:\nreturn \(executable)")
+        Self.legadoWrappedScriptCache.setObject(wrapped, forKey: cacheKey, cost: wrapped.text.utf8.count)
+        return wrapped.text
+    }
+
     private func makeLegadoExecutable(
         body: String,
         dictionary: [String: Any],
@@ -2565,11 +2592,10 @@ final class LegadoRuleAnalyzer {
         let body = prepared.body
         let dictionary = prepared.dictionary
         let evaluationState = prepared.evaluationState
-        let executable = makeLegadoExecutable(
+        let wrappedScript = cachedLegadoWrappedScript(
             body: body,
-            dictionary: dictionary,
             executionContext: executionContext,
-            usesSharedJSLib: !(params.config["jsLib"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            usesSharedJSLib: (params.config["jsLib"] as? String).map { !JSRuntime.isBlank($0) } ?? false
         )
         let javascriptResult: Any? = {
             // Only a direct result.split(...) call requires Rhino's native
@@ -2612,7 +2638,7 @@ final class LegadoRuleAnalyzer {
             return result
         }()
         let output = try javaScriptRuntime.evaluateSync(
-            script: "@js:\nreturn \(executable)",
+            script: wrappedScript,
             config: params.config,
             params: dictionary,
             result: (javascriptResult != nil && !(javascriptResult is NSNull))

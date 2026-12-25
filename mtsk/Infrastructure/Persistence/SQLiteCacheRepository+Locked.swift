@@ -46,11 +46,16 @@ extension SQLiteCacheRepository {
         return try await decodeChapterCacheLocked(row)
     }
 
-    /// One bounded query/validation batch. The caller releases the cache gate
-    /// between invocations; a cancelled batch never treats cancellation as corruption.
-    func cachedChapterIDsLocked(
-        sourceID: String, queryIDs: [String], requestedByQueryID: [String: Set<String>]
-    ) async throws -> Set<String> {
+    struct MarkScanRowCandidate: Sendable {
+        let id: String
+        let filePath: String
+        let hasInlineContent: Bool
+    }
+
+    /// 独占门内仅读取索引与内联状态，不在门内执行磁盘读或 JSON 解码。
+    func fetchMarkScanRowsLocked(
+        sourceID: String, queryIDs: [String]
+    ) async throws -> [MarkScanRowCandidate] {
         try Task.checkCancellation()
         guard !queryIDs.isEmpty else { return [] }
         let placeholders = Array(repeating: "?", count: queryIDs.count).joined(separator: ",")
@@ -59,48 +64,56 @@ extension SQLiteCacheRepository {
                 "WHERE source_id = ? AND id IN (\(placeholders));",
             bindings: [.text(sourceID)] + queryIDs.map(SQLiteValue.text)
         )
-        var cachedIDs = Set<String>()
-        var staleIDs = Set<String>()
+        return rows.map { row in
+            MarkScanRowCandidate(
+                id: row.string("id"),
+                filePath: row.string("file_path"),
+                hasInlineContent: !row.string("raw_content").isEmpty || !row.string("clean_content").isEmpty
+            )
+        }
+    }
+
+    /// 门内二次核验待删陈旧行：若期间并发写入了有效载荷则保留并补回命中集合。
+    func removeConfirmedStaleRowsLocked(
+        ids: [String], requestedByQueryID: [String: Set<String>]
+    ) async throws -> Set<String> {
+        try Task.checkCancellation()
+        let uniqueIDs = Array(Set(ids.filter { !$0.isEmpty }))
+        guard !uniqueIDs.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: uniqueIDs.count).joined(separator: ",")
+        let rows = try await database.query(
+            "SELECT id, file_path, raw_content, clean_content FROM chapter_cache WHERE id IN (\(placeholders));",
+            bindings: uniqueIDs.map(SQLiteValue.text)
+        )
+        var confirmedStale: [String] = []
+        var recoveredIDs = Set<String>()
         for row in rows {
-            try Task.checkCancellation()
             let cacheID = row.string("id")
             let filePath = row.string("file_path")
-            let hasPayload: Bool
-            if filePath.isEmpty {
-                hasPayload = !row.string("raw_content").isEmpty || !row.string("clean_content").isEmpty
-            } else {
-                try await markScanObserver?(.willReadPayload)
-                try Task.checkCancellation()
-                do {
-                    let payload = try fileStore.read(filePath: filePath)
-                    hasPayload = payload.map { !$0.rawContent.isEmpty || !$0.cleanContent.isEmpty } ?? false
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    hasPayload = false
-                }
-                try Task.checkCancellation()
-                try await markScanObserver?(.didReadPayload)
-                try Task.checkCancellation()
-            }
+            let hasPayload = filePath.isEmpty
+                ? (!row.string("raw_content").isEmpty || !row.string("clean_content").isEmpty)
+                : fileStore.hasNonEmptyPayload(filePath: filePath)
             if hasPayload {
-                cachedIDs.formUnion(requestedByQueryID[cacheID] ?? [])
+                recoveredIDs.formUnion(requestedByQueryID[cacheID] ?? [])
             } else {
-                staleIDs.insert(cacheID)
+                confirmedStale.append(cacheID)
             }
         }
-        try Task.checkCancellation()
-        if !staleIDs.isEmpty { try await removeLocked(ids: Array(staleIDs)) }
-        return cachedIDs
+        if !confirmedStale.isEmpty {
+            try await removeLocked(ids: confirmedStale)
+        }
+        return recoveredIDs
     }
 
     func decodeChapterCacheLocked(_ row: [String: SQLiteValue]) async throws -> ChapterCacheEntry? {
         let id = row.string("id")
         let sourceID = row.string("source_id")
         let chapterURL = row.string("chapter_url")
-        let bookURL = row.optionalString("book_url")
+        let storedBookURL = row.optionalString("book_url")
+        let bookURL = storedBookURL
             ?? Self.legacyBookURL(cacheID: id, sourceID: sourceID, chapterURL: chapterURL)
         let fetchedAt = Date(timeIntervalSince1970: row.double("fetched_at"))
+        let lastAccessAt = row.double("last_access_at")
         let title = row.optionalString("title")
         let filePath = row.string("file_path")
 
@@ -117,11 +130,17 @@ extension SQLiteCacheRepository {
                 try await removeLocked(ids: [id])
                 return nil
             }
-            try await database.execute(
-                "UPDATE chapter_cache SET last_access_at = ?, book_url = ?, file_path = ? WHERE id = ?;",
-                bindings: [.double(Date().timeIntervalSince1970), bookURL.map(SQLiteValue.text) ?? .null,
-                           .text(fileStore.canonicalKey(filePath)), .text(id)]
-            )
+            let canonicalPath = fileStore.canonicalKey(filePath)
+            let now = Date().timeIntervalSince1970
+            let needsMetadataRepair = (storedBookURL == nil && bookURL != nil) || canonicalPath != filePath
+            let needsAccessTouch = (now - lastAccessAt) >= Self.lastAccessTouchInterval
+            if needsMetadataRepair || needsAccessTouch {
+                try await database.execute(
+                    "UPDATE chapter_cache SET last_access_at = ?, book_url = ?, file_path = ? WHERE id = ?;",
+                    bindings: [.double(now), bookURL.map(SQLiteValue.text) ?? .null,
+                               .text(canonicalPath), .text(id)]
+                )
+            }
             return ChapterCacheEntry(
                 sourceID: sourceID,
                 chapterURL: chapterURL,
@@ -392,21 +411,34 @@ extension SQLiteCacheRepository {
         let uniqueIDs = Array(Set(ids.filter { !$0.isEmpty }))
         guard !uniqueIDs.isEmpty else { return }
 
-        let placeholders = Array(repeating: "?", count: uniqueIDs.count).joined(separator: ",")
-        let rows = try await database.query(
-            "SELECT file_path FROM chapter_cache WHERE id IN (\(placeholders));",
-            bindings: uniqueIDs.map(SQLiteValue.text)
-        )
-        let statements = uniqueIDs.map { id in
-            SQLiteStatement(
-                "DELETE FROM chapter_cache WHERE id = ?;",
-                bindings: [.text(id)]
+        // SQLite 绑定参数上限 999，分块取 500 并在单事务内批量删除。
+        let chunkSize = 500
+        var existingRowCount = 0
+        var filePaths = Set<String>()
+        var statements: [SQLiteStatement] = []
+        for start in stride(from: 0, to: uniqueIDs.count, by: chunkSize) {
+            let batch = Array(uniqueIDs[start..<min(start + chunkSize, uniqueIDs.count)])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            let bindings = batch.map(SQLiteValue.text)
+            let rows = try await database.query(
+                "SELECT file_path FROM chapter_cache WHERE id IN (\(placeholders));",
+                bindings: bindings
+            )
+            existingRowCount += rows.count
+            for row in rows {
+                filePaths.insert(row.string("file_path"))
+            }
+            statements.append(
+                SQLiteStatement(
+                    "DELETE FROM chapter_cache WHERE id IN (\(placeholders));",
+                    bindings: bindings
+                )
             )
         }
         try await database.executeTransaction(statements)
 
-        if !rows.isEmpty { notifyChapterContentChange() }
-        try await removeUnreferencedPayloadsLocked(Set(rows.map { $0.string("file_path") }))
+        if existingRowCount > 0 { notifyChapterContentChange() }
+        try await removeUnreferencedPayloadsLocked(filePaths)
     }
 
     /// Called under the shared cache gate, after the SQL mutation. Payloads are
@@ -416,8 +448,16 @@ extension SQLiteCacheRepository {
         guard !candidates.isEmpty else { return }
         // Both queries use the file_path index. Canonicalize only legacy absolute
         // paths, including paths from an older iOS container, rather than scanning all rows.
-        let absoluteRows = try await database.query("SELECT DISTINCT file_path FROM chapter_cache WHERE file_path GLOB '/*';")
-        var referenced = Set(absoluteRows.map { fileStore.canonicalKey($0.string("file_path")) })
+        // Once confirmed absent, skip the GLOB '/*' scan on subsequent deletions.
+        var referenced: Set<String> = []
+        if mayContainLegacyAbsoluteFilePaths {
+            let absoluteRows = try await database.query("SELECT DISTINCT file_path FROM chapter_cache WHERE file_path GLOB '/*';")
+            if absoluteRows.isEmpty {
+                mayContainLegacyAbsoluteFilePaths = false
+            } else {
+                referenced = Set(absoluteRows.map { fileStore.canonicalKey($0.string("file_path")) })
+            }
+        }
         let keys = Array(candidates.subtracting(referenced))
         for start in stride(from: 0, to: keys.count, by: 256) {
             let batch = Array(keys[start..<min(start + 256, keys.count)])
@@ -450,16 +490,20 @@ extension SQLiteCacheRepository {
             """
         )
         var totalBytes = rows.reduce(0) { $0 + Int($1.integer("byte_count")) }
-        guard totalBytes > max(maxBytes, 0) else { return }
+        let limit = max(maxBytes, 0)
+        guard totalBytes > limit else { return }
 
+        var idsToRemove: [String] = []
         for row in rows {
             let id = row.string("id")
             guard !protectedIDs.contains(id) else { continue }
-            try await removeLocked(ids: [id])
+            idsToRemove.append(id)
             totalBytes -= Int(row.integer("byte_count"))
-            if totalBytes <= max(maxBytes, 0) {
+            if totalBytes <= limit {
                 break
             }
         }
+        guard !idsToRemove.isEmpty else { return }
+        try await removeLocked(ids: idsToRemove)
     }
 }

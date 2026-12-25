@@ -44,7 +44,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
                 XCTFail("Home dock did not render on iOS 26+ (white screen or new home UI regression)")
                 return
             }
-            // 底栏单独出现时首页仍可能是空白页。验证可交互的顶栏、书架及夹具书籍。
+            // 底栏单独出现时首页仍可能是空白页。验证可交互的顶栏导入按钮、书架及夹具书籍。
             let shelf = app.scrollViews["bookshelf.scroll"].firstMatch
             XCTAssertTrue(shelf.waitForExistence(timeout: 10))
             let importButton = app.buttons["root.siteManager.button"].firstMatch
@@ -87,7 +87,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             return
         }
 
-        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.stats", "home.dock.search"] {
+        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.stats", "home.dock.settings", "home.dock.search"] {
             XCTAssertTrue(
                 app.dockItem(identifier).waitForExistence(timeout: 5),
                 "Missing dock item: \(identifier)"

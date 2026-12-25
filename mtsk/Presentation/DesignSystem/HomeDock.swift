@@ -45,7 +45,7 @@ enum HomeDockItemCategory: String, CaseIterable {
 }
 
 enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
-    case shelf, discover, stats, search, importBooks, settings
+    case shelf, discover, stats, settings, importBooks, search
 
     var id: String { rawValue }
 
@@ -54,9 +54,9 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .shelf: return String(localized: "书架")
         case .discover: return String(localized: "发现")
         case .stats: return String(localized: "统计")
-        case .search: return String(localized: "搜索")
-        case .importBooks: return String(localized: "添加书籍")
         case .settings: return String(localized: "设置")
+        case .importBooks: return String(localized: "添加书籍")
+        case .search: return String(localized: "搜索")
         }
     }
 
@@ -66,9 +66,9 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .shelf: return "book"
         case .discover: return "safari"
         case .stats: return "chart.bar.xaxis"
-        case .search: return "magnifyingglass"
-        case .importBooks: return "plus"
         case .settings: return "gearshape.fill"
+        case .importBooks: return "plus"
+        case .search: return "magnifyingglass"
         }
     }
 
@@ -77,7 +77,8 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .shelf: return .bookshelf
         case .discover: return .discover
         case .stats: return .stats
-        case .search, .importBooks, .settings: return nil
+        case .settings: return .settings
+        case .search, .importBooks: return nil
         }
     }
 
@@ -96,18 +97,10 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
     var requiresStatsEnabled: Bool { self == .stats }
     /// 工具候选：默认不占用导航栏位置，需要时在设置里开启。
     var category: HomeDockItemCategory {
-        switch self {
-        case .importBooks, .settings: return .tools
-        default: return .navigation
-        }
+        self == .importBooks ? .tools : .navigation
     }
     var isCandidateFeature: Bool { category == .tools }
-    var isDefaultEnabled: Bool {
-        switch self {
-        case .importBooks, .settings: return false
-        default: return true
-        }
-    }
+    var isDefaultEnabled: Bool { !isCandidateFeature }
 }
 
 struct HomeDockConfiguration: Equatable {
@@ -168,6 +161,8 @@ struct HomeDockConfiguration: Equatable {
     }
 
     /// 去重、补齐缺失项、强制固定项开启、限制可见数量，并把固定末尾项挪到最后。
+    /// 已显式存在的条目标记（如 `settings: false`）在此原样保留；旧版持久化默认四项的升级由
+    /// `HomeDockLegacyPreferences.migrateIfNeeded(in:)` 执行一次性版本迁移。
     private static func normalized(_ raw: [Entry]) -> [Entry] {
         var seen: Set<HomeDockItemID> = []
         var result = raw.filter { seen.insert($0.id).inserted }
@@ -180,6 +175,13 @@ struct HomeDockConfiguration: Equatable {
             return entry
         }
         var visible = result.filter(\.isEnabled).count
+        // 超出上限时优先裁掉非末尾固定项（如新增的默认项），避免旧局部配置补齐时把末尾搜索误关闭。
+        for index in result.indices.reversed()
+            where visible > maxVisible && result[index].isEnabled
+                && !result[index].id.isAlwaysShown && !result[index].id.isPinnedLast {
+            result[index].isEnabled = false
+            visible -= 1
+        }
         for index in result.indices.reversed()
             where visible > maxVisible && result[index].isEnabled && !result[index].id.isAlwaysShown {
             result[index].isEnabled = false
@@ -204,10 +206,14 @@ enum HomeDockLegacyPreferences {
     static let autoShrinkKey = "ui.homeDock.autoShrink.v1"
 
     static let allKeys: [String] = [orderKey, displayModeKey, positionKey, autoShrinkKey]
+    /// 一次性版本迁移标记：升级旧版默认四项配置（含基线完整 6 项编码中的 `settings: false`）为新版默认五项；
+    /// 置位后即使用户在设置中主动关闭「设置」，后续启动也不会再次强制开启。
+    static let settingsDefaultMigrationKey = "ui.homeDock.migration.settingsDefault.v1"
 
     /// 旧 `HomeDockDisplayMode.iconOnly` 的原始值；其余值按「图标 + 文字」处理。
     private static let iconOnlyDisplayModeRaw = 1
     private static let defaultOrder: [HomeDockItemID] = [.shelf, .discover, .stats, .search, .importBooks]
+    private static let legacyDefaultVisibleItems: [HomeDockItemID] = [.shelf, .discover, .stats, .search]
 
     /// 旧 `HomeDockLayout.decode` 的等价实现：按旧存储顺序解码按键，去重、忽略未知值并补齐必需项。
     static func items(fromLegacyOrder raw: String) -> [HomeDockItemID] {
@@ -294,7 +300,43 @@ enum HomeDockLegacyPreferences {
         // 系统原生标签栏没有停靠位置与自动收缩开关，旧值直接清理。
         defaults.removeObject(forKey: positionKey)
         defaults.removeObject(forKey: autoShrinkKey)
+
+        // 一次性版本迁移：仅在首次升级且本地配置仍为旧版默认四项（未改顺序也未增删开关）时补齐「设置」。
+        if !defaults.bool(forKey: settingsDefaultMigrationKey) {
+            if let raw = defaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey),
+               let upgraded = upgradedLegacyDefaultConfiguration(from: raw),
+               let encoded = upgraded.encodedJSONString() {
+                defaults.set(encoded, forKey: HomeDockConfiguration.dockConfigStorageKey)
+                didMigrate = true
+            }
+            defaults.set(true, forKey: settingsDefaultMigrationKey)
+        }
         return didMigrate
+    }
+
+    /// 识别旧版默认四项配置并一次性升级为新版 `.standard`（五项，含「设置」）：
+    /// - 基线 `37c6ac7` 完整 6 项默认编码（`shelf/discover/stats/search` 开启，`importBooks/settings` 关闭）→ 升级为 `.standard`；
+    /// - 更早省略 `settings` 字段的 5 项默认编码（`importBooks` 关闭）→ 规范化写入 `.standard` 顺序；
+    /// - 满 5 项自定义、关闭了统计/搜索、调整过顺序或已开启「设置」的配置均返回 `nil` 原样保留。
+    private static func upgradedLegacyDefaultConfiguration(from raw: String) -> HomeDockConfiguration? {
+        guard let data = raw.data(using: .utf8),
+              let rawEntries = try? JSONDecoder().decode([HomeDockConfiguration.Entry].self, from: data) else {
+            return nil
+        }
+        let decoded = HomeDockConfiguration(entries: rawEntries)
+        if decoded.visibleItems(showsStats: true) == legacyDefaultVisibleItems,
+           !decoded.isEnabled(.importBooks),
+           !decoded.isEnabled(.settings) {
+            return .standard
+        }
+        let omittedSettings = !rawEntries.contains { $0.id == .settings }
+        if omittedSettings,
+           decoded.visibleItems(showsStats: true) == HomeDockConfiguration.standard.visibleItems(showsStats: true),
+           !decoded.isEnabled(.importBooks),
+           decoded != .standard {
+            return .standard
+        }
+        return nil
     }
 }
 
@@ -308,8 +350,10 @@ struct HomeDockView<Page: View>: View {
     let barVisible: Bool
     let barFade: CGFloat
     let barFadeFollowsGesture: Bool
+    /// 主题切换标识：原地同步 `UITabBar.tintColor`，避免整树重建 `TabView` 触发选区从首项滑回。
+    var themeIdentity: String = ""
     let onSearch: () -> Void
-    let onSettings: () -> Void
+    var onSettings: () -> Void = {}
     let importActions: HomeImportActions
     @ViewBuilder let page: (HomeMode) -> Page
 
@@ -378,7 +422,11 @@ struct HomeDockView<Page: View>: View {
                 page(destination)
                     .environment(\.horizontalSizeClass, pageSizeClass)
                     .background(
-                        HomeDockTabBarFadeBridge(fade: barFade, followsGesture: barFadeFollowsGesture)
+                        HomeDockTabBarFadeBridge(
+                            fade: barFade,
+                            followsGesture: barFadeFollowsGesture,
+                            themeIdentity: themeIdentity
+                        )
                             .frame(width: 1, height: 1)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -425,6 +473,7 @@ struct HomeDockView<Page: View>: View {
 private struct HomeDockTabBarFadeBridge: UIViewRepresentable {
     let fade: CGFloat
     let followsGesture: Bool
+    let themeIdentity: String
 
     func makeUIView(context: Context) -> HomeDockTabBarFadeView {
         let view = HomeDockTabBarFadeView()
@@ -435,11 +484,14 @@ private struct HomeDockTabBarFadeBridge: UIViewRepresentable {
 
     func updateUIView(_ view: HomeDockTabBarFadeView, context: Context) {
         view.setFade(fade, followsGesture: followsGesture)
+        view.syncThemeTintIfNeeded(themeIdentity)
     }
 }
 
 private final class HomeDockTabBarFadeView: UIView {
     private var fade: CGFloat = 1
+    private var themeIdentity = ""
+    private var appliedThemeIdentity = ""
     private var tabBar: UITabBar? { nearestTabBarController?.tabBar }
 
     func setFade(_ fade: CGFloat, followsGesture: Bool) {
@@ -453,9 +505,21 @@ private final class HomeDockTabBarFadeView: UIView {
         }
     }
 
+    /// 主题切换时不重建 `UITabBarController`，这里原地同步 `tintColor`（含切回经典主题清回 nil 系统蓝）。
+    func syncThemeTintIfNeeded(_ identity: String) {
+        themeIdentity = identity
+        guard !identity.isEmpty, appliedThemeIdentity != identity, let bar = tabBar else { return }
+        appliedThemeIdentity = identity
+        let palette = AppSkinPalette.active
+        bar.tintColor = palette.optional(.appTint) == nil ? nil : palette.ui(.appTint)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { setFade(fade, followsGesture: true) }
+        if window != nil {
+            setFade(fade, followsGesture: true)
+            syncThemeTintIfNeeded(themeIdentity)
+        }
     }
 
     private func apply(_ fade: CGFloat, followsGesture: Bool, animate: Bool) {
@@ -481,19 +545,10 @@ private final class HomeDockTabBarFadeView: UIView {
 }
 #endif
 
-/// 果冻按压：按下时横向略宽、纵向略矮，松手用欠阻尼弹簧回弹；减弱动态效果时不再形变。
-private struct HomeDockPressStyle: ButtonStyle {
-    let reduceMotion: Bool
+// MARK: - 沉浸式顶栏（标题 + 操作区 + 可选问候副标题）
 
-    func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed && !reduceMotion
-        return configuration.label
-            .scaleEffect(x: pressed ? 1.06 : 1, y: pressed ? 0.90 : 1)
-            .animation(.spring(response: 0.42, dampingFraction: 0.45), value: configuration.isPressed)
-    }
-}
-
-// MARK: - 沉浸式顶栏（标题 + 菜单）
+private let homeDockHeaderRowHeight: CGFloat = 38
+private let homeDockHeaderTitleSize: CGFloat = 32
 
 /// 首页书架顶栏的时段问候。
 ///
@@ -548,91 +603,95 @@ enum HomeShelfGreeting: CaseIterable, Equatable {
     }
 }
 
-/// 顶栏副标题的显示方式。
-enum HomeDockHeaderSubtitle: Equatable {
-    /// 不显示副标题。
-    case hidden
-    /// 固定文案；空字符串视为不显示。
-    case text(String)
-    /// 按当前时段显示书架问候，跨过时段边界时自动更新。
-    case greeting
-}
-
-/// 三页（书架/发现/统计）共用的沉浸式顶栏：左侧大标题 + 可选副标题，右侧独立玻璃按钮。
-/// 传入 `actionMenu` 时右侧按钮改为系统菜单（如书架顶部的「导入书籍或书源」），复用共享菜单条目。
-struct HomeDockHeader: View {
+/// 四页（书架/发现/统计/设置）共用的沉浸式顶栏：
+/// 第一行固定 38pt 高度并垂直居中对齐 32pt 大标题与右侧 38pt 玻璃操作区；副标题独立位于第一行下方，不再拉偏右侧按钮。
+struct HomeDockHeader<Trailing: View>: View {
     let title: String
-    var subtitle: HomeDockHeaderSubtitle = .hidden
-    var actionIcon: String? = "line.3.horizontal"
-    var actionLabel: String = String(localized: "打开菜单")
-    var actionIdentifier: String = "root.drawer.button"
-    /// 非空时右侧按钮弹出系统菜单，不再调用 `onAction`。
-    var actionMenu: AnyView? = nil
-    let onAction: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let subtitle: String?
+    let showsDynamicGreeting: Bool
+    let horizontalPadding: CGFloat
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showsDynamicGreeting: Bool = false,
+        horizontalPadding: CGFloat = 24,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.showsDynamicGreeting = showsDynamicGreeting
+        self.horizontalPadding = horizontalPadding
+        self.trailing = trailing
+    }
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Group {
-                    if HomeHeaderAppearanceKind.active.usesSerifHomeTitle {
-                        Text(title).dengxiaTitle(size: 30, bold: true)
-                    } else {
-                        Text(title).font(.system(size: 30, weight: .bold))
-                    }
-                }
-                .foregroundStyle(InkPaper.ink)
-                subtitleView
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                titleText
+                    .foregroundStyle(InkPaper.primaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                trailing()
             }
-            Spacer()
-            if let actionIcon {
-                if let actionMenu {
-                    Menu {
-                        actionMenu
-                    } label: {
-                        actionIconLabel(actionIcon)
-                    }
-                    .accessibilityLabel(actionLabel)
-                    .accessibilityIdentifier(actionIdentifier)
-                } else {
-                    Button(action: onAction) {
-                        actionIconLabel(actionIcon)
-                    }
-                    .buttonStyle(HomeDockPressStyle(reduceMotion: reduceMotion))
-                    .accessibilityLabel(actionLabel)
-                    .accessibilityIdentifier(actionIdentifier)
+            .frame(minHeight: homeDockHeaderRowHeight)
+
+            if showsDynamicGreeting {
+                TimelineView(.everyMinute) { context in
+                    subtitleText(HomeShelfGreeting.subtitle(at: context.date))
                 }
+            } else if let subtitle, !subtitle.isEmpty {
+                subtitleText(subtitle)
             }
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, horizontalPadding)
         .padding(.top, 8)
     }
 
     @ViewBuilder
-    private var subtitleView: some View {
-        switch subtitle {
-        case .hidden:
-            EmptyView()
-        case .text(let text):
-            if !text.isEmpty { subtitleLabel(text) }
-        case .greeting:
-            // 每分钟刷新一次，跨过时段边界时文案自动切换；只有显示问候的书架顶栏才需要这次更新。
-            TimelineView(.everyMinute) { context in
-                subtitleLabel(HomeShelfGreeting.subtitle(at: context.date))
-            }
+    private var titleText: some View {
+        if HomeHeaderAppearanceKind.active.usesSerifHomeTitle {
+            Text(title).dengxiaChromeTitle(size: homeDockHeaderTitleSize, bold: true)
+        } else {
+            Text(title).appChromeFont(size: homeDockHeaderTitleSize, weight: .bold)
         }
     }
 
-    private func subtitleLabel(_ text: String) -> some View {
-        Text(text).font(.system(size: 12)).foregroundStyle(.secondary)
+    private func subtitleText(_ text: String) -> some View {
+        Text(text)
+            .appChromeFont(size: 12.5)
+            .foregroundStyle(InkPaper.secondaryText)
     }
+}
 
-    private func actionIconLabel(_ icon: String) -> some View {
-        Image(systemName: icon)
-            .font(.system(size: 18, weight: .regular))
-            .foregroundStyle(InkPaper.ink)
-            .frame(width: 42, height: 42)
-            .appGlass(in: Circle())
-            .contentShape(Circle())
+extension HomeDockHeader where Trailing == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showsDynamicGreeting: Bool = false,
+        horizontalPadding: CGFloat = 24
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            showsDynamicGreeting: showsDynamicGreeting,
+            horizontalPadding: horizontalPadding
+        ) { EmptyView() }
+    }
+}
+
+/// 悬浮顶栏右侧 38×38 圆形液态玻璃图标（与发现页 38pt 顶栏胶囊统一高度，点击区扩至 44×44）。
+struct HomeDockHeaderCircleIcon: View {
+    let systemImage: String
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(InkPaper.primaryText)
+            .frame(width: homeDockHeaderRowHeight, height: homeDockHeaderRowHeight)
+            .appGlass(in: Circle(), interactive: true)
+            .appExpandedHitArea(visibleSize: homeDockHeaderRowHeight)
     }
 }

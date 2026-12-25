@@ -122,6 +122,17 @@ struct ChapterContentFileStore {
         return fileManager.fileExists(atPath: fileURL.path)
     }
 
+    /// 轻量存在性校验：只检查文件元数据（存在且非空），不读取或解码正文 JSON。
+    func hasNonEmptyPayload(filePath: String) -> Bool {
+        guard let fileURL = fileURL(forStoredPath: filePath),
+              let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize else {
+            return false
+        }
+        return size > 0
+    }
+
     /// PR-16/F2: 递归枚举根目录下全部 .txt 载荷(孤儿扫描用)，返回 `canonicalKey` 形式。
     func listPayloadFilePaths() -> [String] {
         guard fileManager.fileExists(atPath: rootURL.path) else { return [] }

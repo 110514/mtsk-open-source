@@ -379,7 +379,8 @@ struct BookDetailView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
-            guard notification.object as? String == viewModel.bookID else { return }
+            let event = BookshelfChangeEvent.decode(from: notification)
+            guard event == .bulkReload || event.affectedBookID == viewModel.bookID else { return }
             Task { await viewModel.refreshReadingProgress() }
         }
         // 有声书播放器在根视图全屏呈现：收起后刷新「收听至」。

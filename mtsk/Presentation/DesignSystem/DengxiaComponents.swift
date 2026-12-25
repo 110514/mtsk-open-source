@@ -21,25 +21,38 @@ extension Dengxia {
 // MARK: - 山水底
 
 /// 整页底：一整张生成的宣纸（可带远山），固定不随内容滚动。深色模式只留极淡的纹理。
+/// 传入 `fixedSize` 时不套 `GeometryReader` 与 `.ignoresSafeArea()`，供无悬浮栏发现页滑入层安全复用。
 struct DengxiaBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
     var opacity: Double = 1
+    var fixedSize: CGSize? = nil
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                InkPaper.canvas
-                Image("DengxiaLandscape")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
-                    .clipped()
-                    .opacity(colorScheme == .dark ? 0.08 : opacity)
-                    .blendMode(colorScheme == .dark ? .screen : .normal)
+        Group {
+            if let fixedSize {
+                canvas(size: fixedSize)
+            } else {
+                GeometryReader { proxy in
+                    canvas(size: proxy.size)
+                }
+                .ignoresSafeArea()
             }
         }
-        .ignoresSafeArea()
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func canvas(size: CGSize) -> some View {
+        ZStack {
+            InkPaper.canvas
+            Image("DengxiaLandscape")
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: size.height, alignment: .bottom)
+                .clipped()
+                .opacity(colorScheme == .dark ? 0.08 : opacity)
+                .blendMode(colorScheme == .dark ? .screen : .normal)
+        }
     }
 }
 
