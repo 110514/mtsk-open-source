@@ -255,7 +255,7 @@ struct BackupSelectableItemRow: View {
                     Text(descriptor.id.title).font(.body)
                         .foregroundStyle(descriptor.isSelectable ? Color.skin(.primaryText) : Color.skin(.tertiaryText))
                     Text(descriptor.effectiveDetail).font(.caption)
-                        .foregroundStyle(Color.skin(.secondaryText))
+                        .foregroundStyle(descriptor.isErrorUnavailable ? AppPalette.warning : Color.skin(.secondaryText))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)

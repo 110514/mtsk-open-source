@@ -112,9 +112,8 @@ struct CloudBackupPage: View {
                 onCancel: { isRestorePickerPresented = false }
             )
         }
-        .sheet(item: $preparedRestore, onDismiss: {
-            preparedRestore?.cleanup()
-        }) { prepared in
+        // 取消与完成回调会显式清理暂存目录；手势下拉关闭由 PreparedLocalBackupRestore.deinit 兜底释放。
+        .sheet(item: $preparedRestore) { prepared in
             LocalBackupRestoreSheet(
                 coordinator: coordinator,
                 prepared: prepared,
@@ -216,12 +215,11 @@ struct CloudBackupPage: View {
                     .onAppear { isChildPageActive = true }
                     .onDisappear { isChildPageActive = false }
             } label: {
-                BackupHubNavigationRow(
-                    systemImage: "icloud",
-                    title: String(localized: "iCloud 备份"),
-                    subtitle: iCloudSummaryText,
-                    showsProBadge: showsICloudProBadge,
-                    showsDisclosureIndicator: false
+                ICloudBackupHubRow(
+                    store: container.iCloudBackupController.store,
+                    automatic: iCloudAutomatic,
+                    intervalHours: iCloudIntervalHours,
+                    showsProBadge: showsICloudProBadge
                 )
             }
             .accessibilityIdentifier("backup.hub.icloud")
@@ -269,30 +267,6 @@ struct CloudBackupPage: View {
     }
 
     // MARK: - 摘要计算（无可靠数据时不编造“已上传/已连接”）
-
-    private var iCloudSummaryText: String {
-        let controller = container.iCloudBackupController
-        let store = controller.store
-        let modeText: String = iCloudAutomatic
-            ? BackupIntervalFormatter.iCloudLabel(forHours: iCloudIntervalHours)
-            : String(localized: "手动")
-        if let latest = store.records.first {
-            if latest.uploadError != nil {
-                return String(localized: "\(modeText) · 上传失败")
-            }
-            if latest.isUploaded {
-                return String(localized: "\(modeText) · \(latest.modifiedAt.formatted(date: .abbreviated, time: .shortened)) 已上传")
-            }
-            return String(localized: "\(modeText) · 等待上传")
-        }
-        if store.accountID != nil {
-            return String(localized: "\(modeText) · 暂无备份")
-        }
-        if iCloudAutomatic {
-            return String(localized: "自动备份已开启 · 待检查")
-        }
-        return String(localized: "手动 · 待检查")
-    }
 
     private var webDAVSummaryText: String {
         let trimmed = webDAVEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -373,5 +347,45 @@ struct CloudBackupPage: View {
         } catch {
             hubNoticeMessage = String(localized: "读取备份失败：\(error.localizedDescription)")
         }
+    }
+}
+
+/// 独立观察 `ICloudBackupStore`，让一级页摘要随上传与连接状态实时刷新而不拖累整个页面重绘。
+private struct ICloudBackupHubRow: View {
+    @ObservedObject var store: ICloudBackupStore
+    let automatic: Bool
+    let intervalHours: Int
+    let showsProBadge: Bool
+
+    private var summaryText: String {
+        let modeText: String = automatic
+            ? BackupIntervalFormatter.iCloudLabel(forHours: intervalHours)
+            : String(localized: "手动")
+        if let latest = store.records.first {
+            if latest.uploadError != nil {
+                return String(localized: "\(modeText) · 上传失败")
+            }
+            if latest.isUploaded {
+                return String(localized: "\(modeText) · \(latest.modifiedAt.formatted(date: .abbreviated, time: .shortened)) 已上传")
+            }
+            return String(localized: "\(modeText) · 等待上传")
+        }
+        if store.accountID != nil {
+            return String(localized: "\(modeText) · 暂无备份")
+        }
+        if automatic {
+            return String(localized: "自动备份已开启 · 待检查")
+        }
+        return String(localized: "手动 · 待检查")
+    }
+
+    var body: some View {
+        BackupHubNavigationRow(
+            systemImage: "icloud",
+            title: String(localized: "iCloud 备份"),
+            subtitle: summaryText,
+            showsProBadge: showsProBadge,
+            showsDisclosureIndicator: false
+        )
     }
 }

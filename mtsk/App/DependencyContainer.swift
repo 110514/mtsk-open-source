@@ -109,15 +109,26 @@ final class DependencyContainer: ObservableObject {
         lanReadingServiceStorage?.stop()
     }
     lazy var iCloudBackupController: ICloudBackupController = {
-        let viewModel = MeViewModel(
-            sourceRepository: sourceRepository, cacheRepository: cacheRepository,
-            progressRepository: progressRepository, coverStore: coverStore,
-            fetchSearchHistoryUseCase: fetchSearchHistoryUseCase, saveSearchHistoryUseCase: saveSearchHistoryUseCase,
-            fetchBookDetailUseCase: fetchBookDetailUseCase, fetchChapterListUseCase: fetchChapterListUseCase,
-            fetchChapterContentUseCase: fetchChapterContentUseCase, appLogger: logger, bookDataStore: backupBookDataStore,
-            premiumGate: premiumGate
+        // 延迟在真正执行备份/恢复时才构造协调器与旧版恢复所需的 MeViewModel，避免冷启动注册后台任务时提前拉起全部仓储。
+        ICloudBackupController(
+            library: localBookLibrary,
+            gate: premiumGate,
+            makeViewModel: { [weak self] in
+                guard let self else { return nil }
+                return MeViewModel(
+                    sourceRepository: self.sourceRepository, cacheRepository: self.cacheRepository,
+                    progressRepository: self.progressRepository, coverStore: self.coverStore,
+                    fetchSearchHistoryUseCase: self.fetchSearchHistoryUseCase, saveSearchHistoryUseCase: self.saveSearchHistoryUseCase,
+                    fetchBookDetailUseCase: self.fetchBookDetailUseCase, fetchChapterListUseCase: self.fetchChapterListUseCase,
+                    fetchChapterContentUseCase: self.fetchChapterContentUseCase, appLogger: self.logger, bookDataStore: self.backupBookDataStore,
+                    premiumGate: self.premiumGate
+                )
+            },
+            makeCoordinator: { [weak self] in
+                guard let self else { return nil }
+                return self.makeLocalBackupCoordinator(localLibrary: self.localBookLibrary)
+            }
         )
-        return ICloudBackupController(library: localBookLibrary, gate: premiumGate, makeViewModel: { viewModel })
     }()
     // MARK: - Eager (lightweight, needed for bookshelf display)
 

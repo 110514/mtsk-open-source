@@ -2,8 +2,8 @@
 //  LocalBackupSelectionSheets.swift
 //  mtsk
 //
-//  「导出备份 → 备份内容」与「从文件恢复 → 恢复内容 → 确认恢复」两张共享原生 Sheet。
-//  共用 `LocalBackupSelectionContainer` 外壳与全选/底栏/提示逻辑，保留各自确认流与临时文件清理。
+//  本地导出、iCloud 备份内容选择与统一恢复共用的原生 Sheet。
+//  共用 `LocalBackupSelectionContainer` 外壳、`LocalBackupInventoryList` 清单与全选/底栏/提示逻辑。
 //
 
 import SwiftUI
@@ -64,6 +64,67 @@ private func toggleBackupSelection(_ selected: inout Set<LocalBackupItemID>, ava
         selected.removeAll()
     } else {
         selected = available
+    }
+}
+
+/// 本地导出与 iCloud 备份内容共用的 5 组 22 项清单视图。
+private struct LocalBackupInventoryList: View {
+    let inventory: LocalBackupExportInventory?
+    let isLoading: Bool
+    let isDisabled: Bool
+    let accessibilityPrefix: String
+    let failureHeader: String
+    let warningReasons: [String]
+    let footnote: String
+    @Binding var selectedItems: Set<LocalBackupItemID>
+    let descriptorForItem: (LocalBackupItemID, LocalBackupExportInventory?) -> LocalBackupItemDescriptor?
+    let onReload: () -> Void
+
+    var body: some View {
+        if isLoading {
+            VStack(spacing: AppSpacing.compact) {
+                ProgressView()
+                Text("正在统计可备份内容…").font(.footnote).foregroundStyle(Color.skin(.secondaryText))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.skin(.groupedCanvas))
+        } else {
+            List {
+                if !warningReasons.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
+                            Text(failureHeader)
+                                .font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.warning)
+                            Text(warningReasons.joined(separator: "\n"))
+                                .font(.caption).foregroundStyle(Color.skin(.secondaryText))
+                            Button("重新加载", action: onReload)
+                                .font(.footnote.weight(.semibold)).foregroundStyle(XiangseStyle.accent)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                ForEach(LocalBackupGroup.allCases) { group in
+                    Section {
+                        ForEach(group.items) { itemID in
+                            if let descriptor = descriptorForItem(itemID, inventory) {
+                                BackupSelectableItemRow(
+                                    descriptor: descriptor,
+                                    selectedItems: $selectedItems,
+                                    isDisabled: isDisabled,
+                                    accessibilityPrefix: accessibilityPrefix
+                                )
+                            }
+                        }
+                    } header: { Text(group.title) }
+                }
+                Section {
+                    Text(footnote)
+                        .font(.footnote).foregroundStyle(Color.skin(.secondaryText))
+                }
+            }
+            .appReadableListWidth()
+            .inkScrollBackground()
+        }
     }
 }
 
@@ -135,50 +196,18 @@ struct LocalBackupExportSheet: View {
             onConfirm: { Task { await startExport() } },
             onToggleAll: { toggleBackupSelection(&selectedItems, available: selectableIDs) }
         ) {
-            if isLoading {
-                VStack(spacing: AppSpacing.compact) {
-                    ProgressView()
-                    Text("正在统计可备份内容…").font(.footnote).foregroundStyle(Color.skin(.secondaryText))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.skin(.groupedCanvas))
-            } else {
-                List {
-                    if let inventory, inventory.hasLoadFailures {
-                        Section {
-                            VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
-                                Text("部分数据读取失败，对应项已暂时禁用：")
-                                    .font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.warning)
-                                Text(inventory.failedReasons.joined(separator: "\n"))
-                                    .font(.caption).foregroundStyle(Color.skin(.secondaryText))
-                                Button("重新加载") { Task { await loadInventory() } }
-                                    .font(.footnote.weight(.semibold)).foregroundStyle(XiangseStyle.accent)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                    ForEach(LocalBackupGroup.allCases) { group in
-                        Section {
-                            ForEach(group.items) { itemID in
-                                if let descriptor = inventory?.descriptor(for: itemID) {
-                                    BackupSelectableItemRow(
-                                        descriptor: descriptor,
-                                        selectedItems: $selectedItems,
-                                        isDisabled: isExporting,
-                                        accessibilityPrefix: "backup.export.item"
-                                    )
-                                }
-                            }
-                        } header: { Text(group.title) }
-                    }
-                    Section {
-                        Text("不含系统字体、密码、登录状态、Cookie 或购买权益。导出文件可能包含账号标识（如 WebDAV 用户名）与阅读记录，请妥善保管。")
-                            .font(.footnote).foregroundStyle(Color.skin(.secondaryText))
-                    }
-                }
-                .appReadableListWidth()
-                .inkScrollBackground()
-            }
+            LocalBackupInventoryList(
+                inventory: inventory,
+                isLoading: isLoading,
+                isDisabled: isExporting,
+                accessibilityPrefix: "backup.export.item",
+                failureHeader: String(localized: "部分数据读取失败，对应项已暂时禁用："),
+                warningReasons: inventory?.failedReasons ?? [],
+                footnote: String(localized: "不含系统字体、密码、登录状态、Cookie 或购买权益。导出文件可能包含账号标识（如 WebDAV 用户名）与阅读记录，请妥善保管。"),
+                selectedItems: $selectedItems,
+                descriptorForItem: { itemID, loaded in loaded?.descriptor(for: itemID) },
+                onReload: { Task { await loadInventory() } }
+            )
         }
         .task { await loadInventory() }
         .sheet(item: $exportedFile, onDismiss: {
@@ -234,6 +263,127 @@ struct LocalBackupExportSheet: View {
     }
 }
 
+// MARK: - iCloud 备份内容选择弹窗
+
+struct ICloudBackupSelectionSheet: View {
+    let coordinator: LocalBackupCoordinator
+    let initialSelection: Set<LocalBackupItemID>
+    let onSave: (Set<LocalBackupItemID>) -> Void
+    let onCancel: () -> Void
+
+    @State private var inventory: LocalBackupExportInventory?
+    @State private var selectedItems: Set<LocalBackupItemID>
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+
+    init(
+        coordinator: LocalBackupCoordinator,
+        initialSelection: Set<LocalBackupItemID>,
+        onSave: @escaping (Set<LocalBackupItemID>) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.initialSelection = initialSelection
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _selectedItems = State(initialValue: initialSelection)
+    }
+
+    private var allItemIDs: Set<LocalBackupItemID> { Set(LocalBackupItemID.allCases) }
+
+    private var footerText: String {
+        if selectedItems.isEmpty { return String(localized: "请至少选择一项") }
+        let originSuffix = selectedItems.contains(.localBookOriginals)
+            ? String(localized: " · 含本地书原件") : String(localized: " · 不含本地书原件")
+        guard let inventory else {
+            return String(localized: "已选 \(selectedItems.count) 项\(originSuffix)")
+        }
+        let activeSelected = selectedItems.intersection(inventory.selectableIDs)
+        let bytes = activeSelected.reduce(Int64(0)) { $0 + inventory.descriptor(for: $1).estimatedBytes }
+        if bytes > 0 {
+            let sizeText = LocalBackupCoordinator.formatBytes(bytes)
+            return String(localized: "已选 \(selectedItems.count) 项（当前有数据 \(activeSelected.count) 项，已知文件约 \(sizeText)）\(originSuffix)")
+        }
+        return String(localized: "已选 \(selectedItems.count) 项（当前有数据 \(activeSelected.count) 项）\(originSuffix)")
+    }
+
+    private var warningReasons: [String] {
+        guard let inventory else { return [] }
+        var reasons = inventory.failedReasons
+        for descriptor in inventory.descriptors where descriptor.isErrorUnavailable {
+            if let reason = descriptor.unavailableReason, !reason.isEmpty {
+                let line = "\(descriptor.id.title)：\(reason)"
+                if !reasons.contains(line) && !reasons.contains(reason) {
+                    reasons.append(line)
+                }
+            }
+        }
+        return reasons
+    }
+
+    var body: some View {
+        LocalBackupSelectionContainer(
+            title: String(localized: "备份内容"),
+            confirmTitle: String(localized: "保存"),
+            confirmID: "icloud.backup.selection.confirm",
+            confirmDisabled: selectedItems.isEmpty,
+            selectedCount: selectedItems.count,
+            totalCount: allItemIDs.count,
+            isBusy: false,
+            busyMessage: "",
+            footerText: footerText,
+            alertTitle: String(localized: "读取失败"),
+            errorMessage: $errorMessage,
+            onCancel: onCancel,
+            onConfirm: { onSave(selectedItems) },
+            onToggleAll: { toggleBackupSelection(&selectedItems, available: allItemIDs) }
+        ) {
+            LocalBackupInventoryList(
+                inventory: inventory,
+                isLoading: isLoading,
+                isDisabled: false,
+                accessibilityPrefix: "icloud.backup.item",
+                failureHeader: String(localized: "以下项目存在读取失败或资产缺失，勾选后执行备份会失败："),
+                warningReasons: warningReasons,
+                footnote: String(localized: "手动与自动 iCloud 备份均使用这里的勾选项；当前无数据的勾选项会在备份时自动跳过，后续新增数据后自动纳入。不含系统字体、密码、登录状态、Cookie 或购买权益。"),
+                selectedItems: $selectedItems,
+                descriptorForItem: { itemID, loaded in Self.preferenceDescriptor(for: itemID, inventory: loaded) },
+                onReload: { Task { await loadInventory() } }
+            )
+        }
+        .task { await loadInventory() }
+    }
+
+    private func loadInventory() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            inventory = try await coordinator.loadExportInventory()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// iCloud 备份偏好允许预先勾选当前暂无数据的模块，因此展示真实统计/说明但保持所有开关可切换。
+    private static func preferenceDescriptor(
+        for itemID: LocalBackupItemID,
+        inventory: LocalBackupExportInventory?
+    ) -> LocalBackupItemDescriptor {
+        guard let loaded = inventory?.descriptor(for: itemID) else {
+            return LocalBackupItemDescriptor(id: itemID, isSelectable: true)
+        }
+        return LocalBackupItemDescriptor(
+            id: itemID,
+            countText: loaded.countText,
+            detailText: loaded.effectiveDetail,
+            estimatedBytes: loaded.estimatedBytes,
+            hasExactByteSize: loaded.hasExactByteSize,
+            isSelectable: true,
+            isErrorUnavailable: loaded.isErrorUnavailable
+        )
+    }
+}
+
 // MARK: - 恢复选择与确认弹窗
 
 struct LocalBackupRestoreSheet: View {
@@ -241,6 +391,7 @@ struct LocalBackupRestoreSheet: View {
     let prepared: PreparedLocalBackupRestore
     let onRestoreCompleted: (LocalBackupRestoreReport) -> Void
     let onCancel: () -> Void
+    var performRestoreAction: (@MainActor (PreparedLocalBackupRestore, Set<LocalBackupItemID>) async throws -> LocalBackupRestoreReport)? = nil
 
     @State private var selectedItems: Set<LocalBackupItemID>
     @State private var isReviewPresented = false
@@ -251,12 +402,14 @@ struct LocalBackupRestoreSheet: View {
         coordinator: LocalBackupCoordinator,
         prepared: PreparedLocalBackupRestore,
         onRestoreCompleted: @escaping (LocalBackupRestoreReport) -> Void,
-        onCancel: @escaping () -> Void
+        onCancel: @escaping () -> Void,
+        performRestoreAction: (@MainActor (PreparedLocalBackupRestore, Set<LocalBackupItemID>) async throws -> LocalBackupRestoreReport)? = nil
     ) {
         self.coordinator = coordinator
         self.prepared = prepared
         self.onRestoreCompleted = onRestoreCompleted
         self.onCancel = onCancel
+        self.performRestoreAction = performRestoreAction
         _selectedItems = State(initialValue: prepared.availableIDs)
     }
 
@@ -339,7 +492,12 @@ struct LocalBackupRestoreSheet: View {
         isRestoring = true
         defer { isRestoring = false }
         do {
-            let report = try await coordinator.executeRestore(prepared: prepared, selectedItems: effectiveSelectedIDs)
+            let report: LocalBackupRestoreReport
+            if let performRestoreAction {
+                report = try await performRestoreAction(prepared, effectiveSelectedIDs)
+            } else {
+                report = try await coordinator.executeRestore(prepared: prepared, selectedItems: effectiveSelectedIDs)
+            }
             prepared.cleanup()
             onRestoreCompleted(report)
         } catch {

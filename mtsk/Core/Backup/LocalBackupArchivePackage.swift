@@ -345,18 +345,37 @@ struct LocalBackupAssetFile: Sendable {
     let archivePath: String
     let sourceURL: URL
     let maximumBytes: Int64
+    /// 已在采集阶段计算过摘要时直接复用，避免对大字体或本地书原件二次全盘读盘。
+    let precomputedEntry: ICloudBackupPackage.Entry?
+
+    init(
+        archivePath: String,
+        sourceURL: URL,
+        maximumBytes: Int64,
+        precomputedEntry: ICloudBackupPackage.Entry? = nil
+    ) {
+        self.archivePath = archivePath
+        self.sourceURL = sourceURL
+        self.maximumBytes = maximumBytes
+        self.precomputedEntry = precomputedEntry
+    }
 }
 
 // MARK: - 写入器
 
 enum LocalBackupArchiveWriter {
-    static func write(
+    struct PreparedArchive: Sendable {
+        let includedItems: [LocalBackupItemID]
+        let payloadData: Data
+        let files: [String: ICloudBackupPackage.Entry]
+        let assets: [LocalBackupAssetFile]
+    }
+
+    static func prepare(
         payload: LocalBackupArchivePayload,
         includedItems: [LocalBackupItemID],
-        assets: [LocalBackupAssetFile],
-        to destinationURL: URL,
-        exportedAt: Date = Date()
-    ) throws -> URL {
+        assets: [LocalBackupAssetFile]
+    ) throws -> PreparedArchive {
         guard !includedItems.isEmpty else {
             throw LocalBackupArchiveError.emptySelection
         }
@@ -373,7 +392,12 @@ enum LocalBackupArchiveWriter {
         }
 
         var files: [String: ICloudBackupPackage.Entry] = [:]
-        var totalBytes = Int64(payloadData.count)
+        // 计入清单上限与 ZIP 条目头开销（每条目本地头 30B + 中央目录头 46B + 2*文件名长度，外加 EOCD 22B），
+        // 避免载荷贴近 4 GB 时实际写出归档超出 maximumArchiveBytes。
+        let manifestOverhead = Int64(LocalBackupArchiveFormat.maximumManifestBytes)
+            + 76 + Int64(LocalBackupArchiveFormat.manifestFileName.utf8.count * 2)
+        let payloadOverhead = 76 + Int64(LocalBackupArchiveFormat.payloadFileName.utf8.count * 2)
+        var totalBytes = Int64(payloadData.count) + manifestOverhead + payloadOverhead + 22
         let payloadHash = SHA256.hash(data: payloadData).map { String(format: "%02x", $0) }.joined()
         files[LocalBackupArchiveFormat.payloadFileName] = ICloudBackupPackage.Entry(
             bytes: Int64(payloadData.count),
@@ -393,20 +417,58 @@ enum LocalBackupArchiveWriter {
             guard FileManager.default.fileExists(atPath: asset.sourceURL.path) else {
                 throw LocalBackupArchiveError.missingAsset(String(localized: "缺少待备份的文件：\(asset.sourceURL.lastPathComponent)"))
             }
-            let entry = try ICloudBackupPackage.digest(asset.sourceURL, limit: asset.maximumBytes)
-            totalBytes += entry.bytes
+            let entry: ICloudBackupPackage.Entry
+            if let precomputed = asset.precomputedEntry,
+               precomputed.bytes >= 0,
+               precomputed.bytes <= asset.maximumBytes {
+                entry = precomputed
+            } else {
+                entry = try ICloudBackupPackage.digest(asset.sourceURL, limit: asset.maximumBytes)
+            }
+            totalBytes += entry.bytes + 76 + Int64(asset.archivePath.utf8.count * 2)
             guard totalBytes < LocalBackupArchiveFormat.maximumArchiveBytes else {
                 throw LocalBackupArchiveError.tooLarge(String(localized: "备份总大小超过 4 GB 上限，请取消勾选部分大体积文件后重试。"))
             }
             files[asset.archivePath] = entry
         }
 
+        return PreparedArchive(
+            includedItems: includedItems,
+            payloadData: payloadData,
+            files: files,
+            assets: assets
+        )
+    }
+
+    /// 供自动备份去重使用的确定性内容指纹（仅依赖模块清单、载荷及资产摘要，不含 `exportedAt`）。
+    static func selectiveFingerprint(
+        includedItems: [LocalBackupItemID],
+        files: [String: ICloudBackupPackage.Entry]
+    ) -> String {
+        var hash = SHA256()
+        hash.update(data: Data("mtsk-selective-fingerprint-v1\n".utf8))
+        hash.update(data: Data((includedItems.map(\.rawValue).joined(separator: ",") + "\n").utf8))
+        for (path, entry) in files.sorted(by: { $0.key < $1.key }) {
+            hash.update(data: Data("\(path)\0\(entry.bytes)\0\(entry.sha256)\n".utf8))
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func write(
+        prepared: PreparedArchive,
+        to destinationURL: URL,
+        exportedAt: Date = Date()
+    ) throws -> URL {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+
         let manifest = LocalBackupArchiveManifest(
             format: LocalBackupArchiveFormat.formatIdentifier,
             version: LocalBackupArchiveFormat.currentVersion,
             exportedAt: exportedAt,
-            includedItems: includedItems,
-            files: files
+            includedItems: prepared.includedItems,
+            files: prepared.files
         )
         let manifestData = try encoder.encode(manifest)
         guard manifestData.count <= LocalBackupArchiveFormat.maximumManifestBytes else {
@@ -417,8 +479,8 @@ enum LocalBackupArchiveWriter {
         do {
             var writer = try StoredZipWriter(url: destinationURL)
             try writer.add(name: LocalBackupArchiveFormat.manifestFileName, data: manifestData)
-            try writer.add(name: LocalBackupArchiveFormat.payloadFileName, data: payloadData)
-            for asset in assets {
+            try writer.add(name: LocalBackupArchiveFormat.payloadFileName, data: prepared.payloadData)
+            for asset in prepared.assets {
                 try Task.checkCancellation()
                 try writer.add(name: asset.archivePath, file: asset.sourceURL)
             }
@@ -428,6 +490,17 @@ enum LocalBackupArchiveWriter {
             try? FileManager.default.removeItem(at: destinationURL)
             throw error
         }
+    }
+
+    static func write(
+        payload: LocalBackupArchivePayload,
+        includedItems: [LocalBackupItemID],
+        assets: [LocalBackupAssetFile],
+        to destinationURL: URL,
+        exportedAt: Date = Date()
+    ) throws -> URL {
+        let prepared = try prepare(payload: payload, includedItems: includedItems, assets: assets)
+        return try write(prepared: prepared, to: destinationURL, exportedAt: exportedAt)
     }
 
     static func isSafeArchivePath(_ path: String) -> Bool {
