@@ -72,6 +72,16 @@ enum QueueRecoveryConfirmationPolicy {
     }
 }
 
+/// 锁屏/控制中心显示的播放速率。iOS 按这个速率决定显示播放还是暂停按钮：
+/// 只要播放意图或播放器实际状态任一表明正在出声，就不能写 0，否则声音在播、
+/// 控制中心却停在暂停，点播放又会因会话已是 playing 被当成无操作。
+/// 两者都为假时才写 0；意图为真但播放器短暂缓冲/切段时保持原速率，避免按钮闪烁。
+enum NowPlayingRatePolicy {
+    static func rate(wantsPlayback: Bool, isActuallyPlaying: Bool, currentRate: Float) -> Double {
+        (wantsPlayback || isActuallyPlaying) ? Double(currentRate) : 0.0
+    }
+}
+
 enum AudioPlaybackRemoteCommand: Sendable {
     case play
     case pause
@@ -376,12 +386,17 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             onPlaybackPausedExternally?()
         case .ended:
             defer { wasPlayingBeforeInterruption = false }
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume), wasPlayingBeforeInterruption {
-                    // 不直接恢复业务状态：由 Session 按 phase 决策（审计 P1）
-                    onPlaybackShouldResumeExternally?()
-                }
+            let shouldResumeOption = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt)
+                .map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+            // 中断结束此前不留日志，诊断里只见 began、声音却已恢复时无从区分
+            // 是系统允许自动恢复、用户手动恢复，还是播放器自行续播。
+            onDiagnosticEvent?(
+                "audioInterruptionEnded shouldResume=\(shouldResumeOption) wasPlaying=\(wasPlayingBeforeInterruption)",
+                .info
+            )
+            if shouldResumeOption, wasPlayingBeforeInterruption {
+                // 不直接恢复业务状态：由 Session 按 phase 决策（审计 P1）
+                onPlaybackShouldResumeExternally?()
             }
         @unknown default:
             break
@@ -1048,6 +1063,19 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
 
     // MARK: - Remote Lockscreen Commands & Now Playing
 
+    /// 播放器实际是否在出声（区别于 `isPlaying` 播放意图标志）。
+    /// 中断/续播竞态下两者可能短暂不一致，锁屏状态以任一为真为准（见 NowPlayingRatePolicy）。
+    private var isActuallyPlaying: Bool {
+        if isSystemSpeechActive {
+            return speechSynthesizer.isSpeaking && !speechSynthesizer.isPaused
+        }
+        if let queuePlayer {
+            return queuePlayer.timeControlStatus == .playing
+                || queuePlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        }
+        return audioPlayer?.isPlaying ?? false
+    }
+
     func updateNowPlaying(
         title: String,
         author: String,
@@ -1060,7 +1088,11 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: author,
             MPMediaItemPropertyAlbumTitle: chapterTitle,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(currentRate) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: NowPlayingRatePolicy.rate(
+                wantsPlayback: isPlaying,
+                isActuallyPlaying: isActuallyPlaying,
+                currentRate: currentRate
+            ),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedOverride ?? currentTime,
             MPMediaItemPropertyPlaybackDuration: max(durationOverride ?? duration, 1.0)
         ]
