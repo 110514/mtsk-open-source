@@ -500,6 +500,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
     // 当前章节数据
     var onInlineAction: ((String, String, String, String) -> Void)?
+    var inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     private(set) var currentMediaHTML = ""
     private(set) var currentContentTitle = ""
     public private(set) var currentText: String = ""
@@ -887,6 +888,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             scroll.onAutoReadSelection = { [weak self] in self?.autoReadNavigation?.session.pause() }
             scroll.onAutoReadProgress = { [weak self] in self?.reportAutoReadScrollProgress() }
             scroll.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
+            scroll.inlineMediaViewFactory = { [weak self] attachment, frame, chapterURL in
+                self?.inlineMediaViewFactory?(attachment, frame, chapterURL)
+            }
             scroll.themeBackgroundColor = .clear
             scroll.selectionMagnifierBackgroundColor = themeBackgroundColor
             scroll.themeTextColor = themeTextColor
@@ -922,6 +926,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             page.followsSystemReduceMotion = followsSystemReduceMotion
             page.pageDelegate = self
             page.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
+            page.inlineMediaViewFactory = { [weak self] attachment, frame, chapterURL in
+                self?.inlineMediaViewFactory?(attachment, frame, chapterURL)
+            }
             page.themeBackgroundColor = themeBackgroundColor
             page.themeBackgroundImage = renderedBackgroundImage()
             page.themeSubTextColor = backgroundTheme.map { UIColor($0.subTextColor) }

@@ -148,7 +148,9 @@ actor LocalBookLibraryWorker {
                                                           maximumBytes: 2 * Int64(LocalBook.maximumImportBytes))
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
-                             chapters: publication.chapters, navigation: publication.navigation, coverPath: publication.cover.map { "contents/" + $0 }, importedAt: Date())
+                             chapters: publication.chapters, navigation: publication.navigation,
+                             coverPath: publication.cover.map { "contents/" + $0 },
+                             introduction: publication.introduction, tags: publication.tags, importedAt: Date())
         case .txt:
             if forBackupRestore {
                 let catalog = try LocalTXTChapterCatalog.build(

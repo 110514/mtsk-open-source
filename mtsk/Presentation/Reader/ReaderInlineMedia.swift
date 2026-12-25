@@ -22,7 +22,8 @@ final class ReaderInlineMediaAttachment: NSObject, @unchecked Sendable {
             guard let comma = source.dropFirst(prefix.count).firstIndex(of: ","),
                   let optionsData = String(source[source.index(after: comma)...]).data(using: .utf8),
                   let options = try? JSONSerialization.jsonObject(with: optionsData) as? [String: String],
-                  let action = options["click"], action.hasPrefix("local-image:") || action.hasPrefix("local-pdf:"),
+                  let action = options["click"],
+                  action.hasPrefix("local-image:") || action.hasPrefix("local-pdf:") || action.hasPrefix("local-epub-media:"),
                   comma.utf16Offset(in: source) <= 24 * 1024 * 1024,
                   let bytes = Data(base64Encoded: String(source[source.index(source.startIndex, offsetBy: prefix.count)..<comma])),
                   bytes.count <= 16 * 1024 * 1024,
@@ -135,12 +136,31 @@ final class ReaderInlineMediaAttachment: NSObject, @unchecked Sendable {
             let scale = min(1, maxWidth / rawWidth, maxHeight / rawHeight)
             return CGSize(width: max(1, rawWidth * scale), height: max(1, rawHeight * scale))
         }
+        if action.hasPrefix("local-epub-media:") {
+            let safeWidth = max(1, maxWidth)
+            let safeHeight = max(1, maxHeight)
+            if bitmapData == nil && naturalSize.height <= 90 {
+                return CGSize(width: safeWidth, height: min(naturalSize.height, safeHeight))
+            }
+            let availableHeight = max(1, safeHeight - fontSize * 2)
+            let minVideoHeight = min(140, availableHeight)
+            let maxMediaHeight = min(max(140, safeHeight * 0.52), availableHeight)
+            let idealHeight = safeWidth * naturalSize.height / max(1, naturalSize.width)
+            let cappedHeight = min(max(idealHeight, minVideoHeight), maxMediaHeight)
+            return CGSize(width: safeWidth, height: max(1, cappedHeight))
+        }
         let height = style.lowercased() == "full" ? maxWidth * naturalSize.height / naturalSize.width
             : fontSize * (style == "TEXT" ? 1.25 : 0.85)
         let scale = min(height / naturalSize.height, maxWidth / naturalSize.width, (bitmapData == nil ? maxHeight : max(1, maxHeight - fontSize * 2)) / naturalSize.height)
         return CGSize(width: max(1, naturalSize.width * scale), height: max(1, naturalSize.height * scale))
     }
 }
+
+@MainActor protocol ReaderInlineCustomMediaView: UIView {
+    func stopInlineMediaPlayback()
+}
+
+typealias ReaderInlineMediaViewFactory = @MainActor (ReaderInlineMediaAttachment, CGRect, String) -> UIView?
 
 enum ReaderInlineMedia {
     static func isControlTouch(_ touch: UITouch) -> Bool {

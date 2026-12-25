@@ -37,6 +37,11 @@ struct LocalBookmarkNavigationTarget: Equatable {
 }
 
 enum LocalBookFilteredContentResolver {
+    private struct LineSpan {
+        let nextStart: Int
+        let text: String
+    }
+
     static func resolve(
         text: String,
         anchors: [String: Int],
@@ -50,77 +55,99 @@ enum LocalBookFilteredContentResolver {
         } else {
             baseResult = ReaderContentFilter.FilteredTextResult(text: text, anchors: anchors)
         }
-        if let title = deduplicatingLeadingTitle {
-            let prefixLength = leadingTitlePrefixLength(in: baseResult.text, matching: title)
-            if prefixLength > 0 {
-                return baseResult.strippingPrefix(utf16Length: prefixLength)
-            }
+        if let title = deduplicatingLeadingTitle,
+           let range = leadingTitleRange(in: baseResult.text, matching: title) {
+            return baseResult.removing(utf16Range: range)
         }
         return baseResult
     }
 
-    static func leadingTitlePrefixLength(in text: String, matching chapterTitle: String) -> Int {
+    static func leadingTitleRange(in text: String, matching chapterTitle: String) -> NSRange? {
         let normalizedTitle = normalizedTitleText(chapterTitle)
-        guard !normalizedTitle.isEmpty, !text.isEmpty else { return 0 }
+        guard !normalizedTitle.isEmpty, !text.isEmpty else { return nil }
 
         let nsText = text as NSString
-        let totalLength = nsText.length
         var index = 0
+        var deleteStart = 0
+        var firstLine: LineSpan?
 
-        // 跳过开头的空行或纯空白行，定位首个非空行。
-        var lineStart = 0
-        var lineEnd = 0
-        var foundFirstLine = false
-        while index < totalLength {
-            let currentStart = index
-            while index < totalLength {
-                let unit = nsText.character(at: index)
-                if unit == 0x000A || unit == 0x000D { break }
-                index += 1
+        // 跳过开头的空行与独立成行的插图/附件占位符，定位首个有效文字行。
+        while let line = nextLine(in: nsText, from: index) {
+            index = line.nextStart
+            if line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
             }
-            let currentEnd = index
-            let lineText = nsText.substring(with: NSRange(location: currentStart, length: currentEnd - currentStart))
-            if !lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                lineStart = currentStart
-                lineEnd = currentEnd
-                foundFirstLine = true
+            if isStandaloneAttachmentPlaceholderLine(line.text) {
+                deleteStart = line.nextStart
+                continue
+            }
+            firstLine = line
+            break
+        }
+
+        guard let firstLine, !containsInlineMedia(firstLine.text) else { return nil }
+
+        let matchedEnd: Int
+        if normalizedTitleText(firstLine.text) == normalizedTitle {
+            matchedEnd = firstLine.nextStart
+        } else {
+            // 仅跨空白行取第二个有效文字行，避免删除夹在标题两行之间的附件。
+            var secondLine: LineSpan?
+            var probe = firstLine.nextStart
+            while let line = nextLine(in: nsText, from: probe) {
+                probe = line.nextStart
+                if line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+                secondLine = line
                 break
             }
-            index = advancePastLineBreak(in: nsText, from: currentEnd)
-        }
-
-        guard foundFirstLine else { return 0 }
-        let firstLine = nsText.substring(with: NSRange(location: lineStart, length: lineEnd - lineStart))
-        if firstLine.utf16.contains(0xFFFC) || firstLine.range(of: "<img", options: .caseInsensitive) != nil {
-            return 0
-        }
-        guard normalizedTitleText(firstLine) == normalizedTitle else {
-            return 0
-        }
-
-        var bodyStart = advancePastLineBreak(in: nsText, from: lineEnd)
-        while bodyStart < totalLength {
-            let currentStart = bodyStart
-            var cursor = bodyStart
-            while cursor < totalLength {
-                let unit = nsText.character(at: cursor)
-                if unit == 0x000A || unit == 0x000D { break }
-                cursor += 1
+            guard let secondLine,
+                  !containsInlineMedia(secondLine.text),
+                  normalizedTitleText(firstLine.text + secondLine.text) == normalizedTitle else {
+                return nil
             }
-            let lineText = nsText.substring(with: NSRange(location: currentStart, length: cursor - currentStart))
-            if !lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                break
-            }
-            bodyStart = advancePastLineBreak(in: nsText, from: cursor)
+            matchedEnd = secondLine.nextStart
         }
 
-        guard bodyStart > 0, bodyStart < totalLength else { return 0 }
-        for offset in 0..<bodyStart where nsText.character(at: offset) == 0xFFFC {
-            return 0
+        var bodyStart = matchedEnd
+        while let line = nextLine(in: nsText, from: bodyStart) {
+            if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return NSRange(location: deleteStart, length: bodyStart - deleteStart)
+            }
+            bodyStart = line.nextStart
         }
-        let remaining = nsText.substring(from: bodyStart)
-        guard !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
-        return bodyStart
+        return nil
+    }
+
+    private static func nextLine(in nsText: NSString, from start: Int) -> LineSpan? {
+        let totalLength = nsText.length
+        guard start < totalLength else { return nil }
+        var end = start
+        while end < totalLength {
+            let unit = nsText.character(at: end)
+            if unit == 0x000A || unit == 0x000D { break }
+            end += 1
+        }
+        let text = nsText.substring(with: NSRange(location: start, length: end - start))
+        let nextStart = advancePastLineBreak(in: nsText, from: end)
+        return LineSpan(nextStart: nextStart, text: text)
+    }
+
+    private static func isStandaloneAttachmentPlaceholderLine(_ line: String) -> Bool {
+        var hasPlaceholder = false
+        for scalar in line.unicodeScalars {
+            if scalar.value == 0xFFFC {
+                hasPlaceholder = true
+            } else if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return false
+            }
+        }
+        return hasPlaceholder
+    }
+
+    private static func containsInlineMedia(_ line: String) -> Bool {
+        line.utf16.contains(0xFFFC) || line.range(of: "<img", options: .caseInsensitive) != nil
     }
 
     private static func normalizedTitleText(_ raw: String) -> String {
@@ -321,6 +348,8 @@ struct LocalBookReaderView: View {
     @State private var nativeFootnote: LocalBookPublicationChapter.FootnoteData?
     @State private var pendingNativeFootnote: LocalBookPublicationChapter.FootnoteData?
     @State private var nativeTable: LocalBookPublicationChapter.TableData?
+    @State private var nativeMedia: LocalEPUBMediaPresentation?
+    @State private var deferredOriginalMediaPath: String?
     @State private var deferredFootnoteLink: String?
     @State private var footnoteFocusRevision = 0
     @State private var originalLinkOrigin: OriginalLinkOrigin?
@@ -451,6 +480,24 @@ struct LocalBookReaderView: View {
     private var theme: ReaderThemeOption {
         appearance.readingTheme(for: preferences, systemScheme: usesPDFImageLayout ? nil : effectiveReaderColorScheme)
     }
+    /// 原书 EPUB 模式脱离简洁阅读的主题色与自定义壁纸，日间使用纯净白纸画布保留原书背景，夜间使用中性深色底。
+    private var originalEPUBBackgroundUIColor: UIColor {
+        theme.isDark ? UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1) : .white
+    }
+    private var originalEPUBBackgroundColor: Color {
+        Color(originalEPUBBackgroundUIColor)
+    }
+    private func originalEPUBStyle(isFixedLayout: Bool) -> LocalPublicationStyle {
+        let ink = theme.isDark ? "rgba(235,235,240,1.0)" : "rgba(28,28,30,1.0)"
+        return LocalPublicationStyle(
+            css: LocalPublicationStyle.makeCSS(
+                ink: ink,
+                isDark: theme.isDark,
+                preservesPublisherStyles: true,
+                isFixedLayout: isFixedLayout
+            )
+        )
+    }
     private func chapterTitle(at index: Int) -> String {
         usesPageControls ? "第 \(index + 1) 页" : (book.chapters[safeLocal: index]?.title ?? book.title)
     }
@@ -478,11 +525,12 @@ struct LocalBookReaderView: View {
             let bottomBarHeight = safeBottom + bottomLayout.height
             let showsProgress = !panelState.retractsProgressRow
             ZStack {
-                theme.fallbackBackgroundColor.ignoresSafeArea()
-                ReaderThemeTextureView(theme: theme).ignoresSafeArea()
                 if usesOriginalEPUB {
+                    originalEPUBBackgroundColor.ignoresSafeArea()
                     originalEPUBContent
                 } else {
+                    theme.fallbackBackgroundColor.ignoresSafeArea()
+                    ReaderThemeTextureView(theme: theme).ignoresSafeArea()
                     // The native engine applies its own viewport insets.
                     readerContent.ignoresSafeArea()
                 }
@@ -588,8 +636,8 @@ struct LocalBookReaderView: View {
                         LocalCatalogJumpLoadingPage(
                             phase: jumpPhase,
                             theme: theme,
-                            textColor: theme.subTextColor,
-                            backgroundColor: theme.fallbackBackgroundColor,
+                            textColor: usesOriginalEPUB ? (theme.isDark ? Color(white: 0.85) : Color(white: 0.25)) : theme.subTextColor,
+                            backgroundColor: usesOriginalEPUB ? originalEPUBBackgroundColor : theme.fallbackBackgroundColor,
                             onCancel: cancelLocalCatalogJumpByUser,
                             onRetry: retryLocalCatalogJump,
                             onBackToCatalog: returnToCatalogFromLocalJumpFailure
@@ -907,8 +955,8 @@ struct LocalBookReaderView: View {
             LocalEPUBFootnoteSheet(
                 footnote: footnote,
                 root: root,
-                style: LocalPublicationStyle(preferences: preferences, theme: theme, preservesPublisherStyles: true),
-                background: theme.fallbackBackgroundColor,
+                style: originalEPUBStyle(isFixedLayout: false),
+                background: originalEPUBBackgroundColor,
                 onClose: { originalFootnote = nil },
                 onOpenLink: { path in
                     deferredFootnoteLink = path
@@ -956,6 +1004,19 @@ struct LocalBookReaderView: View {
         }
         .sheet(item: $nativeTable) { table in
             LocalEPUBTableSheet(table: table)
+        }
+        .sheet(item: $nativeMedia, onDismiss: {
+            if let path = deferredOriginalMediaPath {
+                deferredOriginalMediaPath = nil
+                openOriginalPage(path: path)
+            } else {
+                LocalEPUBPlaybackController.shared.endFullscreen()
+            }
+        }) { item in
+            LocalEPUBMediaSheet(presentation: item) {
+                deferredOriginalMediaPath = item.chapterPath
+                nativeMedia = nil
+            }
         }
         .fullScreenCover(item: $originalImagePreview, onDismiss: { originalImageGallery = [] }) { image in
             LocalEPUBImagePreview(image: image, gallery: originalImageGallery, background: theme.fallbackBackgroundColor)
@@ -1011,6 +1072,7 @@ struct LocalBookReaderView: View {
     var body: some View {
         readerWithContentSheets
         .onDisappear {
+            LocalEPUBPlaybackController.shared.stop()
             // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时暂停计时但不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
             guard typographyEditorSession == nil else {
                 readingSession.pause()
@@ -1606,6 +1668,7 @@ struct LocalBookReaderView: View {
             || originalFootnote != nil
             || nativeFootnote != nil
             || nativeTable != nil
+            || nativeMedia != nil
             || tutorialPresented
             || (webError != nil && !originalPresented)
     }
@@ -1890,18 +1953,26 @@ struct LocalBookReaderView: View {
                         }
                         let alt = chapterImages.first { $0.path == relativePath }?.alt ?? ""
                         if let tapped = LocalEPUBImageReference(path: relativePath, root: root, alternativeText: alt) {
+                            LocalEPUBPlaybackController.shared.stop()
                             originalImageGallery = gallery
                             originalImagePreview = tapped
                         } else {
-                            originalPresented = true
+                            openOriginalPage(path: chapterPath)
                         }
                     } else {
                         setBars(true)
                     }
+                } else if action.hasPrefix("local-epub-media:") {
+                    if let resolved = resolveInlineMedia(action: action, chapterPath: chapterPath) {
+                        autoReadSession.pause()
+                        speech.cancelPendingStart()
+                        LocalEPUBPlaybackController.shared.beginFullscreen(url: resolved.url, kind: resolved.item.kind, host: nil)
+                        nativeMedia = LocalEPUBMediaPresentation(media: resolved.item, url: resolved.url, chapterPath: chapterPath)
+                    } else {
+                        openOriginalPage(path: chapterPath)
+                    }
                 } else if action == "local-epub-media" {
-                    webError = nil
-                    originalResourcePath = chapterPath
-                    originalPresented = true
+                    openOriginalPage(path: chapterPath)
                 } else if action.hasPrefix("local-pdf:") {
                     // 插图常常占满整页：点它等于点屏幕，先切换工具栏（返回、目录都在里面），
                     // 工具栏已显示时再点才打开原图。否则满页插图的书没有任何退出入口。
@@ -1910,6 +1981,28 @@ struct LocalBookReaderView: View {
                         originalPresented = true
                     } else { setBars(true) }
                 }
+            },
+            inlineMediaViewFactory: { attachment, frame, chapterPath in
+                guard let resolved = resolveInlineMedia(action: attachment.action, chapterPath: chapterPath) else {
+                    return nil
+                }
+                return LocalEPUBInlineMediaView(
+                    frame: frame,
+                    media: resolved.item,
+                    url: resolved.url,
+                    posterImage: attachment.bitmapData.flatMap(UIImage.init(data:)),
+                    isDarkTheme: theme.isDark,
+                    onWillStartPlayback: {
+                        autoReadSession.pause()
+                        speech.cancelPendingStart()
+                    },
+                    onRequestFullscreen: {
+                        nativeMedia = LocalEPUBMediaPresentation(media: resolved.item, url: resolved.url, chapterPath: chapterPath)
+                    },
+                    onOpenOriginal: {
+                        openOriginalPage(path: chapterPath)
+                    }
+                )
             },
             backgroundTheme: theme,
             viewportInsets: UIEdgeInsets(top: viewportSafeAreaInsets.top, left: viewportSafeAreaInsets.leading,
@@ -2196,7 +2289,7 @@ struct LocalBookReaderView: View {
             let layout = epubSpineLayout[url]
             let fixed = layout == .fixed
             LocalEPUBReader(url: url, root: root, initialProgression: progression,
-                style: LocalPublicationStyle(preferences: preferences, theme: theme, preservesPublisherStyles: true),
+                style: originalEPUBStyle(isFixedLayout: fixed),
                 navigationRevision: navigationRevision,
                 onTap: { setBars(!barsVisible) },
                 onPosition: receiveOriginalPosition,
@@ -2206,7 +2299,7 @@ struct LocalBookReaderView: View {
                 footnoteFocusRevision: footnoteFocusRevision,
                 adaptsWideTables: layout == .reflowable,
                 onImage: showOriginalImage,
-                fixedPageBackground: fixed ? UIColor(theme.fallbackBackgroundColor) : nil,
+                fixedPageBackground: fixed ? originalEPUBBackgroundUIColor : nil,
                 onNavigationReady: receiveOriginalNavigationReady)
                 .id("\(retryRevision):\(fixed)")
         } else {
@@ -2244,6 +2337,26 @@ struct LocalBookReaderView: View {
         completeLocalCatalogJumpForOriginalEPUB(signal)
     }
 
+    private func resolveInlineMedia(
+        action: String,
+        chapterPath: String
+    ) -> (item: LocalBookPublicationChapter.MediaData, url: URL)? {
+        guard action.hasPrefix("local-epub-media:") else { return nil }
+        let mediaID = String(action.dropFirst("local-epub-media:".count))
+        guard let item = paging.chapters.values.first(where: { $0.path == chapterPath })?.mediaItems[mediaID],
+              let mediaURL = try? LocalBookFiles.resource(item.relativePath, in: root) else {
+            return nil
+        }
+        return (item, mediaURL)
+    }
+
+    private func openOriginalPage(path: String) {
+        LocalEPUBPlaybackController.shared.stop()
+        webError = nil
+        originalResourcePath = path
+        originalPresented = true
+    }
+
     private func openOriginal() {
         if book.format == .epub { switchEPUBMode() }
         else { originalPresented = true }
@@ -2253,6 +2366,7 @@ struct LocalBookReaderView: View {
         guard book.format == .epub else { return }
         autoReadSession.end()
         speech.cancelPendingStart()
+        LocalEPUBPlaybackController.shared.stop()
         enterSpeechBrowsing()
         originalLinkOrigin = nil
         if usesOriginalEPUB {
@@ -2284,7 +2398,7 @@ struct LocalBookReaderView: View {
                 onToggleChrome: {}) { _ in }
         } else if let item = book.chapters[safeLocal: chapter], let url = try? LocalBookFiles.resource(originalResourcePath ?? targetPath ?? item.path, in: root) {
             LocalEPUBReader(url: url, root: root, initialProgression: originalResourcePath == nil ? progression : 0,
-                style: LocalPublicationStyle(preferences: preferences, theme: theme), navigationRevision: navigationRevision,
+                style: LocalPublicationStyle(preferences: preferences, theme: theme, isFixedLayout: epubSpineLayout[url] == .fixed), navigationRevision: navigationRevision,
                 onTap: {},
                 onPosition: { position in
                     if book.format != .epub && originalResourcePath == nil { progression = position.progression }
@@ -3820,15 +3934,48 @@ private struct LocalPDFReader: UIViewRepresentable {
 }
 
 /// A value snapshot keeps WebKit updates independent of scrolling and chrome changes.
-private struct LocalPublicationStyle: Equatable {
+struct LocalPublicationStyle: Equatable {
+    struct TypographyParameters: Equatable {
+        let fontFace: String
+        let family: String
+        let size: CGFloat
+        let cssWeight: Int
+        let lineHeight: CGFloat
+        let horizontalPadding: CGFloat
+        let align: String
+        let wordSpacing: CGFloat
+        let paragraphSpacing: CGFloat
+        let headIndentCharacters: CGFloat
+        let titleAlign: String
+        let titleSize: CGFloat
+        let titleLineHeight: CGFloat
+        let titleTopSpacing: CGFloat
+        let titleBottomSpacing: CGFloat
+    }
+
     let css: String
-    @MainActor init(preferences: ReaderPreferencesStore, theme: ReaderThemeOption, preservesPublisherStyles: Bool = false) {
+
+    init(css: String) {
+        self.css = css
+    }
+
+    @MainActor init(
+        preferences: ReaderPreferencesStore,
+        theme: ReaderThemeOption,
+        preservesPublisherStyles: Bool = false,
+        isFixedLayout: Bool = false
+    ) {
         let color = UIColor(theme.textColor)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
         color.getRed(&r, green: &g, blue: &b, alpha: &a)
         let ink = "rgba(\(Int(r * 255)),\(Int(g * 255)),\(Int(b * 255)),\(a))"
-        if preservesPublisherStyles {
-            css = ":where(html){color-scheme:\(theme.isDark ? "dark" : "light");}:where(body){color:\(ink);}"
+        if preservesPublisherStyles || isFixedLayout {
+            css = Self.makeCSS(
+                ink: ink,
+                isDark: theme.isDark,
+                preservesPublisherStyles: preservesPublisherStyles,
+                isFixedLayout: isFixedLayout
+            )
             return
         }
         let size = min(max(preferences.fontSize, 14), 32)
@@ -3846,14 +3993,94 @@ private struct LocalPublicationStyle: Equatable {
             top: preferences.titleTopSpacing,
             bottom: preferences.titleBottomSpacing
         )
-        css = """
-        \(fontFace)
-        html,body{background:transparent!important;color:\(ink)!important;-webkit-text-size-adjust:100%!important;}
-        body{margin:0!important;padding:0 \(preferences.horizontalPadding)px!important;font-family:\(family)!important;font-size:\(size)px!important;font-weight:\(cssWeight)!important;line-height:\(font.lineHeight + preferences.lineSpacing)px!important;overflow-wrap:break-word;text-align:\(align)!important;}
-        p,div,span,li{color:inherit!important;font-size:inherit!important;font-family:inherit!important;font-weight:inherit!important;line-height:inherit!important;letter-spacing:\(preferences.wordSpacing)px!important;}
-        p{margin:0 0 \(preferences.paragraphSpacing)px!important;text-indent:\(preferences.headIndentCharacters)em!important;}
-        h1,h2,h3{text-align:\(preferences.titleAlignmentRaw == 1 ? "center" : (preferences.titleAlignmentRaw == 2 ? "right" : "left"))!important;color:\(ink)!important;font-family:\(family)!important;font-size:\(size + preferences.titleFontSizeOffset)px!important;line-height:\(font.lineHeight + preferences.titleLineSpacing)px!important;margin:\(safeTitleSpacings.top)px 0 \(safeTitleSpacings.bottom)px!important;}
-        img,svg{max-width:100%;}img{height:auto;}
+        let typography = TypographyParameters(
+            fontFace: fontFace,
+            family: family,
+            size: size,
+            cssWeight: cssWeight,
+            lineHeight: font.lineHeight + preferences.lineSpacing,
+            horizontalPadding: preferences.horizontalPadding,
+            align: align,
+            wordSpacing: preferences.wordSpacing,
+            paragraphSpacing: preferences.paragraphSpacing,
+            headIndentCharacters: preferences.headIndentCharacters,
+            titleAlign: preferences.titleAlignmentRaw == 1 ? "center" : (preferences.titleAlignmentRaw == 2 ? "right" : "left"),
+            titleSize: size + preferences.titleFontSizeOffset,
+            titleLineHeight: font.lineHeight + preferences.titleLineSpacing,
+            titleTopSpacing: safeTitleSpacings.top,
+            titleBottomSpacing: safeTitleSpacings.bottom
+        )
+        css = Self.makeCSS(
+            ink: ink,
+            isDark: theme.isDark,
+            preservesPublisherStyles: false,
+            isFixedLayout: false,
+            typography: typography
+        )
+    }
+
+    static func makeCSS(
+        ink: String,
+        isDark: Bool,
+        preservesPublisherStyles: Bool,
+        isFixedLayout: Bool = false,
+        typography: TypographyParameters? = nil
+    ) -> String {
+        let scheme = isDark ? "dark" : "light"
+        if isFixedLayout {
+            return ":where(html){color-scheme:\(scheme);}:where(body){color:\(ink);}"
+        }
+        let link = isDark ? "#7AB7FF" : "#1B66C9"
+        let border = isDark ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.16)"
+        let surface = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)"
+        let codeSurface = isDark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.05)"
+        let markSurface = isDark ? "rgba(255,214,10,0.28)" : "rgba(255,214,10,0.38)"
+        let mediaRules = "img,svg,video,canvas{max-width:100%;}img{height:auto;}"
+        let clearBackgrounds = "section,article,aside,header,footer,main,nav,div,p,span,ul,ol,li,dl,dt,dd,table,thead,tbody,tfoot,tr,td,th,figure,figcaption,h1,h2,h3,h4,h5,h6{background-color:transparent!important;background-image:none!important;}"
+        let sharedAccentRules = """
+        mark{background:\(markSurface)!important;color:\(ink)!important;}
+        body a,body a *{color:\(link)!important;}
+        pre,code{color:\(ink)!important;background:\(codeSurface)!important;border-color:\(border)!important;}
+        pre{overflow-x:auto;}pre code{background:transparent!important;}
+        th{background:\(surface)!important;}
+        hr{border-color:\(border)!important;}
+        \(mediaRules)
+        """
+        if preservesPublisherStyles {
+            if !isDark {
+                return """
+                :where(html){color-scheme:light;}
+                :where(body){color:\(ink);}
+                \(mediaRules)
+                """
+            }
+            return """
+            html{color-scheme:dark;background:transparent!important;}
+            body{background:transparent!important;color:\(ink)!important;}
+            \(clearBackgrounds)
+            p,div,span,li,ul,ol,dl,dt,dd,section,article,aside,header,footer,main,nav,blockquote,table,thead,tbody,tfoot,tr,td,th,caption,figure,figcaption,pre,code,em,strong,b,i,u,s,small,sub,sup,cite,q,abbr,ruby,rt,rp,h1,h2,h3,h4,h5,h6{color:inherit!important;border-color:\(border)!important;}
+            blockquote{background:\(surface)!important;border-left:3px solid \(border)!important;}
+            \(sharedAccentRules)
+            """
+        }
+        guard let typography else {
+            return ":where(html){color-scheme:\(scheme);}:where(body){color:\(ink);}"
+        }
+        return """
+        \(typography.fontFace)
+        html,body{color-scheme:\(scheme);background:transparent!important;color:\(ink)!important;-webkit-text-size-adjust:100%!important;}
+        body{margin:0!important;padding:0 \(typography.horizontalPadding)px!important;font-family:\(typography.family)!important;font-size:\(typography.size)px!important;font-weight:\(typography.cssWeight)!important;line-height:\(typography.lineHeight)px!important;overflow-wrap:break-word;text-align:\(typography.align)!important;}
+        \(clearBackgrounds)
+        p,div,span,li,blockquote,td,th,caption,dt,dd,figcaption{color:inherit!important;font-size:inherit!important;font-family:inherit!important;line-height:inherit!important;letter-spacing:\(typography.wordSpacing)px!important;}
+        p,div,span,li{font-weight:inherit!important;}
+        em,strong,b,i,u,s,small,sub,sup,cite,q,abbr,ruby,rt,rp{color:inherit!important;}
+        p{margin:0 0 \(typography.paragraphSpacing)px!important;text-indent:\(typography.headIndentCharacters)em!important;}
+        h1,h2,h3{text-align:\(typography.titleAlign)!important;color:\(ink)!important;font-family:\(typography.family)!important;font-size:\(typography.titleSize)px!important;line-height:\(typography.titleLineHeight)px!important;margin:\(typography.titleTopSpacing)px 0 \(typography.titleBottomSpacing)px!important;}
+        h4,h5,h6{color:\(ink)!important;font-family:\(typography.family)!important;font-size:\(typography.size)px!important;line-height:\(typography.lineHeight)px!important;}
+        blockquote{background:\(surface)!important;border-left:3px solid \(border)!important;padding:0.5em 0.9em!important;margin:0.8em 0!important;}
+        table{border-collapse:collapse;max-width:100%;}
+        td,th{border-color:\(border)!important;}
+        \(sharedAccentRules)
         """
     }
 }
