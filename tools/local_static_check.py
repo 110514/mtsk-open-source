@@ -135,37 +135,64 @@ def run_parse(files: list[Path]) -> int:
     return 0
 
 
-def collect_property_order(files: list[Path]) -> tuple[dict[str, list[str]], dict[str, Path]]:
-    """扫描每个 struct 的初始化参数顺序。
+def collect_property_order(
+    files: list[Path],
+) -> tuple[dict[str, list[list[str]]], dict[str, Path], dict[str, int]]:
+    """扫描每个 struct 的全部合法初始化参数顺序。
 
-    返回 (类型名 -> 参数顺序, 类型名 -> 声明所在文件)。
+    返回 (类型名 -> 合法参数顺序列表, 类型名 -> 声明所在文件, 类型名 -> 出现次数)。
 
-    关键点：必须按"精确的结构体块"提取属性，不能用全文正则扫。
-    否则嵌套类型（如 struct A { struct B { let draft } }）会污染属性列表，
-    同名类型一多就会误报。之前误报就是这么来的。
+    关键点：
+    - 必须按“精确的结构体块”提取属性和 init，不能用全文正则扫。
+    - 结构体允许定义多个重载 init（含同仓 extension 里的便利 init），
+      必须收集全部候选签名，避免对合法重载误报。
+    - 一旦结构体本体定义了自定义 init，Swift 不再合成默认 memberwise init。
     """
-    orders: dict[str, list[str]] = {}
+    orders: dict[str, list[list[str]]] = {}
     decl_files: dict[str, Path] = {}
     decl_counts: dict[str, int] = {}
+    extension_inits: dict[str, list[list[str]]] = {}
+    unparsed_types: set[str] = set()
+
+    parsed_files: list[tuple[Path, str]] = []
     for path in files:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for type_name, body in _iter_struct_bodies(text):
+        parsed_files.append((path, text))
+        for type_name, body in _iter_top_level_bodies(text, keyword="extension"):
+            has_init, sigs, has_unparsed = _extract_all_init_labels(body)
+            if has_init:
+                if has_unparsed:
+                    unparsed_types.add(type_name)
+                if sigs:
+                    extension_inits.setdefault(type_name, []).extend(sigs)
+
+    for path, text in parsed_files:
+        for type_name, body in _iter_top_level_bodies(text, keyword="struct"):
             decl_counts[type_name] = decl_counts.get(type_name, 0) + 1
             decl_files.setdefault(type_name, path)
-
-            # 1) 优先：自定义 init 的参数标签顺序
-            init_order = _extract_init_labels(body)
-            if init_order and len(init_order) >= 2:
-                orders.setdefault(type_name, init_order)
+            if decl_counts[type_name] > 1:
                 continue
 
-            # 2) 兜底：存储属性声明顺序（memberwise init）
-            props = _extract_top_level_properties(body)
-            if len(props) >= 2:
-                orders.setdefault(type_name, props)
+            has_init, sigs, has_unparsed = _extract_all_init_labels(body)
+            if has_unparsed:
+                unparsed_types.add(type_name)
+            candidates: list[list[str]] = []
+            if has_init:
+                candidates.extend(sigs)
+            else:
+                props = _extract_top_level_properties(body)
+                if len(props) >= 2:
+                    candidates.append(props)
+            if type_name in extension_inits:
+                candidates.extend(extension_inits[type_name])
+            if candidates and type_name not in unparsed_types:
+                orders[type_name] = candidates
+
+    for type_name in unparsed_types:
+        orders.pop(type_name, None)
     return orders, decl_files, decl_counts
 
 
@@ -234,18 +261,18 @@ def _count_braces(line: str) -> int:
     return net
 
 
-def _iter_struct_bodies(text: str) -> list[tuple[str, str]]:
-    """迭代文本中每个顶层 struct 的 (名字, 结构体体内容)。
+def _iter_top_level_bodies(text: str, keyword: str = "struct") -> list[tuple[str, str]]:
+    """迭代文本中每个顶层 struct/extension 的 (名字, 块体内容)。
 
-    只取顶层（花括号深度为 0 处声明）的 struct，并按花括号配平截取其体，
-    避免把嵌套 struct 的属性算到外层头上。
+    只取顶层（花括号深度为 0 处声明）的块，并按花括号配平截取其体，
+    避免把嵌套类型的属性或 init 算到外层头上。
     """
     results: list[tuple[str, str]] = []
     decl_re = re.compile(
         r"^(?P<indent>[ \t]*)"
         r"(?:public\s+|internal\s+|private\s+|fileprivate\s+|package\s+)?"
         r"(?:final\s+)?"
-        r"struct\s+(?P<name>[A-Z]\w*)\s*(?::[^{]*)?\{",
+        rf"{keyword}\s+(?P<name>[A-Z]\w*)\s*(?::[^{{]*)?\{{",
         re.MULTILINE,
     )
     for match in decl_re.finditer(text):
@@ -270,80 +297,116 @@ def _iter_struct_bodies(text: str) -> list[tuple[str, str]]:
     return results
 
 
-def _extract_init_labels(body: str) -> list[str]:
-    """从 struct 体内提取第一个自定义 init 的参数标签顺序。
+def _iter_struct_bodies(text: str) -> list[tuple[str, str]]:
+    return _iter_top_level_bodies(text, keyword="struct")
 
-    只处理标签齐全、能可靠配平的情况；解析不确定就返回空列表（宁可漏报不误报）。
 
-    难点：参数类型注解里也有冒号，如 `book: [String: String]`。
-    只认"标签"位置上的冒号 —— 即冒号前面是一个裸标识符，且该标识符不在
-    类型注解的方括号/尖括号内部。
+def _parse_init_params(body: str, open_paren_index: int) -> tuple[list[str], bool]:
+    """从左括号起解析单个 init 的参数外部标签列表。
+
+    返回 (标签列表, 是否存在无标签参数或无法可靠解析的语法)。
     """
-    init_match = re.search(
-        r"^\s*(?:public\s+|internal\s+|private\s+|fileprivate\s+)?init\s*\(",
-        body, re.MULTILINE,
-    )
-    if not init_match:
-        return []
-    start = init_match.end() - 1  # 指向左括号
     depth = 0
     bracket = 0   # [] <> 嵌套深度
-    i = start
+    i = open_paren_index
     labels: list[str] = []
     n = len(body)
     while i < n:
         ch = body[i]
-        if ch in "([":
+        if ch == "(":
             depth += 1
             i += 1
             continue
-        if ch in ")]":
+        if ch == ")":
             depth -= 1
             i += 1
             if depth == 0:
                 break
             continue
-        if ch == "<":
+        if ch == "[" or ch == "<":
             bracket += 1
             i += 1
             continue
-        if ch == ">":
-            bracket -= 1
+        if ch == "]" or ch == ">":
+            bracket = max(0, bracket - 1)
             i += 1
             continue
         if depth == 1 and bracket == 0:
-            # 顶层参数位置：形如 `label:` 或 `label: Type = default`
-            m = re.match(r"\s*([A-Za-z_]\w*)\s*:", body[i:])
-            if m:
-                # 冒号后必须紧跟类型或空格，不能是另一个标识符+冒号（那是字典字面量）
-                labels.append(m.group(1))
-                i += m.end()
-                continue
-            m2 = re.match(r"\s*_", body[i:])
-            if m2:
-                # 无标签参数（`_`），顺序检查对它没意义
-                return []
+            # 仅在参数起始位置识别形参外部标签：`label:` 或 `ext internal:` 或 `_ internal:`
+            if _at_param_start(body, i):
+                # 跳过属性修饰如 @escaping / @ViewBuilder
+                m_attr = re.match(r"\s*(?:@\w+(?:\([^)]*\))?\s+)+", body[i:])
+                if m_attr:
+                    i += m_attr.end()
+                    continue
+                m_unnamed = re.match(r"\s*_\s+[A-Za-z_]\w*\s*:", body[i:])
+                if m_unnamed:
+                    return [], True
+                m_named = re.match(r"\s*([A-Za-z_]\w*)(?:\s+[A-Za-z_]\w*)?\s*:", body[i:])
+                if m_named:
+                    labels.append(m_named.group(1))
+                    i += m_named.end()
+                    continue
         i += 1
-    return labels if len(labels) >= 2 else []
+    if depth != 0:
+        return [], True
+    return labels, False
+
+
+def _extract_all_init_labels(body: str) -> tuple[bool, list[list[str]], bool]:
+    """提取块体顶层全部自定义 init 的参数标签顺序列表。
+
+    返回 (是否存在自定义 init, 解析成功的签名列表, 是否存在含无标签参数或解析不确定的 init)。
+    自动跳过嵌套类型体内的 init 与 `init(from decoder:)`。
+    """
+    init_re = re.compile(
+        r"^(?:[ \t]*)(?:@\w+(?:\([^)]*\))?\s+)*"
+        r"(?:public\s+|internal\s+|private\s+|fileprivate\s+|package\s+)?"
+        r"(?:convenience\s+|required\s+|override\s+)?"
+        r"init[?!]?\s*(?:<[^>]+>)?\s*\("
+    )
+    has_any_init = False
+    signatures: list[list[str]] = []
+    has_unparsed = False
+
+    depth = 0
+    offset = 0
+    for line in body.splitlines(keepends=True):
+        stripped = line.strip()
+        if depth == 0 and init_re.match(line):
+            open_paren = offset + line.index("(")
+            labels, unparsed = _parse_init_params(body, open_paren)
+            # Decodable 的 `init(from decoder:)` 不影响普通业务初始化判断
+            if labels != ["from"]:
+                has_any_init = True
+                if unparsed:
+                    has_unparsed = True
+                elif len(labels) >= 2:
+                    signatures.append(labels)
+        depth += _count_braces(stripped)
+        if depth < 0:
+            depth = 0
+        offset += len(line)
+    return has_any_init, signatures, has_unparsed
 
 
 def check_memberwise_calls(
     files: list[Path],
-    orders: dict[str, list[str]],
+    orders: dict[str, list[list[str]]],
     decl_files: dict[str, Path],
     decl_counts: dict[str, int],
 ) -> int:
     """检查具名成员初始化调用的标签顺序是否与声明一致。
 
-    Swift 的 memberwise init 参数顺序 = 属性声明顺序；自定义 init 则按其签名。
+    Swift 的 memberwise init 参数顺序 = 属性声明顺序；自定义 init 则按其签名集合。
     顺序错位会在编译期报 "incorrect argument labels in call"，
     这是本项目反复踩的坑，纯 parse 抓不到，必须单独查。
 
     降噪策略（宁可漏报，绝不误报）：
     - 类型名在全项目必须唯一。同名类型（不同文件各定义一份）直接跳过，
       因为无法确定调用点用的是哪一个。
-    - 只在调用标签与该类型参数有 >= 2 个交集时才判定
-    - 调用标签里出现该类型参数之外的标签时跳过（说明可能不是这个初始化）
+    - 仅当调用标签全部属于某个合法 init 签名且交集 >= 2 时才判定；
+      只要匹配任意一个合法重载签名的顺序即通过。
     """
     if not orders:
         print("[2/2] 成员初始化检查：没收集到可检查的类型")
@@ -357,8 +420,8 @@ def check_memberwise_calls(
             continue
         for call in CALL_RE.finditer(text):
             type_name = call.group("type")
-            expected = orders.get(type_name)
-            if not expected or len(expected) < 2:
+            candidates = orders.get(type_name)
+            if not candidates:
                 continue
             # 同名类型定义在多处 → 无法确定是哪个，跳过（避免误报）
             if decl_counts.get(type_name, 0) > 1:
@@ -366,24 +429,29 @@ def check_memberwise_calls(
             labels = _extract_labels(text, call.end() - 1)
             if len(labels) < 2:
                 continue
-            known = [l for l in labels if l in expected]
-            if len(known) < 2:
-                continue
-            # 出现不属于该类型的标签 → 可能不是同一个初始化，跳过
-            if len(known) != len([l for l in labels if l in expected]):
-                continue
-            unknown = [l for l in labels if l not in expected]
-            if unknown:
+            compatible = [
+                cand for cand in candidates
+                if len(cand) >= 2 and all(l in cand for l in labels)
+            ]
+            if not compatible:
                 continue
             checked += 1
-            expected_known = [l for l in expected if l in known]
-            if known != expected_known:
+            matched = any(
+                labels == [l for l in cand if l in labels]
+                for cand in compatible
+            )
+            if not matched:
+                expected_known = [l for l in compatible[0] if l in labels]
                 line_no = text[:call.start()].count("\n") + 1
+                try:
+                    rel = path.relative_to(REPO_ROOT).as_posix()
+                except ValueError:
+                    rel = path.as_posix()
                 problems.append(
-                    f"{path.relative_to(REPO_ROOT)}:{line_no}: "
+                    f"{rel}:{line_no}: "
                     f"{type_name} 初始化标签顺序与声明不符\n"
                     f"      期望顺序: {' -> '.join(expected_known)}\n"
-                    f"      实际调用: {' -> '.join(known)}"
+                    f"      实际调用: {' -> '.join(labels)}"
                 )
     print(f"[2/2] 成员初始化检查：比对 {checked} 处调用")
     if problems:
@@ -461,6 +529,7 @@ def _at_param_start(text: str, pos: int) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true", help="只跑语法检查")
+    parser.add_argument("--memberwise-only", action="store_true", help="仅跑跨平台成员初始化顺序检查（无需 swiftc）")
     parser.add_argument("--files", nargs="*", default=None, help="只检查指定文件")
     args = parser.parse_args()
 
@@ -469,9 +538,11 @@ def main() -> int:
         print("没有找到待检查的 Swift 文件")
         return 0
 
-    rc = run_parse(files)
-    if rc != 0 or args.quick:
-        return rc
+    rc = 0
+    if not args.memberwise_only:
+        rc = run_parse(files)
+        if rc != 0 or args.quick:
+            return rc
 
     orders, decl_files, decl_counts = collect_property_order(files)
     rc2 = check_memberwise_calls(files, orders, decl_files, decl_counts)
