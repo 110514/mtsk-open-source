@@ -46,6 +46,99 @@ enum AudioPlaybackMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 播放失败自动重取流的防循环状态：同一章只自动刷新一次。
+/// 签名播放地址过期时缓存命中会直接失败（自动下一章最常见），
+/// 手动重试的 forceRefresh 能救；这里把那一次自动化，第二次失败照常报错。
+/// 换章（或重新选章）才重置，readyToPlay 不重置，避免「能播一会儿又失败」反复刷新。
+///
+/// 自动刷新任务排队期间旧条目还没被移除，status.failed 与
+/// FailedToPlayToEndTime 可能先后报告同一旧条目：第二次必须合并忽略，
+/// 不能当成新地址失败清掉播放意图。任务真正执行前还要复验失败的
+/// 播放器/条目、章节世代与当前意图，排队后切章/暂停/离开的过期任务不执行。
+struct AudioStreamAutoRefreshPolicy {
+    enum Decision: Equatable {
+        case refresh
+        case ignoreDuplicate
+        case fail
+    }
+
+    /// 一次已登记、尚未执行的自动刷新，绑定失败的播放器、条目与章节世代。
+    struct PendingRefresh: Equatable {
+        let chapterKey: String
+        let playerID: Int
+        let itemID: Int
+        let generation: UInt64
+    }
+
+    private(set) var refreshedChapterKey: String?
+    private(set) var pendingRefresh: PendingRefresh?
+
+    mutating func handleFailure(
+        chapterKey: String,
+        playerID: Int,
+        itemID: Int,
+        generation: UInt64,
+        wantsPlayback: Bool,
+        hasLeftPlayer: Bool,
+        yieldedToOtherPlayback: Bool,
+        isInterrupted: Bool
+    ) -> Decision {
+        // 同一旧条目的重复失败通知（刷新任务还在排队）：合并忽略，
+        // 不清播放意图，等已登记的那一次刷新取新地址起播。
+        if let pendingRefresh, pendingRefresh.playerID == playerID, pendingRefresh.itemID == itemID {
+            return .ignoreDuplicate
+        }
+        guard wantsPlayback, !hasLeftPlayer, !yieldedToOtherPlayback, !isInterrupted else {
+            return .fail
+        }
+        // 新播放器/新条目在本章已刷新过之后仍失败：真失败，报错。
+        guard refreshedChapterKey != chapterKey else { return .fail }
+        refreshedChapterKey = chapterKey
+        pendingRefresh = PendingRefresh(
+            chapterKey: chapterKey,
+            playerID: playerID,
+            itemID: itemID,
+            generation: generation
+        )
+        return .refresh
+    }
+
+    /// 自动刷新任务开始执行前复验：失败的播放器/条目、章节与世代仍是当前
+    /// 状态，且用户意图未变，才允许 forceRefresh。过期任务不执行，并释放
+    /// 本章的刷新记账（用户已切章/暂停/离开，后续显式播放不被旧记账挡住）。
+    mutating func validatePendingRefresh(
+        _ pending: PendingRefresh,
+        chapterKey: String,
+        playerID: Int?,
+        itemID: Int?,
+        generation: UInt64,
+        wantsPlayback: Bool,
+        hasLeftPlayer: Bool,
+        yieldedToOtherPlayback: Bool,
+        isInterrupted: Bool
+    ) -> Bool {
+        guard pendingRefresh == pending else { return false }
+        pendingRefresh = nil
+        guard pending.chapterKey == chapterKey,
+              pending.playerID == playerID,
+              pending.itemID == itemID,
+              pending.generation == generation,
+              wantsPlayback, !hasLeftPlayer, !yieldedToOtherPlayback, !isInterrupted
+        else {
+            if refreshedChapterKey == pending.chapterKey {
+                refreshedChapterKey = nil
+            }
+            return false
+        }
+        return true
+    }
+
+    mutating func reset() {
+        refreshedChapterKey = nil
+        pendingRefresh = nil
+    }
+}
+
 @MainActor
 final class AudioBookPlayerViewModel: ObservableObject {
     @Published private(set) var chapters: [ChapterItem]
@@ -112,6 +205,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playerItemFactory: (AVURLAsset) -> AVPlayerItem
     private var playerItem: AVPlayerItem?
     private var requiresFreshStream = false
+    private var streamAutoRefresh = AudioStreamAutoRefreshPolicy()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var failedEndObserver: NSObjectProtocol?
@@ -546,6 +640,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         resumesAtNextChapter = false
         if (chapter.id == currentChapter.id || chapter.id == resolvedCurrentChapterID), player != nil {
             if restartingCurrent {
+                streamAutoRefresh.reset()
                 seek(to: AudioChapterSkipPolicy.interval(duration: duration, intro: skipIntroSeconds, outro: skipOutroSeconds)?.lowerBound ?? 0)
                 resumePlayback()
             }
@@ -556,6 +651,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         player = nil
         playerItem = nil
         requiresFreshStream = false
+        streamAutoRefresh.reset()
         pendingResumeTime = nil
         isRestoringPosition = false
         wantsPlayback = true
@@ -920,9 +1016,9 @@ final class AudioBookPlayerViewModel: ObservableObject {
         didSkipTail = false
         isLoadingURL = false
 
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self, weak newPlayer] item, _ in
             Task { @MainActor in
-                guard let self, self.playerItem == item else { return }
+                guard let self, let newPlayer, self.playerItem == item, self.player === newPlayer else { return }
                 switch item.status {
                 case .readyToPlay:
                     let seconds = item.duration.seconds
@@ -942,7 +1038,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
                         self.playAudio(url: url, headers: headers, retryAsMP3: true)
                         return
                     }
-                    self.markPlaybackFailed(item.error?.localizedDescription ?? "音频加载失败")
+                    self.handlePlaybackFailure(item.error?.localizedDescription ?? "音频加载失败", item: item, failedPlayer: newPlayer)
                 default:
                     break
                 }
@@ -1001,11 +1097,11 @@ final class AudioBookPlayerViewModel: ObservableObject {
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self, weak item] notification in
+        ) { [weak self, weak item, weak newPlayer] notification in
             let handleFailedEnd: @MainActor () -> Void = {
-                guard let self, let item, self.playerItem === item, !self.hasLeftPlayer else { return }
+                guard let self, let item, let newPlayer, self.playerItem === item, self.player === newPlayer, !self.hasLeftPlayer else { return }
                 let failure = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error) ?? item.error
-                self.markPlaybackFailed(failure?.localizedDescription ?? "音频播放中断")
+                self.handlePlaybackFailure(failure?.localizedDescription ?? "音频播放中断", item: item, failedPlayer: newPlayer)
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(handleFailedEnd)
@@ -1063,6 +1159,51 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 self.isRestoringPosition = false
                 self.updateNowPlayingInfo()
                 self.startPlayerPlaybackAutomatically()
+            }
+        }
+    }
+
+    /// 播放条目失败：先自动 forceRefresh 重取一次新地址（缓存的签名地址可能已过期），
+    /// 同一章新条目第二次失败、或用户已暂停/离开/让路/被中断时才报错等手动重试。
+    /// 同一旧条目的重复失败通知合并忽略；刷新任务执行前复验失败的播放器/条目、
+    /// 章节世代与当前意图，排队后切章/暂停/离开的过期任务不执行。
+    private func handlePlaybackFailure(_ message: String, item: AVPlayerItem, failedPlayer: AVPlayer) {
+        let chapterKey = currentChapter.sourceID + "|" + currentChapter.url
+        switch streamAutoRefresh.handleFailure(
+            chapterKey: chapterKey,
+            playerID: ObjectIdentifier(failedPlayer).hashValue,
+            itemID: ObjectIdentifier(item).hashValue,
+            generation: loadGeneration,
+            wantsPlayback: wantsPlayback,
+            hasLeftPlayer: hasLeftPlayer,
+            yieldedToOtherPlayback: yieldedToOtherPlayback,
+            isInterrupted: isInterrupted
+        ) {
+        case .ignoreDuplicate:
+            return
+        case .fail:
+            markPlaybackFailed(message)
+        case .refresh:
+            guard let pending = streamAutoRefresh.pendingRefresh else {
+                markPlaybackFailed(message)
+                return
+            }
+            sustainBackgroundGapIfNeeded()
+            Task { [weak self] in
+                guard let self else { return }
+                let chapterKey = self.currentChapter.sourceID + "|" + self.currentChapter.url
+                guard self.streamAutoRefresh.validatePendingRefresh(
+                    pending,
+                    chapterKey: chapterKey,
+                    playerID: self.player.map { ObjectIdentifier($0).hashValue },
+                    itemID: self.playerItem.map { ObjectIdentifier($0).hashValue },
+                    generation: self.loadGeneration,
+                    wantsPlayback: self.wantsPlayback,
+                    hasLeftPlayer: self.hasLeftPlayer,
+                    yieldedToOtherPlayback: self.yieldedToOtherPlayback,
+                    isInterrupted: self.isInterrupted
+                ) else { return }
+                await self.loadCurrentChapter(forceRefresh: true)
             }
         }
     }
