@@ -89,6 +89,25 @@ struct SourceAuthenticationHost: View {
     }
 }
 
+extension SourceAuthenticationCoordinator {
+    /// SwiftUI 写回 nil 时立即取消对应事务，避免 pending 仍非空而重新呈现。
+    /// 捕获本次绑定的身份，不能在 setter 内读取当前 pending 的 ID：
+    /// A→B 交接时旧 A 的关闭回调不得取消 B。网页覆盖不写回 nil。
+    func bindingForSheet() -> Binding<SourceLoginSheetPayload?> {
+        let requestID = pending?.id
+        return Binding(
+            get: { [weak self] in
+                guard let pending = self?.pending, pending.id == requestID else { return nil }
+                return SourceLoginSheetPayload(source: pending.source, requestID: pending.id)
+            },
+            set: { [weak self] payload in
+                guard payload == nil, let requestID else { return }
+                self?.cancel(requestID: requestID)
+            }
+        )
+    }
+}
+
 #if canImport(UIKit)
 private struct SourceLoginSheetLifetimeObserver: UIViewRepresentable {
     let onRemoved: () -> Void

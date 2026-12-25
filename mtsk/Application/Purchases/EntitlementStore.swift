@@ -13,9 +13,6 @@
 
 import Foundation
 import Combine
-#if canImport(UIKit)
-import UIKit
-#endif
 
 @MainActor
 final class EntitlementStore: ObservableObject {
@@ -147,15 +144,15 @@ final class EntitlementStore: ObservableObject {
                 await self.process(delivery)
             }
         }
-        #if canImport(UIKit)
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in await self?.refreshEntitlements() }
+        if let foregroundName = AppLifecycleNotification.willEnterForeground {
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: foregroundName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in await self?.refreshEntitlements() }
+            }
         }
-        #endif
         Task { await refreshEntitlements() }
     }
 
