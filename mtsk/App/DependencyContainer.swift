@@ -99,7 +99,18 @@ final class DependencyContainer: ObservableObject {
     private var lanReadingServiceStorage: LANReadingService?
     var lanReadingService: LANReadingService {
         if let existing = lanReadingServiceStorage { return existing }
-        let service = LANReadingService(container: self)
+        let service = LANReadingService(
+            library: localBookLibrary,
+            makeOnlineReading: { [weak self] in
+                guard let self else { return nil }
+                return LANOnlineReading(
+                    cache: self.cacheRepository,
+                    progress: self.progressRepository,
+                    fetchList: self.fetchChapterListUseCase,
+                    fetchContent: self.fetchChapterContentUseCase
+                )
+            }
+        )
         lanReadingServiceStorage = service
         return service
     }
