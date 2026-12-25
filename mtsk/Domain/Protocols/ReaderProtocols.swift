@@ -13,14 +13,20 @@ protocol SourceRepositoryProtocol: Sendable {
     /// share one atomic guard; a stale check must never reinsert or overwrite a source.
     func commitSourceCheck(source: StoredSource, group: String?, disable: Bool) async throws -> Bool
     func fetchSummaries() async throws -> [SourceSummary]
+    /// 书源总数（仅 `COUNT(*)`，不解码任何规则或摘要 JSON）。
+    func fetchSourceCount() async throws -> Int
     /// 搜索调度用的轻量候选（启用的源，顺序同 `fetchEnabled`），不带完整规则。
     func fetchSearchCandidates() async throws -> [SearchSourceCandidate]
     /// 某个候选真正要搜时才取完整规则；规则已解不出来返回 nil。
     func loadSearchSource(_ candidate: SearchSourceCandidate) async throws -> StoredSource?
+    /// 仅筛选并解码同主机下已启用的原生香色源，避免登录弹窗触发全库解码。
+    func fetchEnabledNativeXBSSources(matchingHost host: String) async throws -> [StoredSource]
     func fetchAll() async throws -> [StoredSource]
     func fetchEnabled() async throws -> [StoredSource]
     func fetchEnabledForExecution() async throws -> [StoredSource]
     func fetchSourceType(alias: String) async throws -> String?
+    /// 批量读取多个书源的默认类型，保持与 `fetchSourceType(alias:)` 相同的精确优先顺序。
+    func fetchSourceTypes(aliases: Set<String>) async throws -> [String: String]
     func fetchSource(alias: String) async throws -> StoredSource?
     func fetchSource(bookSourceUrl: String) async throws -> StoredSource?
     func resolveExecutionSource(alias: String) async throws -> StoredSource?
@@ -54,8 +60,26 @@ extension SourceRepositoryProtocol {
         try await fetchSource(alias: alias)?.normalized.sourceType
     }
 
+    func fetchSourceTypes(aliases: Set<String>) async throws -> [String: String] {
+        var result: [String: String] = [:]
+        for alias in aliases where !alias.isEmpty {
+            if let sourceType = try await fetchSourceType(alias: alias) {
+                result[alias] = sourceType
+            }
+        }
+        return result
+    }
+
     func fetchSummaries() async throws -> [SourceSummary] {
         try await fetchAll().map(SourceSummary.init)
+    }
+
+    func fetchSourceCount() async throws -> Int {
+        try await fetchSummaries().count
+    }
+
+    func fetchEnabledNativeXBSSources(matchingHost host: String) async throws -> [StoredSource] {
+        try await fetchEnabled()
     }
 
     func fetchSearchCandidates() async throws -> [SearchSourceCandidate] {
@@ -103,6 +127,11 @@ extension SourceRepositoryProtocol {
     }
 }
 
+struct ChapterListTimestampKey: Hashable, Sendable {
+    let sourceID: String
+    let chapterListURL: String
+}
+
 protocol CacheRepositoryProtocol: Sendable {
     func fetch(sourceID: String, chapterURL: String) async throws -> ChapterCacheEntry?
     func fetch(sourceID: String, chapterURL: String, bookURL: String?) async throws -> ChapterCacheEntry?
@@ -122,6 +151,8 @@ protocol CacheRepositoryProtocol: Sendable {
     func saveBookshelfCatalogSummary(_ summary: BookshelfCatalogSummary) async throws
     /// 该目录地址对应缓存行（规范 id 与旧 id 可能各有一行）的抓取时间，秒，1970 起；没有行为空。只读一列，不解码目录。
     func chapterListFetchedAt(sourceID: String, chapterListURL: String) async throws -> [Double]
+    /// 批量读取多组目录缓存的抓取时间，减少书架加载时的逐书查询。
+    func chapterListFetchedAtBatch(_ keys: [ChapterListTimestampKey]) async throws -> [ChapterListTimestampKey: [Double]]
     /// 该目录地址缓存行里存的目录页 HTML，选行规则与 `fetchChapterList` 相同。只读一列，不解码目录：
     /// 取正文时只要这一列，书山一份目录的 JSON 约 2 MB，SE 上整份解码要一两秒。
     func chapterListTocHtml(sourceID: String, chapterListURL: String) async throws -> String?
@@ -154,6 +185,14 @@ extension CacheRepositoryProtocol {
         []
     }
 
+    func chapterListFetchedAtBatch(_ keys: [ChapterListTimestampKey]) async throws -> [ChapterListTimestampKey: [Double]] {
+        var result: [ChapterListTimestampKey: [Double]] = [:]
+        for key in Set(keys) {
+            result[key] = try await chapterListFetchedAt(sourceID: key.sourceID, chapterListURL: key.chapterListURL)
+        }
+        return result
+    }
+
     func chapterListTocHtml(sourceID: String, chapterListURL: String) async throws -> String? {
         try await fetchChapterList(sourceID: sourceID, chapterListURL: chapterListURL)?.tocHtml
     }
@@ -182,8 +221,17 @@ struct BookshelfProgressSnapshot: Sendable {
     let customCover: String?
     let stopUpdate: Bool
     let totalChapterNum: Int
+    /// 联表查询顺带取得的目录摘要；`hasJoinedCatalogSummary` 为 true 且值为 nil 时表示摘要表确实无此行。
+    let catalogSummary: BookshelfCatalogSummary?
+    let hasJoinedCatalogSummary: Bool
 
-    init(entry: ReadingProgressEntry, comic: ComicPosition?, extra: BookExtraEntry? = nil) {
+    init(
+        entry: ReadingProgressEntry,
+        comic: ComicPosition?,
+        extra: BookExtraEntry? = nil,
+        catalogSummary: BookshelfCatalogSummary? = nil,
+        hasJoinedCatalogSummary: Bool = false
+    ) {
         self.entry = entry
         self.comic = comic
         groupID = extra?.groupID
@@ -191,7 +239,17 @@ struct BookshelfProgressSnapshot: Sendable {
         customCover = extra?.customCover
         stopUpdate = extra?.stopUpdate ?? false
         totalChapterNum = extra?.totalChapterNum ?? 0
+        self.catalogSummary = catalogSummary
+        self.hasJoinedCatalogSummary = hasJoinedCatalogSummary
     }
+}
+
+/// 搜索页「已在书架」标记用的极轻投影，只读身份字段，不碰封面、目录摘要与书源表。
+struct BookshelfIdentityRecord: Equatable, Sendable {
+    let bookID: String
+    let title: String
+    let originalTitle: String?
+    let author: String
 }
 
 protocol ProgressRepositoryProtocol: Sendable {
@@ -199,6 +257,10 @@ protocol ProgressRepositoryProtocol: Sendable {
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
+    /// 读取单本在架书籍的完整快照（供单书增量刷新使用）。
+    func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot?
+    /// 读取全部在架书籍的轻量身份投影（供搜索页「已在书架」标记使用）。
+    func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord]
     func save(_ entry: ReadingProgressEntry) async throws
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws
     /// 覆盖写：即使本地记录更新也换成 `entry`（恢复备份时用户选择以备份为准）。
@@ -239,6 +301,23 @@ extension ProgressRepositoryProtocol {
         try await fetchBookshelf(limit: limit).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
     }
 
+    func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
+        guard let entry = try await fetch(bookID: bookID), entry.isInBookshelf else { return nil }
+        return BookshelfProgressSnapshot(entry: entry, comic: nil)
+    }
+
+    func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord] {
+        try await fetchBookshelfProgress(limit: 10_000).map { snapshot in
+            let fallbackTitle = snapshot.entry.bookTitle.isEmpty ? "未命名书籍" : snapshot.entry.bookTitle
+            return BookshelfIdentityRecord(
+                bookID: snapshot.entry.bookID,
+                title: snapshot.customTitle ?? fallbackTitle,
+                originalTitle: snapshot.entry.bookTitle,
+                author: snapshot.entry.author.isEmpty ? "未知作者" : snapshot.entry.author
+            )
+        }
+    }
+
     func countBookshelf() async throws -> Int {
         try await fetchBookshelf(limit: 10_000).count
     }
@@ -256,6 +335,8 @@ protocol BookExtraRepositoryProtocol: Sendable {
     /// Move selected books still on the shelf, returning the IDs that were moved.
     func setGroupID(_ groupID: String?, shelfBookIDs: [String]) async throws -> Set<String>
     func clearGroupID(_ groupID: String) async throws
+    /// 检查指定自定义封面文件名是否仍被任一 `book_extra` 记录引用（O(1) 存在性查询）。
+    func isCustomCoverReferenced(_ fileName: String) async throws -> Bool
 }
 
 extension BookExtraRepositoryProtocol {
@@ -282,6 +363,10 @@ extension BookExtraRepositoryProtocol {
         for entry in try await fetchAll() where entry.groupID == groupID {
             try await setGroupID(nil, bookID: entry.bookID)
         }
+    }
+
+    func isCustomCoverReferenced(_ fileName: String) async throws -> Bool {
+        try await fetchAll().contains(where: { $0.customCover == fileName })
     }
 }
 

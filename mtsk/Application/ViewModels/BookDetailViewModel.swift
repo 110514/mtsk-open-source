@@ -589,7 +589,7 @@ final class BookDetailViewModel: ObservableObject {
             }
             await checkBookshelfStatus()
             await persistCachedDetailSnapshot(detail)
-            postBookshelfDidChange()
+            postBookshelfDidChange(.bookUpserted(bookID: bookID))
             return true
         } catch {
             errorMessage = "加入书架失败：\(error.localizedDescription)"
@@ -614,7 +614,7 @@ final class BookDetailViewModel: ObservableObject {
             currentProgress = nil
             bookExtra = nil
             isInBookshelf = false
-            postBookshelfDidChange()
+            postBookshelfDidChange(.bookRemoved(bookID: bookID))
             return true
         } catch {
             errorMessage = "移出书架失败：\(error.localizedDescription)"
@@ -868,7 +868,7 @@ final class BookDetailViewModel: ObservableObject {
         self.isInBookshelf = commitResult.didReplaceBookshelfEntry
         self.bookExtra = commitResult.targetExtra
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         prepareChapterListViewModel(
             for: prepared.targetDetail,
@@ -987,7 +987,7 @@ final class BookDetailViewModel: ObservableObject {
         let author = detail.author
         Task {
             if await useCase.execute(bookID: bookID, coverURL: cover, author: author) {
-                await MainActor.run { postBookshelfDidChange() }
+                await MainActor.run { postBookshelfDidChange(.bookUpserted(bookID: bookID)) }
             }
         }
     }
@@ -1105,12 +1105,8 @@ final class BookDetailViewModel: ObservableObject {
         }
     }
 
-    private func postBookshelfDidChange() {
-        NotificationCenter.default.post(
-            name: .bookshelfDidChange,
-            object: nil,
-            userInfo: ["bookID": bookID]
-        )
+    private func postBookshelfDidChange(_ event: BookshelfChangeEvent) {
+        BookshelfChangeEvent.post(event)
     }
 
     /// 换源只需已有书籍身份和本地进度，不应等待原书源的详情网络请求。
@@ -1320,7 +1316,7 @@ final class BookDetailViewModel: ObservableObject {
         ) else {
             return
         }
-        postBookshelfDidChange()
+        postBookshelfDidChange(.bookUpserted(bookID: bookID))
     }
 
     /// 响应其他页面或备份恢复造成的书源级阅读模式变化，同步存活详情页状态。

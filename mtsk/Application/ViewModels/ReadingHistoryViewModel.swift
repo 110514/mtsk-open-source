@@ -189,8 +189,23 @@ final class ReadingHistoryViewModel: ObservableObject {
     }
 
     private var loadRevision = 0
+    private var coalescedReloadTask: Task<Void, Never>?
+    static let reloadCoalescingNanoseconds: UInt64 = 150_000_000
 
-    func load(limit: Int = .max) async {
+    /// 合并短时间内的书架变更广播，并在直接触发 `load()` 时自动取消排队中的重复重载。
+    func requestReload(limit: Int = 5_000) {
+        coalescedReloadTask?.cancel()
+        coalescedReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.reloadCoalescingNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.coalescedReloadTask = nil
+            await self.load(limit: limit)
+        }
+    }
+
+    func load(limit: Int = 5_000) async {
+        coalescedReloadTask?.cancel()
+        coalescedReloadTask = nil
         loadRevision += 1
         let revision = loadRevision
         isLoading = true
@@ -207,7 +222,7 @@ final class ReadingHistoryViewModel: ObservableObject {
             let sources = await sourcesTask
             guard revision == loadRevision else { return }
 
-            let sourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.alias, $0) })
+            let sourceMap = Dictionary(sources.map { ($0.alias, $0) }, uniquingKeysWith: { first, _ in first })
 
             var combined: [ReadingHistoryItem] = snapshots.compactMap { snapshot in
                 makeOnlineItem(snapshot: snapshot, sourceMap: sourceMap)

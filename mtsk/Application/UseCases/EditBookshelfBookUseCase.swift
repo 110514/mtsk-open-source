@@ -47,10 +47,10 @@ struct EditBookshelfBookUseCase {
         // 旧封面可能被换源迁移出的另一条记录共用：只在没有其他记录引用时才删文件。
         if let oldCover, oldCover != extra.customCover,
            let oldURL = BookCustomCoverFiles.url(for: oldCover),
-           let all = try? await repository.fetchAll(),
-           !all.contains(where: { $0.customCover == oldCover }) {
+           let isReferenced = try? await repository.isCustomCoverReferenced(oldCover),
+           !isReferenced {
             try? FileManager.default.removeItem(at: oldURL)
         }
-        await MainActor.run { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) }
+        await MainActor.run { BookshelfChangeEvent.post(.bookUpserted(bookID: bookID)) }
     }
 }

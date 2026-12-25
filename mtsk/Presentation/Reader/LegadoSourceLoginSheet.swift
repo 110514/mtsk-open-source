@@ -212,16 +212,19 @@ struct LegadoSourceLoginSheet: View {
         }
         .task(id: payload.id) {
             syncToSameSiteSiblings = false
+            let authSource = LegadoExecutionSourceFactory.makeForAuthentication(from: payload.source)
             guard LegadoAccessActionService.isNativeXBS(payload.source),
                   let sourceRepository,
-                  let enabled = try? await sourceRepository.fetchEnabled() else {
+                  let host = LegadoAccessActionService.siteRootURL(for: authSource.bookSourceUrl)?.host?.lowercased(),
+                  !host.isEmpty,
+                  let candidates = try? await sourceRepository.fetchEnabledNativeXBSSources(matchingHost: host) else {
                 sameSiteSiblings = []
                 return
             }
             guard !Task.isCancelled else { return }
             sameSiteSiblings = LegadoAccessActionService.sameSiteXBSSiblings(
                 for: payload.source,
-                among: enabled
+                among: candidates
             )
         }
     }

@@ -111,96 +111,42 @@ struct FetchSourceBookWorldUseCase {
             return blockedStructuralProbeOutput(source: originalSource, category: category, preferredGroup: preferredGroup)
         }
 
-        let fallbackCandidates: [StoredSource]
-        if allowAutoFallback {
-            let enabledSources = try await sourceRepository.fetchEnabledForExecution()
-            try Task.checkCancellation()
-            fallbackCandidates = Array(enabledSources
-                .lazy
-                .filter {
-                    $0.alias != originalSource.alias
-                        && !$0.normalized.bookWorld.isEmpty
-                        && !Self.requiresWebViewForBookWorld($0)
-                }
-                .prefix(maxAutomaticFallbackCandidates))
-        } else {
-            fallbackCandidates = []
-        }
-        let attempts = [originalSource] + (allowAutoFallback ? fallbackCandidates : [])
-
         var fallbackTrace: [String] = []
         var lastError: Error?
 
-        for candidate in attempts {
-            try Task.checkCancellation()
-            let entry: DiscoverFilterEntry
-            if candidate.alias == originalSource.alias {
-                let primaryFilters = extraFilters.isEmpty
-                    ? [String: String]()
-                    : extraFilters
-                entry = DiscoverFilterEntry(
-                    id: "\(candidate.alias)|\(category)|\(filterKey ?? "cat")|\(filterValue ?? "")",
-                    label: category,
-                    actionKey: category,
+        if let primaryOutput = try await runCandidateAttempt(
+            candidate: originalSource,
+            originalSource: originalSource,
+            category: category,
+            filterKey: filterKey,
+            filterValue: filterValue,
+            extraFilters: extraFilters,
+            preferredGroup: preferredGroup,
+            actionOverride: actionOverride,
+            pageIndex: pageIndex,
+            fallbackTrace: &fallbackTrace,
+            lastError: &lastError
+        ) {
+            return primaryOutput
+        }
+
+        if allowAutoFallback {
+            let fallbackCandidates = try await loadAutomaticFallbackCandidates(excludingAlias: originalSource.alias)
+            for candidate in fallbackCandidates {
+                if let fallbackOutput = try await runCandidateAttempt(
+                    candidate: candidate,
+                    originalSource: originalSource,
+                    category: category,
                     filterKey: filterKey,
                     filterValue: filterValue,
-                    group: preferredGroup ?? .category,
-                    additionalFilters: primaryFilters
-                )
-            } else {
-                guard let fallbackEntry = DiscoverFilterParser.pickDefaultEntry(
-                    in: candidate.normalized,
-                    preferredGroup: preferredGroup
-                ) else {
-                    fallbackTrace.append("\(candidate.alias):无可用分类")
-                    continue
-                }
-                entry = fallbackEntry
-            }
-
-            let candidateActionOverride = candidate.alias == originalSource.alias ? actionOverride : nil
-            guard candidateActionOverride != nil || candidate.normalized.bookWorld[entry.actionKey] != nil else {
-                fallbackTrace.append("\(candidate.alias):缺少 action[\(entry.actionKey)]")
-                continue
-            }
-
-            do {
-                let timeout = requestTimeout(for: candidate, action: candidateActionOverride ?? candidate.normalized.bookWorld[entry.actionKey])
-                let (items, report) = try await withBookWorldRequestTimeout(seconds: timeout) {
-                    try await runner.runBookWorld(
-                        source: candidate.normalized,
-                        category: entry.actionKey,
-                        filterKey: entry.filterKey,
-                        filterValue: entry.filterValue,
-                        extraFilters: entry.additionalFilters,
-                        actionOverride: candidateActionOverride,
-                        pageIndex: pageIndex
-                    )
-                }
-                try Task.checkCancellation()
-
-                let output = FetchSourceBookWorldOutput(
-                    items: items,
-                    report: report,
-                    activeSourceAlias: candidate.alias,
-                    fallbackTrace: fallbackTrace,
-                    sourceResolution: DiscoverSourceResolution(
-                        originalSource: originalSource.alias,
-                        activeSource: candidate.alias,
-                        fallbackApplied: candidate.alias != originalSource.alias
-                    ),
-                    bookWorldParseDiagnostics: report.bookWorldParseDiagnostics
-                )
-                await requestCoordinator.record(output)
-                return output
-            } catch {
-                try Task.checkCancellation()
-                let message = error.localizedDescription
-                fallbackTrace.append("\(candidate.alias):\(message)")
-                lastError = error
-
-                if !allowAutoFallback || candidate.alias != originalSource.alias {
-                    continue
+                    extraFilters: extraFilters,
+                    preferredGroup: preferredGroup,
+                    actionOverride: actionOverride,
+                    pageIndex: pageIndex,
+                    fallbackTrace: &fallbackTrace,
+                    lastError: &lastError
+                ) {
+                    return fallbackOutput
                 }
             }
         }
@@ -212,6 +158,141 @@ struct FetchSourceBookWorldUseCase {
             throw ReaderError.parserFailure("自动切换后仍失败：\(lastError.localizedDescription)")
         }
         throw ReaderError.parserFailure("自动切换后仍失败：没有可用书源")
+    }
+
+    private func runCandidateAttempt(
+        candidate: StoredSource,
+        originalSource: StoredSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        preferredGroup: DiscoverFilterGroup?,
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int,
+        fallbackTrace: inout [String],
+        lastError: inout Error?
+    ) async throws -> FetchSourceBookWorldOutput? {
+        try Task.checkCancellation()
+        let entry: DiscoverFilterEntry
+        if candidate.alias == originalSource.alias {
+            let primaryFilters = extraFilters.isEmpty
+                ? [String: String]()
+                : extraFilters
+            entry = DiscoverFilterEntry(
+                id: "\(candidate.alias)|\(category)|\(filterKey ?? "cat")|\(filterValue ?? "")",
+                label: category,
+                actionKey: category,
+                filterKey: filterKey,
+                filterValue: filterValue,
+                group: preferredGroup ?? .category,
+                additionalFilters: primaryFilters
+            )
+        } else {
+            guard let fallbackEntry = DiscoverFilterParser.pickDefaultEntry(
+                in: candidate.normalized,
+                preferredGroup: preferredGroup
+            ) else {
+                fallbackTrace.append("\(candidate.alias):无可用分类")
+                return nil
+            }
+            entry = fallbackEntry
+        }
+
+        let candidateActionOverride = candidate.alias == originalSource.alias ? actionOverride : nil
+        guard candidateActionOverride != nil || candidate.normalized.bookWorld[entry.actionKey] != nil else {
+            fallbackTrace.append("\(candidate.alias):缺少 action[\(entry.actionKey)]")
+            return nil
+        }
+
+        do {
+            let timeout = requestTimeout(for: candidate, action: candidateActionOverride ?? candidate.normalized.bookWorld[entry.actionKey])
+            let (items, report) = try await withBookWorldRequestTimeout(seconds: timeout) {
+                try await runner.runBookWorld(
+                    source: candidate.normalized,
+                    category: entry.actionKey,
+                    filterKey: entry.filterKey,
+                    filterValue: entry.filterValue,
+                    extraFilters: entry.additionalFilters,
+                    actionOverride: candidateActionOverride,
+                    pageIndex: pageIndex
+                )
+            }
+            try Task.checkCancellation()
+
+            let output = FetchSourceBookWorldOutput(
+                items: items,
+                report: report,
+                activeSourceAlias: candidate.alias,
+                fallbackTrace: fallbackTrace,
+                sourceResolution: DiscoverSourceResolution(
+                    originalSource: originalSource.alias,
+                    activeSource: candidate.alias,
+                    fallbackApplied: candidate.alias != originalSource.alias
+                ),
+                bookWorldParseDiagnostics: report.bookWorldParseDiagnostics
+            )
+            await requestCoordinator.record(output)
+            return output
+        } catch {
+            try Task.checkCancellation()
+            fallbackTrace.append("\(candidate.alias):\(error.localizedDescription)")
+            lastError = error
+            return nil
+        }
+    }
+
+    /// 仅在主源失败且允许自动切换时，从轻摘要挑选同站最优候选并按需逐个解码，避免全库解码。
+    private func loadAutomaticFallbackCandidates(excludingAlias: String) async throws -> [StoredSource] {
+        let summaries = try await sourceRepository.fetchSummaries()
+        try Task.checkCancellation()
+        let eligible = summaries.filter {
+            $0.isDiscoverEligible && $0.alias != excludingAlias && $0.discoverRequiresWebView != true
+        }
+        guard !eligible.isEmpty else { return [] }
+
+        var bestByGroup: [String: SourceSummary] = [:]
+        for summary in eligible {
+            let groupKey = SourceExecutionGrouping.groupKey(
+                alias: summary.alias,
+                sourceName: summary.name,
+                sourceUrl: summary.sourceURL
+            )
+            if let existing = bestByGroup[groupKey] {
+                if Self.isPreferredFallbackSummary(summary, over: existing) {
+                    bestByGroup[groupKey] = summary
+                }
+            } else {
+                bestByGroup[groupKey] = summary
+            }
+        }
+        let ranked = bestByGroup.values.sorted { Self.isPreferredFallbackSummary($0, over: $1) }
+        var resolved: [StoredSource] = []
+        resolved.reserveCapacity(maxAutomaticFallbackCandidates)
+        for summary in ranked {
+            try Task.checkCancellation()
+            guard let stored = try await sourceRepository.fetchSource(alias: summary.alias),
+                  stored.normalized.isEnabled,
+                  !stored.normalized.bookWorld.isEmpty,
+                  !Self.requiresWebViewForBookWorld(stored) else {
+                continue
+            }
+            resolved.append(stored)
+            if resolved.count >= maxAutomaticFallbackCandidates {
+                break
+            }
+        }
+        return resolved
+    }
+
+    private static func isPreferredFallbackSummary(_ lhs: SourceSummary, over rhs: SourceSummary) -> Bool {
+        if lhs.weight != rhs.weight {
+            return lhs.weight > rhs.weight
+        }
+        if lhs.updatedAt != rhs.updatedAt {
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        return lhs.alias.localizedStandardCompare(rhs.alias) == .orderedAscending
     }
 
     /// 清除某书源的结构熔断计数（用户主动操作时调用）。
@@ -274,16 +355,7 @@ struct FetchSourceBookWorldUseCase {
     }
 
     private static func actionRequiresWebView(_ action: NormalizedSourceAction) -> Bool {
-        let normalized = [
-            action.requestInfo,
-            action.jsParser ?? "",
-            action.list ?? ""
-        ]
-        .joined(separator: "\n")
-        .lowercased()
-        return normalized.contains("webview")
-            || normalized.contains("usewebview")
-            || normalized.contains("webjs")
+        SourceSummary.Metadata.bookWorldActionRequiresWebView(action)
     }
 }
 

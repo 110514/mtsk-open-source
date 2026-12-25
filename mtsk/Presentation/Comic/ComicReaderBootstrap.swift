@@ -249,8 +249,8 @@ struct ComicReaderBootstrapView: View {
                         if let pendingAutosave {
                             let ok = await pendingAutosave.flush()
                             await MainActor.run {
-                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一刷新一次。
-                                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一通知一次。
+                                BookshelfChangeEvent.post(.progressUpdated(bookID: exitBookID))
                                 if !ok {
                                     container.logger.log(
                                         "[ComicAutosave] Flush failed on exit for book=\(exitBookID)",

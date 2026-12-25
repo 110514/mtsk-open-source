@@ -216,7 +216,7 @@ struct ReadingHistoryView: View {
             Task { await viewModel.load() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { _ in
-            Task { await viewModel.load() }
+            viewModel.requestReload()
         }
         .pageLifecycleLog("ReadingHistoryView") {
             "items=\(viewModel.items.count) filter=\(viewModel.filter.rawValue)"

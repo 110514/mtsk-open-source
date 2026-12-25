@@ -40,51 +40,164 @@ private actor ReadingWidgetFile {
     }
 }
 
+private final class WidgetLifecycleObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func replace(with newTokens: [NSObjectProtocol]) {
+        let old: [NSObjectProtocol]
+        lock.lock()
+        old = tokens
+        tokens = newTokens
+        lock.unlock()
+        for token in old {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+@MainActor
+private final class WidgetBackgroundTaskGuard {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func begin() {
+        guard taskID == .invalid else { return }
+        let application = UIApplication.shared
+        taskID = application.beginBackgroundTask(withName: "ReadingWidgetRefresh") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard taskID != .invalid else { return }
+        let id = taskID
+        taskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}
+
 @MainActor
 final class ReadingWidgetPublisher {
     private weak var container: DependencyContainer?
     private var file: ReadingWidgetFile?
     private var refreshing = false
     private var requested = false
+    private var immediateRequested = false
+    private var sleepTask: Task<Void, Never>?
     private var coverTask: Task<Void, Never>?
+    private let lifecycleObservers = WidgetLifecycleObserverBag()
+    private let backgroundTaskGuard = WidgetBackgroundTaskGuard()
     private var currentCover = ""
     private var attemptedAt = Date.distantPast
+    /// 合并短时间内的连续进度落盘与书架通知，避免单次退阅读器重复查询与写快照。
+    static let refreshCoalescingNanoseconds: UInt64 = 150_000_000
+    var coalescingNanoseconds: UInt64 = ReadingWidgetPublisher.refreshCoalescingNanoseconds
+    /// 可注入的前台活跃判定：退后台或切出时跳过合并休眠并申请短时后台保护，避免系统挂起前漏刷小组件。
+    var isForegroundActive: @MainActor () -> Bool = {
+        UIApplication.shared.applicationState == .active
+    }
+    /// 诊断与测试用：实际执行查询并写快照的次数。
+    private(set) var publishPassCount = 0
 
     func configure(_ container: DependencyContainer, fileURL: URL?) {
         self.container = container
         file = fileURL.map(ReadingWidgetFile.init)
+        installLifecycleObservers()
         refresh()
     }
 
-    func refresh() {
+    func refresh(immediately: Bool = false) {
         guard let container, let file else { return }
+        let inBackground = !isForegroundActive()
+        let shouldRunImmediately = immediately || inBackground
         requested = true
+        if shouldRunImmediately {
+            immediateRequested = true
+            sleepTask?.cancel()
+            if inBackground { backgroundTaskGuard.begin() }
+        }
         guard !refreshing else { return }
         refreshing = true
-        Task {
-            defer { refreshing = false }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.refreshing = false
+                self.sleepTask = nil
+                self.backgroundTaskGuard.end()
+            }
+            if !self.immediateRequested, self.coalescingNanoseconds > 0 {
+                let delay = self.coalescingNanoseconds
+                let sleeper = Task { try? await Task.sleep(nanoseconds: delay) }
+                self.sleepTask = sleeper
+                await sleeper.value
+                self.sleepTask = nil
+            }
             repeat {
-                requested = false
+                if !self.isForegroundActive() {
+                    self.backgroundTaskGuard.begin()
+                }
+                self.requested = false
+                self.immediateRequested = false
                 do {
+                    self.publishPassCount += 1
                     let candidate = try await Self.latest(in: container)
-                    if requested { continue }
+                    if self.requested { continue }
                     let snapshot = candidate?.snapshot
                     let needsCover = try await file.publish(snapshot)
-                    if currentCover != snapshot?.coverKey {
-                        coverTask?.cancel()
-                        currentCover = snapshot?.coverKey ?? ""
-                        attemptedAt = .distantPast
+                    if self.currentCover != snapshot?.coverKey {
+                        self.coverTask?.cancel()
+                        self.currentCover = snapshot?.coverKey ?? ""
+                        self.attemptedAt = .distantPast
                     }
                     guard needsCover, let candidate, let snapshot, candidate.localPath != nil || candidate.coverURL != nil,
-                          Date().timeIntervalSince(attemptedAt) > 60 else { continue }
-                    attemptedAt = Date()
-                    coverTask = Task {
+                          Date().timeIntervalSince(self.attemptedAt) > 60 else { continue }
+                    self.attemptedAt = Date()
+                    self.coverTask = Task {
                         guard let image = await Self.thumbnail(for: candidate, container: container), !Task.isCancelled else { return }
                         try? await file.attach(image, coverKey: snapshot.coverKey)
                     }
                 } catch { container.logger.log("无法更新继续阅读小组件", category: "widget") }
-            } while requested
+            } while self.requested
         }
+    }
+
+    /// 收到失活/退后台通知时，同步申请后台任务保护并立刻唤醒正在合并等待中的刷新任务，不等满 150ms。
+    func flushPendingRefreshImmediately() {
+        guard requested || refreshing else { return }
+        backgroundTaskGuard.begin()
+        immediateRequested = true
+        sleepTask?.cancel()
+    }
+
+    private func installLifecycleObservers() {
+        let center = NotificationCenter.default
+        let willResign = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingRefreshImmediately()
+            }
+        }
+        let didEnterBackground = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingRefreshImmediately()
+            }
+        }
+        lifecycleObservers.replace(with: [willResign, didEnterBackground])
     }
 
     private static func thumbnail(for candidate: ReadingWidgetCandidate, container: DependencyContainer) async -> UIImage? {
