@@ -153,6 +153,28 @@ enum SourceAuthRecoveryLauncher {
         onUnavailable: ((String) -> Void)? = nil,
         resume: @escaping @MainActor () async -> Bool
     ) {
+        requestLoginAndResumeOutcome(
+            sourceID: sourceID,
+            reason: reason,
+            kind: kind,
+            bookID: bookID,
+            chapterID: chapterID,
+            dependencies: dependencies,
+            onUnavailable: onUnavailable,
+            resume: { await resume() ? .resumed : .failed }
+        )
+    }
+
+    static func requestLoginAndResumeOutcome(
+        sourceID: String,
+        reason: String,
+        kind: AuthResumeKind,
+        bookID: String? = nil,
+        chapterID: String? = nil,
+        dependencies: SourceAuthRecoveryDependencies,
+        onUnavailable: ((String) -> Void)? = nil,
+        resume: @escaping @MainActor () async -> AuthResumeOutcome
+    ) {
         let trimmedID = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
             onUnavailable?("未找到对应的书源，请前往「书源管理」手动登录。")
@@ -178,8 +200,7 @@ enum SourceAuthRecoveryLauncher {
                 intent: AuthResumeIntent(
                     context: AuthResumeContext(bookID: bookID, chapterID: chapterID),
                     action: AuthResumeAction(kind: kind) { _ in
-                        let ok = await resume()
-                        return ok ? .resumed : .failed
+                        await resume()
                     }
                 )
             )
