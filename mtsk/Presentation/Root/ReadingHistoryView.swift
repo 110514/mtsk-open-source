@@ -67,14 +67,13 @@ struct ReadingHistoryView: View {
                             Section {
                                 ForEach(section.items) { item in
                                     row(for: item)
-                                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                            if item.canAddToBookshelf {
-                                                Button {
-                                                    Task { await viewModel.addToBookshelf(item) }
+                                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                            if item.canDeleteFootprint {
+                                                Button(role: .destructive) {
+                                                    Task { await viewModel.removeFootprint(item) }
                                                 } label: {
-                                                    Label("加入书架", systemImage: "plus.circle")
+                                                    Label("删除", systemImage: "trash")
                                                 }
-                                                .tint(.accentColor)
                                             }
                                             if !item.isLocal {
                                                 Button {
@@ -84,15 +83,12 @@ struct ReadingHistoryView: View {
                                                 }
                                                 .tint(.secondary)
                                             }
-                                        }
-                                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                            if item.canDeleteFootprint {
-                                                Button(role: .destructive) {
-                                                    Task { await viewModel.removeFootprint(item) }
-                                                } label: {
-                                                    Label("删除足迹", systemImage: "trash")
-                                                }
+                                            Button {
+                                                onOpenBook(item)
+                                            } label: {
+                                                Label("继续阅读", systemImage: "book")
                                             }
+                                            .tint(.accentColor)
                                         }
                                         .contextMenu {
                                             Button {
