@@ -841,6 +841,68 @@ final class ReaderAppearanceSeparationTests: XCTestCase {
         })
     }
 
+    func testLegacySameWallpaperReselectionMaterializesFullSlotsBeforeVersionMarker() throws {
+        // 固定夜间对照：旧键只有 reader.theme.index=24（深宵）与 tr_autoDarkModel=false。
+        let nightSuite = "\(suiteName!).legacySameWallpaperNight"
+        let nightDefaults = try XCTUnwrap(UserDefaults(suiteName: nightSuite))
+        defer { nightDefaults.removePersistentDomain(forName: nightSuite) }
+        nightDefaults.set(24, forKey: "reader.theme.index")
+        nightDefaults.set(false, forKey: "tr_autoDarkModel")
+
+        let nightStore = ReaderPreferencesStore(defaults: nightDefaults, premiumGate: nil)
+        XCTAssertEqual(nightStore.activeAppearanceSelection.mode, .night)
+        XCTAssertEqual(nightStore.activeAppearanceSelection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(nightStore.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(nightStore.activeAppearanceSelection.wallpaperIndex, 24)
+        XCTAssertNil(nightDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey))
+        XCTAssertNil(nightDefaults.object(forKey: ReaderPreferencesStore.appearanceModeStorageKey))
+
+        // 尚未落盘完整新槽时重选同一张壁纸：必须物化完整外观槽，而不是只写壁纸 + 版本标记。
+        XCTAssertTrue(nightStore.applyWallpaperSelection(index: 24, customID: nil))
+        XCTAssertEqual(nightDefaults.string(forKey: ReaderPreferencesStore.appearanceModeStorageKey), "night")
+        XCTAssertEqual(nightDefaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(nightDefaults.object(forKey: ReaderPreferencesStore.nightThemeIndexStorageKey) as? Int, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(nightDefaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, 24)
+        XCTAssertEqual(nightDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+        XCTAssertEqual(nightDefaults.object(forKey: "tr_autoDarkModel") as? Bool, false)
+
+        // 重启 store 仍为固定夜间与壁纸 24。
+        let nightReloaded = ReaderPreferencesStore(defaults: nightDefaults, premiumGate: nil)
+        XCTAssertEqual(nightReloaded.activeAppearanceSelection.mode, .night)
+        XCTAssertFalse(nightReloaded.autoDarkMode)
+        XCTAssertEqual(nightReloaded.activeAppearanceSelection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(nightReloaded.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(nightReloaded.activeAppearanceSelection.wallpaperIndex, 24)
+        let nightResolved = library.readingAppearance(for: nightReloaded, systemScheme: .light)
+        XCTAssertTrue(nightResolved.isDark)
+        XCTAssertEqual(nightResolved.wallpaper?.storageIndex, 24)
+
+        // 固定日间对照：旧键只有 reader.theme.index=22（白天纸张）与 tr_autoDarkModel=false。
+        let daySuite = "\(suiteName!).legacySameWallpaperDay"
+        let dayDefaults = try XCTUnwrap(UserDefaults(suiteName: daySuite))
+        defer { dayDefaults.removePersistentDomain(forName: daySuite) }
+        dayDefaults.set(22, forKey: "reader.theme.index")
+        dayDefaults.set(false, forKey: "tr_autoDarkModel")
+
+        let dayStore = ReaderPreferencesStore(defaults: dayDefaults, premiumGate: nil)
+        XCTAssertEqual(dayStore.activeAppearanceSelection.mode, .day)
+        XCTAssertEqual(dayStore.activeAppearanceSelection.wallpaperIndex, 22)
+        XCTAssertTrue(dayStore.applyWallpaperSelection(index: 22, customID: nil))
+        XCTAssertEqual(dayDefaults.string(forKey: ReaderPreferencesStore.appearanceModeStorageKey), "day")
+        XCTAssertEqual(dayDefaults.object(forKey: ReaderPreferencesStore.dayThemeIndexStorageKey) as? Int, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(dayDefaults.object(forKey: ReaderPreferencesStore.nightThemeIndexStorageKey) as? Int, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(dayDefaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, 22)
+        XCTAssertEqual(dayDefaults.object(forKey: ReaderPreferencesStore.wallpaperVersionStorageKey) as? Int, 1)
+
+        let dayReloaded = ReaderPreferencesStore(defaults: dayDefaults, premiumGate: nil)
+        XCTAssertEqual(dayReloaded.activeAppearanceSelection.mode, .day)
+        XCTAssertFalse(dayReloaded.autoDarkMode)
+        XCTAssertEqual(dayReloaded.activeAppearanceSelection.wallpaperIndex, 22)
+        let dayResolved = library.readingAppearance(for: dayReloaded, systemScheme: .dark)
+        XCTAssertFalse(dayResolved.isDark)
+        XCTAssertEqual(dayResolved.wallpaper?.storageIndex, 22)
+    }
+
     private struct RestoreTestManifest: Encodable {
         let fonts: [ReaderImportedFont]
         let themes: [ReaderImportedTheme]

@@ -1356,9 +1356,21 @@ final class ReaderPreferencesStore: ObservableObject {
         )
     }
 
-    /// 壁纸槽单独变更（选择/清除壁纸）只重写壁纸键与版本标记，不触碰配色槽与旧版镜像键。
+    /// 壁纸槽单独变更（选择/清除壁纸）只重写壁纸键与版本标记，不触碰配色槽与旧版镜像键；
+    /// 但旧版单主题键设备尚未落盘完整新槽时，先物化完整外观槽，避免只写版本标记导致半迁移。
     private func persistStandardAppearanceWallpaper() {
+        guard Self.hasMaterializedStandardAppearanceSlots(in: defaults) else {
+            persistStandardAppearance()
+            return
+        }
         Self.writeStandardWallpaperSlot(index: standardWallpaperIndex, customID: standardWallpaperCustomID, in: defaults)
+    }
+
+    /// 是否已落盘完整的新版外观槽（模式 + 日间 / 夜间配色主题），版本标记单独存在不算。
+    private static func hasMaterializedStandardAppearanceSlots(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: appearanceModeStorageKey) != nil
+            && defaults.object(forKey: dayThemeIndexStorageKey) != nil
+            && defaults.object(forKey: nightThemeIndexStorageKey) != nil
     }
     var fontName: String {
         get { layout.fontName }
@@ -1899,7 +1911,6 @@ final class ReaderPreferencesStore: ObservableObject {
         let hasStoredAppearance = defaults.object(forKey: Key.appearanceMode) != nil
             || defaults.object(forKey: Key.dayThemeIndex) != nil
             || defaults.object(forKey: Key.nightThemeIndex) != nil
-            || defaults.object(forKey: Key.wallpaperVersion) != nil
         if hasStoredAppearance {
             let mode = defaults.string(forKey: Key.appearanceMode)
                 .flatMap(ReaderDayNightMode.init(rawValue:)) ?? .system
