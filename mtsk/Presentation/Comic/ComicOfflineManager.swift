@@ -81,7 +81,7 @@ actor ComicOfflineManager {
             manifest.chapterID,
             String(manifest.chapterIndex),
             manifest.revision,
-            manifest.decodeRule ?? "",
+            manifest.decodePlan.salt,
             manifest.displayHintRaw ?? "",
             manifest.finalURL ?? "",
             bundle.authScope,

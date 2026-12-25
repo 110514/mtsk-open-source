@@ -14,6 +14,8 @@ import UIKit
     @ObservedObject var settings: ComicReaderSettings
     @Binding var isChromeVisible: Bool
     var onTapCenter: () -> Void
+    /// 菜单显示时开始滑动：收起菜单，滚动照常进行。
+    var onSwipeWhileChromeVisible: () -> Void
     var onRequestChapter: (Int) -> Void
 
     func makeUIViewController(context: Context) -> ComicReaderScrollEngine {
@@ -46,6 +48,7 @@ import UIKit
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onTapCenter: onTapCenter,
+            onSwipeWhileChromeVisible: onSwipeWhileChromeVisible,
             onRequestChapter: onRequestChapter
         )
     }
@@ -54,13 +57,16 @@ import UIKit
         weak var engine: ComicReaderScrollEngine?
         private var loadedChapterKey = ""
         let onTapCenter: () -> Void
+        let onSwipeWhileChromeVisible: () -> Void
         let onRequestChapter: (Int) -> Void
 
         init(
             onTapCenter: @escaping () -> Void,
+            onSwipeWhileChromeVisible: @escaping () -> Void,
             onRequestChapter: @escaping (Int) -> Void
         ) {
             self.onTapCenter = onTapCenter
+            self.onSwipeWhileChromeVisible = onSwipeWhileChromeVisible
             self.onRequestChapter = onRequestChapter
         }
 
@@ -121,6 +127,7 @@ import UIKit
         }
 
         func scrollEngineDidTapCenter(_ engine: ComicReaderScrollEngine) { onTapCenter() }
+        func scrollEngineDidBeginSwipe(_ engine: ComicReaderScrollEngine) { onSwipeWhileChromeVisible() }
         func scrollEngine(_ engine: ComicReaderScrollEngine, didRequestChapter index: Int) { onRequestChapter(index) }
     }
 }
@@ -133,6 +140,8 @@ import UIKit
     var isRightToLeft: Bool = false
     var hasPageGap: Bool = false
     var onTapCenter: () -> Void
+    /// 菜单显示时开始滑动翻页：收起菜单，翻页照常进行。
+    var onSwipeWhileChromeVisible: () -> Void
 
     func makeUIViewController(context: Context) -> ComicReaderPageEngine {
         let engine = ComicReaderPageEngine()
@@ -155,16 +164,18 @@ import UIKit
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTapCenter: onTapCenter)
+        Coordinator(onTapCenter: onTapCenter, onSwipeWhileChromeVisible: onSwipeWhileChromeVisible)
     }
 
     @MainActor final class Coordinator: NSObject, ComicReaderPageEngineDelegate {
         weak var engine: ComicReaderPageEngine?
         private var loadedKey = ""
         let onTapCenter: () -> Void
+        let onSwipeWhileChromeVisible: () -> Void
 
-        init(onTapCenter: @escaping () -> Void) {
+        init(onTapCenter: @escaping () -> Void, onSwipeWhileChromeVisible: @escaping () -> Void) {
             self.onTapCenter = onTapCenter
+            self.onSwipeWhileChromeVisible = onSwipeWhileChromeVisible
         }
 
         func syncContentIfNeeded(engine: ComicReaderPageEngine, session: ComicReaderViewModel?) {
@@ -185,5 +196,6 @@ import UIKit
         }
 
         func pageEngineDidTapCenter(_ engine: ComicReaderPageEngine) { onTapCenter() }
+        func pageEngineDidBeginSwipe(_ engine: ComicReaderPageEngine) { onSwipeWhileChromeVisible() }
     }
 }

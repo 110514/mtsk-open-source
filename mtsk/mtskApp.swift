@@ -178,6 +178,9 @@ struct mtskApp: App {
                     // syncNow() 内部已经判断了 isEnabled，用户没打开开关时这里是空操作。
                     Task { await CloudKitReadingSyncEngine.shared.syncNow() }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    container.stopLANReadingIfNeeded()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                     let cookieManager = container.cookieManager
                     let application = UIApplication.shared

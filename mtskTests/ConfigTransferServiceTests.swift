@@ -165,7 +165,8 @@ final class ConfigTransferServiceTests: XCTestCase {
         let exportedConfig = HomeDockConfiguration.decoded(
             from: exportedByKey[HomeDockConfiguration.dockConfigStorageKey]?.value
         )
-        XCTAssertEqual(exportedConfig.visibleItems(showsStats: true), [.shelf, .discover, .importBooks])
+        XCTAssertEqual(exportedConfig.visibleItems(showsStats: true), [.shelf, .discover])
+        XCTAssertFalse(exportedConfig.isEnabled(.importBooks))
         XCTAssertEqual(exportedByKey[HomeDockSettings.showsTextKey]?.kind, .bool)
         XCTAssertEqual(exportedByKey[HomeDockSettings.showsTextKey]?.value, "false")
 
@@ -203,7 +204,8 @@ final class ConfigTransferServiceTests: XCTestCase {
         let importedConfig = HomeDockConfiguration.decoded(
             from: targetDefaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
         )
-        XCTAssertEqual(importedConfig.visibleItems(showsStats: true), [.shelf, .discover, .importBooks])
+        XCTAssertEqual(importedConfig.visibleItems(showsStats: true), [.shelf, .discover])
+        XCTAssertFalse(importedConfig.isEnabled(.importBooks))
         XCTAssertEqual(targetDefaults.object(forKey: HomeDockSettings.showsTextKey) as? Bool, false)
         XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.orderKey))
         XCTAssertNil(targetDefaults.object(forKey: HomeDockLegacyPreferences.displayModeKey))

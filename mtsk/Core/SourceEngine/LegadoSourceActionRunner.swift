@@ -946,7 +946,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             analyzer: tools.ruleAnalyzer,
             initialBook: book
         )
-        if let kind = BookRuntimeKindStore.sourceType(
+        if !Self.skipsDetailRuntimeCaching,
+           let kind = BookRuntimeKindStore.sourceType(
             fromBookType: detailParams.modelObjects.book.value(forKey: "type"),
             shushanV6: ShushanLoginProfile.isV6(legado),
             qingtian: QingtianLoginProfile.matches(source: legado)
@@ -958,7 +959,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 sourceDefaultType: source.sourceType
             )
         }
-        if let cachedHtml = detail.tocHtml ?? detail.infoHtml {
+        if !Self.skipsDetailRuntimeCaching, let cachedHtml = detail.tocHtml ?? detail.infoHtml {
             await ChapterListHTMLRuntimeStore.shared.store(
                 cachedHtml,
                 sourceID: source.alias,
@@ -989,6 +990,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
     /// 设置后，目录解析在拿到这么多章后立即收手（不翻页），用于“先读当前章”的懒加载入口。
     /// 用 TaskLocal 传递，避免改动 SourceActionRunning 协议及其所有实现。
     @TaskLocal static var catalogHeadLimit: Int?
+    /// 发现页「数据」只读取详情统计时置为 true：不把详情响应写进目录/类型运行时缓存。
+    @TaskLocal static var skipsDetailRuntimeCaching = false
     @TaskLocal static var catalogProgress: ReaderCatalogSessionStore.Publish?
 
     static func isReverseToc(_ book: [String: String]) -> Bool {
@@ -3945,6 +3948,13 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             ).joined(separator: ",")
         }
         let rawDetailRequestURL = detailRequestURL(from: params.book, fallback: inputURL)
+        let statistics = evaluatedDetailStatistics(
+            rules: rule.statisticsRules,
+            node: root,
+            params: params,
+            analyzer: analyzer,
+            state: ruleState
+        )
         return BookDetailModel(
             sourceID: source.alias,
             sourceName: source.sourceName,
@@ -3961,8 +3971,29 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             chapterListUrl: tocURL.isEmpty ? inputURL : tocURL,
             url: response.finalURL,
             infoHtml: responseText,
-            tocHtml: (tocURL.isEmpty || tocURL == inputURL || tocURL == rawDetailRequestURL) && !responseText.isEmpty ? responseText : nil
+            tocHtml: (tocURL.isEmpty || tocURL == inputURL || tocURL == rawDetailRequestURL) && !responseText.isEmpty ? responseText : nil,
+            statistics: statistics
         )
+    }
+
+    /// 求值 `ruleBookInfo.statistics` 中的统计规则：单项规则失败不影响其他项和详情本体。
+    private func evaluatedDetailStatistics(
+        rules: [String: String],
+        node: LegadoRuleNode,
+        params: LegadoRuntimeParams,
+        analyzer: LegadoRuleAnalyzer,
+        state: LegadoRuleEvaluationState
+    ) -> [String: String]? {
+        guard !rules.isEmpty else { return nil }
+        var statistics: [String: String] = [:]
+        for (key, rule) in rules {
+            guard let raw = try? analyzer.string(rule: rule, node: node, params: params, state: state) else { continue }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                statistics[key] = value
+            }
+        }
+        return statistics.isEmpty ? nil : statistics
     }
 
     /// Parse an already materialized Book.infoHtml while the caller still

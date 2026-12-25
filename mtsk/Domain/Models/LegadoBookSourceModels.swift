@@ -45,6 +45,34 @@ extension KeyedDecodingContainer {
     }
 }
 
+/// 红笺扩展：发现页「数据」标签的入口声明。`key` 对应 `ruleBookInfo.statistics` 的键；
+/// `localSort` 为 true 时先取回列表再按详情统计值在本地排序（列表接口不支持该指标排序时用）。
+struct LegadoDiscoverDataItem: Codable, Hashable, Sendable {
+    let title: String
+    let key: String
+    let url: String
+    let localSort: Bool?
+    /// 本地排序时只取候选列表的前 N 部（不填则取整页），避免为了排序拉取整页详情。
+    let candidateLimit: Int?
+    let note: String?
+
+    init(
+        title: String,
+        key: String,
+        url: String,
+        localSort: Bool? = nil,
+        candidateLimit: Int? = nil,
+        note: String? = nil
+    ) {
+        self.title = title
+        self.key = key
+        self.url = url
+        self.localSort = localSort
+        self.candidateLimit = candidateLimit
+        self.note = note
+    }
+}
+
 struct LegadoBookSource: Codable, Hashable, Sendable {
     let bookSourceUrl: String
     let bookSourceName: String
@@ -71,6 +99,8 @@ struct LegadoBookSource: Codable, Hashable, Sendable {
     let weight: SourceScalar?
     let exploreUrl: String?
     let exploreScreen: String?
+    /// 红笺扩展：发现页「数据」标签的统计入口，旧书源没有此字段。
+    let discoverData: [LegadoDiscoverDataItem]?
     /// Android `BookSource.eventListener` / `customButton` control opt-in source callbacks.
     let eventListener: SourceScalar?
     let customButton: SourceScalar?
@@ -109,6 +139,7 @@ struct LegadoBookSource: Codable, Hashable, Sendable {
         case weight
         case exploreUrl
         case exploreScreen
+        case discoverData
         case ruleExplore
         case ruleSearch
         case ruleBookInfo
@@ -256,7 +287,8 @@ struct LegadoBookSource: Codable, Hashable, Sendable {
         ruleReview: LegadoReviewRule? = nil,
         mainJs: String? = nil,
         eventListener: SourceScalar? = nil,
-        customButton: SourceScalar? = nil
+        customButton: SourceScalar? = nil,
+        discoverData: [LegadoDiscoverDataItem]? = nil
     ) {
         self.mainJs = mainJs
         self.eventListener = eventListener
@@ -284,6 +316,7 @@ struct LegadoBookSource: Codable, Hashable, Sendable {
         self.weight = weight
         self.exploreUrl = exploreUrl
         self.exploreScreen = exploreScreen
+        self.discoverData = discoverData
         self.ruleExplore = ruleExplore
         self.searchUrl = searchUrl
         self.ruleSearch = ruleSearch
@@ -384,6 +417,8 @@ struct LegadoBookInfoRule: Codable, Hashable, Sendable {
     @LossyString var wordCount: String?
     @LossyString var canReName: String?
     @LossyString var downloadUrls: String?
+    /// 红笺扩展：详情页附加统计规则。JSON 对象（统计键 → 详情规则）或其 JSON 字符串。
+    var statistics: SourceScalar?
 
     init(
         `init`: String? = nil,
@@ -397,7 +432,8 @@ struct LegadoBookInfoRule: Codable, Hashable, Sendable {
         tocUrl: String? = nil,
         wordCount: String? = nil,
         canReName: String? = nil,
-        downloadUrls: String? = nil
+        downloadUrls: String? = nil,
+        statistics: SourceScalar? = nil
     ) {
         self.`init` = `init`
         self.name = name
@@ -411,6 +447,38 @@ struct LegadoBookInfoRule: Codable, Hashable, Sendable {
         self.wordCount = wordCount
         self.canReName = canReName
         self.downloadUrls = downloadUrls
+        self.statistics = statistics
+    }
+}
+
+extension LegadoBookInfoRule {
+    /// 解析 `statistics`：统计键 → 以详情初始化后的根节点求值的规则。无效条目跳过，不影响详情解析。
+    var statisticsRules: [String: String] {
+        guard let statistics else { return [:] }
+        func cleaned(_ rule: String) -> String? {
+            let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        switch statistics {
+        case .object(let map):
+            return map.reduce(into: [String: String]()) { result, entry in
+                let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, case .string(let rule) = entry.value, let rule = cleaned(rule) else { return }
+                result[key] = rule
+            }
+        case .string(let text):
+            guard let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return [:]
+            }
+            return object.reduce(into: [String: String]()) { result, entry in
+                let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, let raw = entry.value as? String, let rule = cleaned(raw) else { return }
+                result[key] = rule
+            }
+        default:
+            return [:]
+        }
     }
 }
 

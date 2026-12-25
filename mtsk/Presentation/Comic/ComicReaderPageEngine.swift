@@ -275,6 +275,8 @@ final class ComicReaderPageContentViewController: UIViewController {
 @MainActor
 protocol ComicReaderPageEngineDelegate: AnyObject {
     func pageEngineDidTapCenter(_ engine: ComicReaderPageEngine)
+    /// 菜单显示时用户滑动翻页：先收起菜单，翻页照常由分页容器完成。
+    func pageEngineDidBeginSwipe(_ engine: ComicReaderPageEngine)
 }
 
 /// 单页容器（UIPageViewController 横向翻页，跨章节连续）。
@@ -551,6 +553,9 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
         guard programmaticTransitionID == nil else { return }
+        if isChromeVisible {
+            delegate?.pageEngineDidBeginSwipe(self)
+        }
         isGestureTransitioning = true
         armTransitionWatchdog()
     }

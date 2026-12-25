@@ -10,6 +10,19 @@ import SwiftUI
 struct HomeImportActions {
     let onImportDocument: () -> Void
     let onWiFiTransfer: () -> Void
+    let onLANReading: () -> Void
+
+    /// 把每个动作交给调用方延后执行（例如等底部导航栏的导入浮层收起后再展示系统文件选择器）。
+    func deferred(_ schedule: @escaping (@escaping () -> Void) -> Void) -> HomeImportActions {
+        HomeImportActions(
+            onImportDocument: { schedule(onImportDocument) },
+            onWiFiTransfer: { schedule(onWiFiTransfer) },
+            onLANReading: { schedule(onLANReading) }
+        )
+    }
+
+    /// 只需要展示菜单条目、不接动作的场景（如设置页预览）。
+    static let preview = HomeImportActions(onImportDocument: {}, onWiFiTransfer: {}, onLANReading: {})
 }
 
 struct HomeImportMenuItems: View {
@@ -19,9 +32,10 @@ struct HomeImportMenuItems: View {
         Button(action: actions.onImportDocument) {
             Label("导入书籍或书源", systemImage: "square.and.arrow.down")
         }
-        Button(action: actions.onWiFiTransfer) {
-            Label("WiFi 传书与字体", systemImage: "wifi")
+        Button(action: actions.onLANReading) {
+            Label("局域网阅读", systemImage: "desktopcomputer")
         }
+        .accessibilityIdentifier("lanReading.open")
     }
 }
 

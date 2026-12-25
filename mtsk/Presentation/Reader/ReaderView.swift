@@ -1516,12 +1516,8 @@ private struct ReaderScreen: View {
         return ZStack {
             topOverlay
                 .frame(height: topHeight, alignment: .bottom)
-                .offset(y: barsYield && !reduceMotion ? -topHeight : 0)
-                .opacity(barsYield ? 0 : 1)
-                .animation(readerChromeAnimation, value: barsYield)
+                .readerChromeBarVisibility(!barsYield, hiddenOffset: -topHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .allowsHitTesting(!barsYield)
-                .accessibilityHidden(barsYield)
 
             if showsLoadingExit {
                 Button {
@@ -1561,12 +1557,8 @@ private struct ReaderScreen: View {
 
             bottomOverlay
                 .frame(height: bottomHeight, alignment: .bottom)
-                .offset(y: barsYield && !reduceMotion ? bottomHeight : 0)
-                .opacity(barsYield ? 0 : 1)
-                .animation(readerChromeAnimation, value: barsYield)
+                .readerChromeBarVisibility(!barsYield, hiddenOffset: bottomHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .allowsHitTesting(!barsYield)
-                .accessibilityHidden(barsYield)
         }
         .overlay(alignment: .bottomTrailing) {
             // 右下听书/夜间只在阅读菜单可见且没有卡片面板时出现；锚点使用完整底栏常量。
@@ -5595,7 +5587,7 @@ private struct ReaderScreen: View {
     }
 
     private var readerChromeAnimation: Animation {
-        AppMotion.panel(reduceMotion: reduceMotion)
+        ReaderChromePolicy.animation(reduceMotion: reduceMotion)
     }
 
     private func openTutorialPanel() {

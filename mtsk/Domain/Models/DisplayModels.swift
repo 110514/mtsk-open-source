@@ -327,6 +327,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
     let url: String?
     let infoHtml: String?
     let tocHtml: String?
+    /// 书源 `ruleBookInfo.statistics` 解析出的详情统计（如 likes / total_views）；旧详情或源没有该规则时为 nil。
+    let statistics: [String: String]?
 
     init(
         sourceID: String,
@@ -343,7 +345,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
         chapterListUrl: String? = nil,
         url: String? = nil,
         infoHtml: String? = nil,
-        tocHtml: String? = nil
+        tocHtml: String? = nil,
+        statistics: [String: String]? = nil
     ) {
         self.sourceID = sourceID
         self.sourceName = sourceName
@@ -360,6 +363,7 @@ struct BookDetailModel: Codable, Hashable, Sendable {
         self.url = url
         self.infoHtml = infoHtml
         self.tocHtml = tocHtml
+        self.statistics = statistics
     }
 
     var displayTitle: String {
@@ -385,7 +389,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
             chapterListUrl: chapterListUrl,
             url: url,
             infoHtml: nil,
-            tocHtml: nil
+            tocHtml: nil,
+            statistics: statistics
         )
     }
 
@@ -406,7 +411,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
             chapterListUrl: chapterListUrl,
             url: url,
             infoHtml: infoHtml,
-            tocHtml: tocHtml
+            tocHtml: tocHtml,
+            statistics: statistics
         )
     }
 
@@ -431,7 +437,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
             chapterListUrl: chapterListUrl,
             url: url,
             infoHtml: infoHtml,
-            tocHtml: tocHtml
+            tocHtml: tocHtml,
+            statistics: statistics
         )
     }
 
@@ -461,7 +468,8 @@ struct BookDetailModel: Codable, Hashable, Sendable {
             chapterListUrl: pick(chapterListUrl, item.detailUrl),
             url: pick(url, pick(item.url, item.detailUrl)),
             infoHtml: infoHtml,
-            tocHtml: tocHtml
+            tocHtml: tocHtml,
+            statistics: statistics
         )
     }
 }

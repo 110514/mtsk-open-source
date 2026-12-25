@@ -206,7 +206,6 @@ private struct RootHomeHeaderMetrics {
     var touchTarget: CGFloat { 44 }
     var iconSpacing: CGFloat { isCompactPhone ? 2 : 6 }
     var textButtonSpacing: CGFloat { isCompactPhone ? 8 : 14 }
-    var folderIconSize: CGFloat { isCompactPhone ? 21 : 22 }
     var actionIconSize: CGFloat { isCompactPhone ? 20 : 21 }
     var discoverTitleSize: CGFloat { isCompactPhone ? 17 : 18 }
     /// 香色首页导航栏：UIKit 标准 44pt，图标贴边 8pt（加 44pt 点击区后视觉边距约 16pt）。
@@ -383,6 +382,7 @@ struct RootView: View {
     @StateObject private var localBookLibrary: LocalBookLibrary
     @State private var showsDocumentImport = false
     @State private var showsWiFiTransfer = false
+    @State private var showsLANReading = false
     @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
     /// 合并同一轮多次发布触发的外部队列续接任务。
@@ -461,7 +461,8 @@ struct RootView: View {
                 fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
                 discoverEntryResolver: container.discoverEntryResolver,
                 appLogger: container.logger,
-                onInvalidateResponseCache: { container.invalidateXBSResponseCache(for: [$0]) }
+                onInvalidateResponseCache: { container.invalidateXBSResponseCache(for: [$0]) },
+                fetchBookDetailUseCase: container.fetchBookDetailUseCase
             )
         )
         _readingStatsViewModel = StateObject(
@@ -856,6 +857,9 @@ struct RootView: View {
                 }
             }, onCancel: { showsDocumentImport = false })
     }
+    .fullScreenCover(isPresented: $showsLANReading) {
+        LANReadingSheet(container: container)
+    }
     .sheet(isPresented: $showsWiFiTransfer) {
         LocalWiFiTransferSheet(
             initialTab: .book,
@@ -993,7 +997,6 @@ struct RootView: View {
             }
         }
         .onChangeCompat(of: homeMode) { mode in
-            AppHaptics.selection()
             if mode == .bookshelf {
                 discoverViewModel.cancelActiveLoads()
             } else {
@@ -1202,6 +1205,7 @@ struct RootView: View {
                 barFade: homeDockBarFade(menuWidth: menuWidth),
                 barFadeFollowsGesture: isDrawerHorizontalDrag,
                 onSearch: { presentSearch() },
+                onSettings: { navigationCoordinator.present(.meSettings(initialDestination: nil)) },
                 importActions: homeImportActions
             ) { page in
                 homePage(tab: page, screenSize: size, menuWidth: menuWidth, insets: insets)
@@ -1229,7 +1233,7 @@ struct RootView: View {
     /// iOS 26 原生标签页：页面根直接是各自的 ScrollView，不再套 ZStack / VStack。
     /// 系统才能把这些滚动视图识别为主滚动视图，启用标签栏最小化、内容透到玻璃后面与底部安全区。
     private func nativeHomePage(tab: HomeMode, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets, drawerProgress: CGFloat) -> some View {
-        let scrollHeader = AnyView(dockHeaderContent(for: tab, menuWidth: menuWidth))
+        let scrollHeader = AnyView(dockHeaderContent(for: tab))
         let topInset = insets.top
         // 原生悬浮标签栏也按旧 Dock 的 84pt 占位给底部留白，页面本身透明铺到屏幕底，
         // 滚动内容才能从玻璃标签栏后面穿过，而不是只露出一条页面底色。
@@ -1258,14 +1262,14 @@ struct RootView: View {
     private func legacyHomePage(tab: HomeMode?, page: HomeMode, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets, drawerProgress: CGFloat) -> some View {
         let immersiveHeader = tab != nil && !isBookshelfEditing
         let pageTopInset: CGFloat = immersiveHeader ? insets.top : 0
-        let scrollHeader: AnyView? = immersiveHeader ? AnyView(dockHeaderContent(for: page, menuWidth: menuWidth)) : nil
+        let scrollHeader: AnyView? = immersiveHeader ? AnyView(dockHeaderContent(for: page)) : nil
         // 系统标签栏收放时自动更新滚动安全区。仅旧布局和编辑态手动预留底部。
         let bottomInset: CGFloat = immersiveHeader ? 0 : insets.bottom
         let pageHeight: CGFloat? = tab == nil ? screenSize.height + insets.bottom : nil
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 if !immersiveHeader {
-                    homeHeader(menuWidth: menuWidth, screenWidth: screenSize.width)
+                    homeHeader(screenWidth: screenSize.width)
                 }
 
                 ZStack {
@@ -1376,13 +1380,18 @@ struct RootView: View {
     /// 新界面顶栏内容（大标题 + 菜单/搜索按钮），不含背景。
     /// 直接放在三个主页面的滚动内容最上方，随内容一起滚走（参考的悬浮沉浸式），不压内容。
     @ViewBuilder
-    private func dockHeaderContent(for page: HomeMode, menuWidth: CGFloat) -> some View {
+    private func dockHeaderContent(for page: HomeMode) -> some View {
         VStack(spacing: 0) {
             switch page {
             case .bookshelf:
-                HomeDockHeader(title: String(localized: "书架")) {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
+                // 所有主题统一：书架顶栏的按钮是「+」，用来导入书籍或书源（复用底部导航栏的导入菜单条目）。
+                HomeDockHeader(
+                    title: String(localized: "书架"),
+                    actionIcon: "plus",
+                    actionLabel: String(localized: "导入书籍或书源"),
+                    actionIdentifier: "root.siteManager.button",
+                    actionMenu: AnyView(HomeImportMenuItems(actions: homeImportActions))
+                ) {}
             case .discover:
                 HomeDockHeader(
                     title: String(localized: "发现"), subtitle: nil,
@@ -1401,49 +1410,69 @@ struct RootView: View {
         .frame(maxWidth: .infinity, alignment: .top)
     }
 
-    /// 新界面发现页的第二行控件：更换书源胶囊 + 登录按钮。
+    /// 新界面发现页的第二行控件：书源名 + 紧随其后的登录按钮（存在时），
+    /// 最右侧是书源设置（齿轮，沿用 24pt 页面安全边距）。
+    /// iOS 26 及以上三枚按钮共用原生液态玻璃（AppGlassGroup 组合采样），低版本回退原按钮效果。
     /// 和标题一样放在滚动内容顶部随内容滚走，保持沉浸式、不叠固定浮层压住书封。
     @ViewBuilder
     private var discoverHeaderControls: some View {
-        HStack(spacing: 8) {
-            Button {
-                discoverViewModel.isSourceSheetPresented = true
-            } label: {
-                HStack(spacing: 6) {
-                    Text(discoverSourceName.replacingOccurrences(of: "🦁", with: ""))
-                        .modifier(InkDiscoverTitleFont())
+        AppGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    discoverViewModel.isSourceSheetPresented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(discoverSourceName.replacingOccurrences(of: "🦁", with: ""))
+                            .modifier(InkDiscoverTitleFont())
+                            .foregroundStyle(InkPaper.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .modifier(DiscoverHeaderCapsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(AppPressableButtonStyle())
+                .accessibilityLabel("当前书源\(discoverSourceName)，切换书源")
+                .accessibilityIdentifier(discoverSourceIdentifier)
+
+                DiscoverSourceLoginButton(
+                    source: discoverViewModel.selectedSource,
+                    container: container,
+                    viewModel: discoverViewModel,
+                    authCoordinator: container.sourceAuthCoordinator
+                ) { source in
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.crop.circle")
+                            .font(.system(size: 15, weight: .semibold))
+                        SourceLoginStatusLabel(source: source, compact: true)
+                            .appFont(size: 15, weight: .semibold)
+                    }
+                    .foregroundStyle(InkPaper.ink)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .modifier(DiscoverHeaderCapsule())
+                    .contentShape(Capsule())
+                }
+
+                Spacer(minLength: 0)
+
+                // 书源设置（齿轮）：与发现页书源行共用 DiscoverSourceSettingsButton 的点击动作与无障碍标识。
+                DiscoverSourceSettingsButton(
+                    source: discoverViewModel.selectedSource,
+                    viewModel: discoverViewModel,
+                    onOpenSettings: { alias in
+                        navigationCoordinator.present(.sourceDetail(alias: alias))
+                    }
+                ) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(InkPaper.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        .frame(width: 40, height: 40)
+                        .modifier(DiscoverHeaderCapsule())
+                        .contentShape(Capsule())
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .modifier(DiscoverHeaderCapsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("当前书源\(discoverSourceName)，切换书源")
-            .accessibilityIdentifier(discoverSourceIdentifier)
-
-            Spacer(minLength: 0)
-
-            DiscoverSourceLoginButton(
-                source: discoverViewModel.selectedSource,
-                container: container,
-                viewModel: discoverViewModel,
-                authCoordinator: container.sourceAuthCoordinator
-            ) { source in
-                HStack(spacing: 5) {
-                    Image(systemName: "person.crop.circle")
-                        .font(.system(size: 15, weight: .semibold))
-                    SourceLoginStatusLabel(source: source, compact: true)
-                        .appFont(size: 15, weight: .semibold)
-                }
-                .foregroundStyle(InkPaper.ink)
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .modifier(DiscoverHeaderCapsule())
-                .contentShape(Capsule())
             }
         }
         .padding(.horizontal, 24)
@@ -1451,13 +1480,13 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func homeHeader(menuWidth: CGFloat, screenWidth: CGFloat) -> some View {
+    private func homeHeader(screenWidth: CGFloat) -> some View {
         let metrics = RootHomeHeaderMetrics(screenWidth: screenWidth)
 
         if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
         } else if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
-            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
+            dengxiaHomeHeader(metrics: metrics)
         } else {
             ZStack {
                 AppSegmentedControl(
@@ -1471,7 +1500,7 @@ struct RootView: View {
                 .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
-                    homeHeaderLeading(metrics: metrics, menuWidth: menuWidth)
+                    homeHeaderLeading(metrics: metrics)
                     Spacer()
                     homeHeaderTrailing(metrics: metrics)
                 }
@@ -1483,7 +1512,7 @@ struct RootView: View {
         }
     }
 
-    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
+    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics) -> some View {
         ZStack {
             AppSegmentedControl(
                 options: visibleHomeModes.map { (value: $0, title: $0.title) },
@@ -1497,26 +1526,9 @@ struct RootView: View {
             .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
             HStack(spacing: metrics.iconSpacing) {
-                Button {
-                    if homeMode != .bookshelf {
-                        homeMode = .bookshelf
-                        Task { @MainActor in
-                            await Task.yield()
-                            toggleDrawer(menuWidth: menuWidth)
-                        }
-                    } else {
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } label: {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 19, weight: .regular))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: metrics.touchTarget, height: metrics.touchTarget)
-                        .contentShape(Rectangle())
+                if homeMode == .bookshelf {
+                    homeImportMenuButton(metrics: metrics, tint: InkPaper.ink)
                 }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("打开菜单")
-                .accessibilityIdentifier("root.drawer.button")
 
                 Spacer()
 
@@ -1682,16 +1694,9 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func homeHeaderLeading(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
+    private func homeHeaderLeading(metrics: RootHomeHeaderMetrics) -> some View {
         if homeMode == .bookshelf {
-            AppTopBarIconButton(
-                systemImage: HomeHeaderAppearanceKind.active.drawerButtonSymbol,
-                accessibilityLabel: String(localized: "打开菜单"),
-                accessibilityIdentifier: "root.drawer.button",
-                iconSize: metrics.folderIconSize
-            ) {
-                toggleDrawer(menuWidth: menuWidth)
-            }
+            homeImportMenuButton(metrics: metrics)
         } else {
             Color.clear
                 .frame(width: metrics.touchTarget, height: metrics.touchTarget)
@@ -1699,10 +1704,26 @@ struct RootView: View {
         }
     }
 
+    /// 书架顶栏的导入按钮（所有主题共用）：加号 + 共享导入菜单（复用底部导航栏的导入条目）。
+    private func homeImportMenuButton(metrics: RootHomeHeaderMetrics, tint: Color = AppPalette.navigationTint) -> some View {
+        Menu {
+            HomeImportMenuItems(actions: homeImportActions)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: metrics.actionIconSize + 1, weight: .regular))
+                .foregroundStyle(tint)
+                .frame(width: metrics.touchTarget, height: metrics.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(String(localized: "导入书籍或书源"))
+        .accessibilityIdentifier("root.siteManager.button")
+    }
+
     private var homeImportActions: HomeImportActions {
         HomeImportActions(
             onImportDocument: { showsDocumentImport = true },
-            onWiFiTransfer: { showsWiFiTransfer = true }
+            onWiFiTransfer: { showsWiFiTransfer = true },
+            onLANReading: { showsLANReading = true }
         )
     }
 
@@ -1716,20 +1737,6 @@ struct RootView: View {
             iconSize: metrics.actionIconSize
         ) {
             presentSearch()
-        }
-
-        if homeMode == .bookshelf {
-            Menu {
-                HomeImportMenuItems(actions: homeImportActions)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: metrics.actionIconSize + 1, weight: .regular))
-                    .foregroundStyle(tint)
-                    .frame(width: metrics.touchTarget, height: metrics.touchTarget)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("导入")
-            .accessibilityIdentifier("root.siteManager.button")
         }
     }
 
@@ -1829,6 +1836,10 @@ struct RootView: View {
             navigationCoordinator.present(.about)
         case .settings:
             navigationCoordinator.present(.meSettings(initialDestination: nil))
+        case .lanReading:
+            showsLANReading = true
+        case .wifiTransfer:
+            showsWiFiTransfer = true
         case .readingStats:
             navigationCoordinator.present(.readingStats)
         case .cacheManagement:
@@ -2526,16 +2537,6 @@ struct RootView: View {
         if drawerDragStartOffset > menuWidth {
             drawerDragStartOffset = menuWidth
         }
-    }
-
-    private func toggleDrawer(menuWidth: CGFloat) {
-        syncDrawerState(menuWidth: menuWidth)
-        let target: CGFloat = drawerOffset < menuWidth * 0.5 ? menuWidth : 0
-        AppHaptics.light()
-        withAnimation(AppMotion.drawer(reduceMotion: reduceMotion)) {
-            drawerOffset = target
-        }
-        drawerDragStartOffset = target
     }
 
     private func closeDrawer(animated: Bool) {
@@ -3927,13 +3928,22 @@ private struct InkDiscoverTitleFont: ViewModifier {
     }
 }
 
-/// 新界面发现页控件的底：灯下顶栏按钮不铺玻璃，用浅色纸面胶囊；其余主题用原生玻璃。
+/// 新界面发现页控件的底：
+/// - iOS 26 及以上（未开启「降低透明度」）：原生液态玻璃（可交互），走 AppGlass 统一入口；
+/// - iOS 26 以下或不支持的设备：向下兼容原来的按钮效果——灯下用浅色纸面胶囊，其余主题走原 appGlass。
 private struct DiscoverHeaderCapsule: ViewModifier {
+    private var shape: Capsule { Capsule(style: .continuous) }
+
+    @ViewBuilder
     func body(content: Content) -> some View {
         if HomeHeaderAppearanceKind.active == .dengxia {
-            content.background(Capsule(style: .continuous).fill(InkPaper.surface.opacity(0.75)))
+            // 灯下：iOS 26+ 原生液态玻璃；低版本 / 降低透明度回到原浅色纸面胶囊。
+            content.nativeGlass(in: shape, interactive: true) {
+                shape.fill(InkPaper.surface.opacity(0.75))
+            }
         } else {
-            content.appGlass(in: Capsule(style: .continuous))
+            // 其余主题：沿用 appGlass（iOS 26+ 原生玻璃；18–25 超薄材质 / 更低版本与降低透明度按原样兜底）。
+            content.appGlass(in: shape, interactive: true)
         }
     }
 }

@@ -4,8 +4,9 @@ import SwiftUI
 ///
 /// 设计原则（所有主题共用，新增主题自动继承）：
 /// 1. 质感只用系统原生材质，不叠任何手绘描边、投影或默认光泽；
-/// 2. 按系统版本自适应——iOS 26 及以上用 `.glassEffect`，iOS 18–25 用 `.ultraThinMaterial`
-///    兜底，更低版本用不透明底色；调用方无感；
+/// 2. 按系统版本自适应——`appGlass` 在 iOS 26 及以上用 `.glassEffect`，iOS 18–25 用 `.ultraThinMaterial`
+///    兜底，更低版本用不透明底色，调用方无感；`nativeGlass` 变体只在 iOS 26 及以上用原生玻璃，
+///    更低版本与「降低透明度」直接用调用方提供的旧背景，不改变旧系统视觉；
 /// 3. 颜色只从当前主题的强调色来（由调用方传 `tint`），玻璃本身保持中性，
 ///    所以换主题、导入主题包、以后新增主题都不需要改这里，也无法关掉玻璃；
 /// 4. 开启「降低透明度」时统一退回不透明底，保证可读性。
@@ -85,6 +86,38 @@ private struct AppGlassModifier<S: Shape>: ViewModifier {
     }
 }
 
+/// `nativeGlass(in:tint:interactive:legacyBackground:)` 的实现：只在 iOS 26 及以上用系统原生玻璃，
+/// 更低版本或开启「降低透明度」时直接用调用方给的旧背景，不做超薄材质模拟、不改变旧版视觉。
+private struct NativeGlassFallbackModifier<S: Shape, Legacy: View>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let shape: S
+    let tint: Color?
+    let interactive: Bool
+    let legacyBackground: Legacy
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background { legacyBackground }
+        } else if #available(iOS 26.0, *) {
+            nativeGlass(content)
+        } else {
+            content.background { legacyBackground }
+        }
+    }
+
+    /// iOS 26+：与 `AppGlassModifier.nativeGlass` 同参数的原生玻璃。
+    @available(iOS 26.0, *)
+    @ViewBuilder
+    private func nativeGlass(_ content: Content) -> some View {
+        if let tint {
+            content.glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            content.glassEffect(.regular.interactive(interactive), in: shape)
+        }
+    }
+}
+
 extension View {
     /// 给视图加上玻璃背景。
     /// - Parameters:
@@ -113,6 +146,27 @@ extension View {
                 interactive: interactive,
                 opaqueFallback: opaqueFallback,
                 forceOpaque: forceOpaque
+            )
+        )
+    }
+
+    /// 只在 iOS 26 及以上使用系统原生液态玻璃；更低版本或开启「降低透明度」时，
+    /// 用 `legacyBackground` 作为背景，保持调用方原来的按钮 / 控件外观。
+    ///
+    /// 与 `appGlass` 的区别：iOS 18–25 不做超薄材质模拟，也不改变旧系统上的视觉；
+    /// 适用于「新系统升级液态玻璃、旧系统保持原样」的控件（如发现页顶栏的书源名 / 登录胶囊）。
+    func nativeGlass<S: Shape, Legacy: View>(
+        in shape: S,
+        tint: Color? = nil,
+        interactive: Bool = false,
+        @ViewBuilder legacyBackground: () -> Legacy
+    ) -> some View {
+        modifier(
+            NativeGlassFallbackModifier(
+                shape: shape,
+                tint: tint,
+                interactive: interactive,
+                legacyBackground: legacyBackground()
             )
         )
     }

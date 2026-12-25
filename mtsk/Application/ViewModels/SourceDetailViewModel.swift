@@ -80,7 +80,9 @@ final class SourceDetailViewModel: ObservableObject {
         let token = UUID()
         activeLoadToken = token
         isLoadingMore = false
-        currentMode = entry.group.mode
+        if let mode = entry.group.mode {
+            currentMode = mode
+        }
         selectedEntry = entry
         isLoading = true
         errorMessage = nil

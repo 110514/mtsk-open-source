@@ -12,6 +12,14 @@ enum ReadingProgressWritePolicy {
     case local, restore, cloud, insertOnly
 }
 
+/// 版本条件写入的结果。`.saved` 携带事务内实际落库的记录，调用方据此计算新版本；
+/// `.conflict` 表示库内当前记录已不匹配调用方持有的版本，且未写入任何内容。
+enum ProgressConditionalSaveResult: Sendable, Equatable {
+    case saved(ReadingProgressEntry)
+    case conflict
+    case missing
+}
+
 private func readingProgressInsertSQL(_ policy: ReadingProgressWritePolicy) -> String {
     let insert = """
         INSERT INTO reading_progress (
@@ -245,6 +253,50 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
             )
         }
         await didSave?()
+    }
+
+    /// 版本条件写入（CAS）：在同一个 `BEGIN IMMEDIATE` 事务里读取当前记录、比较版本并条件提交，
+    /// 返回实际落库的记录（由事务内回读得到）。
+    ///
+    /// 普通阅读器保存与网页保存都经由同一 `Database` actor 串行进入事务，因此校验与写入之间
+    /// 没有可插入其他保存的窗口；这里也不套用 `save(_:)` 的按时间覆盖规则作为冲突判定。
+    /// 库内记录缺失返回 `.missing`，版本不匹配返回 `.conflict` 且不写入。
+    func save(
+        bookID: String,
+        ifRevisionMatches expectedRevision: String,
+        revision: @escaping @Sendable (ReadingProgressEntry) -> String,
+        replacingWith makeEntry: @escaping @Sendable (ReadingProgressEntry) -> ReadingProgressEntry
+    ) async throws -> ProgressConditionalSaveResult {
+        let activeGroupID = BookshelfCustomGroups.activeCustomGroupID()
+        let result = try await database.withTransaction { db -> ProgressConditionalSaveResult in
+            let rows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(bookID)]
+            )
+            guard let row = rows.first else { return .missing }
+            let current = Self.makeProgressEntry(from: row)
+            guard revision(current) == expectedRevision else { return .conflict }
+            let next = makeEntry(current)
+            // 版本已在本事务内校验；这里直接无条件覆盖，不套用 .local 的按时间守卫。
+            let stmt = makeProgressInsertStatement(from: next, policy: .restore)
+            try db.execute(stmt.sql, bindings: stmt.bindings)
+            if next.isInBookshelf, let activeGroupID, !current.isInBookshelf {
+                let group = SQLiteBookExtraRepository.setGroupStatement(activeGroupID, bookID: next.bookID)
+                try db.execute(group.sql, bindings: group.bindings)
+            }
+            let storedRows = try db.query(
+                "SELECT * FROM reading_progress WHERE id = ? LIMIT 1;",
+                bindings: [.text(next.bookID)]
+            )
+            guard let storedRow = storedRows.first else {
+                throw ReaderError.storageFailure("conditional progress save did not persist")
+            }
+            return .saved(Self.makeProgressEntry(from: storedRow))
+        }
+        if case .saved = result {
+            await didSave?()
+        }
+        return result
     }
 
     /// 恢复备份选了「云端/备份优先」时用：不受「只接受不更旧的进度」这条守卫限制。

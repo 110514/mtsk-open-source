@@ -23,20 +23,31 @@ struct HomeDockSettingsView: View {
             }
 
             Section {
-                ForEach(configuration.entries, id: \.id) { entry in
+                ForEach(mainEntries, id: \.id) { entry in
                     row(entry)
                 }
                 .onMove { source, destination in
-                    var next = configuration
-                    guard next.move(fromOffsets: source, toOffset: destination) else { return }
-                    apply(next)
+                    moveMainEntries(fromOffsets: source, toOffset: destination)
                 }
                 .deleteDisabled(true)
+            } header: {
+                Text(HomeDockItemCategory.navigation.title)
             } footer: {
                 Text("最多显示 \(HomeDockConfiguration.maxVisible) 项，「书架」「发现」始终显示。")
                 if !showHomeReadingStats && configuration.isEnabled(.stats) {
                     Text("「首页显示统计」已关闭，首页和预览均隐藏统计。")
                 }
+            }
+
+            Section {
+                ForEach(toolEntries, id: \.id) { entry in
+                    row(entry)
+                }
+                .deleteDisabled(true)
+            } header: {
+                Text(HomeDockItemCategory.tools.title)
+            } footer: {
+                Text("工具默认不占用导航栏位置，需要时可在这里开启；书架右上角的「+」仍保留导入书籍或书源、局域网阅读入口。")
             }
 
             Section {
@@ -78,7 +89,8 @@ struct HomeDockSettingsView: View {
                 barFade: 1,
                 barFadeFollowsGesture: true,
                 onSearch: {},
-                importActions: HomeImportActions(onImportDocument: {}, onWiFiTransfer: {})
+                onSettings: {},
+                importActions: .preview
             ) { _ in
                 Color.clear
             }
@@ -154,6 +166,23 @@ struct HomeDockSettingsView: View {
         .frame(minHeight: 44)
         .moveDisabled(entry.id.isPinnedLast)
         .accessibilityIdentifier("settings.homeDock.row.\(entry.id.rawValue)")
+    }
+
+    private var mainEntries: [HomeDockConfiguration.Entry] {
+        configuration.entries.filter { $0.id.category == .navigation }
+    }
+
+    private var toolEntries: [HomeDockConfiguration.Entry] {
+        configuration.entries.filter { $0.id.category == .tools }
+    }
+
+    /// 主列表只对非候选项排序；候选项维持原有相对顺序，由配置规范化放到固定末尾项之前。
+    private func moveMainEntries(fromOffsets source: IndexSet, toOffset destination: Int) {
+        var reordered = mainEntries
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let next = HomeDockConfiguration(entries: reordered + toolEntries)
+        guard next != configuration else { return }
+        apply(next)
     }
 
     private func apply(_ next: HomeDockConfiguration) {

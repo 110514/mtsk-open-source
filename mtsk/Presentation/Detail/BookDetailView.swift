@@ -281,6 +281,13 @@ struct BookDetailView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         bookSummarySection(detail: detail)
                         if viewModel.detail != nil {
+                            let statistics = BookStatisticsPresentation.items(from: detail.statistics)
+                            if !statistics.isEmpty {
+                                separator
+                                detailSection(title: "数据") {
+                                    BookDetailStatisticsGrid(items: statistics)
+                                }
+                            }
                             separator
                             detailSection(title: "简介") {
                                 introSection(detail: detail)
@@ -457,6 +464,12 @@ struct BookDetailView: View {
                         if viewModel.detail != nil {
                             if let list = viewModel.chapterListViewModel {
                                 InkDetailReadingProgress(list: list, progress: viewModel.currentProgress, accent: Self.inkGreen)
+                            }
+                            let statistics = BookStatisticsPresentation.items(from: detail.statistics)
+                            if !statistics.isEmpty {
+                                inkCard(title: "数据") {
+                                    BookDetailStatisticsGrid(items: statistics)
+                                }
                             }
                             inkCard(title: "简介") {
                                 inkIntro(detail: detail)

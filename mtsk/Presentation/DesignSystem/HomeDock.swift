@@ -33,8 +33,19 @@ enum HomeDockSettings {
     static func mode(fromRaw raw: Int) -> HomeDockMode { HomeDockMode(rawValue: raw) ?? defaultMode }
 }
 
+enum HomeDockItemCategory: String, CaseIterable {
+    case navigation, tools
+
+    var title: String {
+        switch self {
+        case .navigation: return String(localized: "导航栏按键")
+        case .tools: return String(localized: "工具")
+        }
+    }
+}
+
 enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
-    case shelf, discover, stats, search, importBooks
+    case shelf, discover, stats, search, importBooks, settings
 
     var id: String { rawValue }
 
@@ -45,6 +56,7 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .stats: return String(localized: "统计")
         case .search: return String(localized: "搜索")
         case .importBooks: return String(localized: "添加书籍")
+        case .settings: return String(localized: "设置")
         }
     }
 
@@ -56,6 +68,7 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .stats: return "chart.bar.xaxis"
         case .search: return "magnifyingglass"
         case .importBooks: return "plus"
+        case .settings: return "gearshape.fill"
         }
     }
 
@@ -64,19 +77,37 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         case .shelf: return .bookshelf
         case .discover: return .discover
         case .stats: return .stats
-        case .search, .importBooks: return nil
+        case .search, .importBooks, .settings: return nil
         }
     }
 
     var accessibilityID: String {
         if let page { return "home.dock.\(page.accessibilityKey)" }
-        return self == .search ? "home.dock.search" : "home.dock.add"
+        switch self {
+        case .search: return "home.dock.search"
+        case .importBooks: return "home.dock.add"
+        case .settings: return "home.dock.settings"
+        default: return "home.dock.\(rawValue)"
+        }
     }
 
     var isAlwaysShown: Bool { self == .shelf || self == .discover }
     var isPinnedLast: Bool { self == .search }
     var requiresStatsEnabled: Bool { self == .stats }
-    var isDefaultEnabled: Bool { self != .importBooks }
+    /// 工具候选：默认不占用导航栏位置，需要时在设置里开启。
+    var category: HomeDockItemCategory {
+        switch self {
+        case .importBooks, .settings: return .tools
+        default: return .navigation
+        }
+    }
+    var isCandidateFeature: Bool { category == .tools }
+    var isDefaultEnabled: Bool {
+        switch self {
+        case .importBooks, .settings: return false
+        default: return true
+        }
+    }
 }
 
 struct HomeDockConfiguration: Equatable {
@@ -202,10 +233,11 @@ enum HomeDockLegacyPreferences {
     }
 
     /// 旧顺序 → 新按键配置：出现的按键按旧顺序启用，未出现的视为关闭（旧版移除即隐藏）。
+    /// 候选功能（旧版默认显示的「添加书籍」）迁移后默认关闭，需要时由用户在新设置里开启。
     static func configuration(fromLegacyOrder raw: String) -> HomeDockConfiguration {
         let order = items(fromLegacyOrder: raw)
         let shown = Set(order)
-        let entries = order.map { HomeDockConfiguration.Entry(id: $0, isEnabled: true) }
+        let entries = order.map { HomeDockConfiguration.Entry(id: $0, isEnabled: !$0.isCandidateFeature) }
             + HomeDockItemID.allCases
                 .filter { !shown.contains($0) }
                 .map { HomeDockConfiguration.Entry(id: $0, isEnabled: false) }
@@ -277,6 +309,7 @@ struct HomeDockView<Page: View>: View {
     let barFade: CGFloat
     let barFadeFollowsGesture: Bool
     let onSearch: () -> Void
+    let onSettings: () -> Void
     let importActions: HomeImportActions
     @ViewBuilder let page: (HomeMode) -> Page
 
@@ -332,6 +365,8 @@ struct HomeDockView<Page: View>: View {
                 onSearch()
             } else if action == .importBooks {
                 showsImportMenu = true
+            } else if action == .settings {
+                onSettings()
             }
         }
         .id(structureIdentity)
@@ -367,10 +402,7 @@ struct HomeDockView<Page: View>: View {
 
     private var importMenu: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HomeImportMenuItems(actions: HomeImportActions(
-                onImportDocument: { selectImport(importActions.onImportDocument) },
-                onWiFiTransfer: { selectImport(importActions.onWiFiTransfer) }
-            ))
+            HomeImportMenuItems(actions: importActions.deferred(selectImport))
         }
         .padding()
         .presentationCompactAdaptation(.popover)
@@ -464,12 +496,15 @@ private struct HomeDockPressStyle: ButtonStyle {
 // MARK: - 沉浸式顶栏（标题 + 菜单）
 
 /// 三页（书架/发现/统计）共用的沉浸式顶栏：左侧大标题 + 可选副标题，右侧独立玻璃按钮。
+/// 传入 `actionMenu` 时右侧按钮改为系统菜单（如书架顶部的「导入书籍或书源」），复用共享菜单条目。
 struct HomeDockHeader: View {
     let title: String
     var subtitle: String? = String(localized: "晚上好，接着读吧")
     var actionIcon: String? = "line.3.horizontal"
     var actionLabel: String = String(localized: "打开菜单")
     var actionIdentifier: String = "root.drawer.button"
+    /// 非空时右侧按钮弹出系统菜单，不再调用 `onAction`。
+    var actionMenu: AnyView? = nil
     let onAction: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -490,20 +525,34 @@ struct HomeDockHeader: View {
             }
             Spacer()
             if let actionIcon {
-                Button(action: onAction) {
-                    Image(systemName: actionIcon)
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: 42, height: 42)
-                        .appGlass(in: Circle())
-                        .contentShape(Circle())
+                if let actionMenu {
+                    Menu {
+                        actionMenu
+                    } label: {
+                        actionIconLabel(actionIcon)
+                    }
+                    .accessibilityLabel(actionLabel)
+                    .accessibilityIdentifier(actionIdentifier)
+                } else {
+                    Button(action: onAction) {
+                        actionIconLabel(actionIcon)
+                    }
+                    .buttonStyle(HomeDockPressStyle(reduceMotion: reduceMotion))
+                    .accessibilityLabel(actionLabel)
+                    .accessibilityIdentifier(actionIdentifier)
                 }
-                .buttonStyle(HomeDockPressStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(actionLabel)
-                .accessibilityIdentifier(actionIdentifier)
             }
         }
         .padding(.horizontal, 24)
         .padding(.top, 8)
+    }
+
+    private func actionIconLabel(_ icon: String) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 18, weight: .regular))
+            .foregroundStyle(InkPaper.ink)
+            .frame(width: 42, height: 42)
+            .appGlass(in: Circle())
+            .contentShape(Circle())
     }
 }

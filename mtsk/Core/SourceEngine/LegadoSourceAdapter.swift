@@ -539,6 +539,29 @@ enum LegadoSourceAdapter {
         return inner.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 「数据」标签入口：去空白、跳过无效项，相同统计键只保留第一条。
+    static func discoverDataMetrics(_ raw: [LegadoDiscoverDataItem]?) -> [LegadoDiscoverDataItem] {
+        var seenKeys = Set<String>()
+        var items: [LegadoDiscoverDataItem] = []
+        for item in raw ?? [] {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !key.isEmpty, !url.isEmpty, seenKeys.insert(key).inserted else { continue }
+            let note = item.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let limit = item.candidateLimit.flatMap { $0 > 0 ? $0 : nil }
+            items.append(LegadoDiscoverDataItem(
+                title: title,
+                key: key,
+                url: url,
+                localSort: item.localSort == true ? true : nil,
+                candidateLimit: item.localSort == true ? limit : nil,
+                note: note?.isEmpty == false ? note : nil
+            ))
+        }
+        return items
+    }
+
     static func parseExploreKinds(exploreURL: String) -> [LegadoExploreKind]? {
         let trimmed = exploreURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLegadoExploreJavaScript(trimmed) else {
@@ -1211,26 +1234,46 @@ actor DiscoverEntryResolver {
         failures[source.alias] = nil
         menus[source.alias] = menuItems
 
-        guard let baseAction = baseBookWorldAction(for: source, legado: legado), !kinds.isEmpty else {
+        let dataMetrics = LegadoSourceAdapter.discoverDataMetrics(legado.discoverData)
+        guard let baseAction = baseBookWorldAction(for: source, legado: legado),
+              !(kinds.isEmpty && dataMetrics.isEmpty) else {
             failures[source.alias] = notices.isEmpty
                 ? "书源没有返回可用的发现分类，请检查登录状态、线路或书源规则。"
                 : "书源提示：\(notices.joined(separator: "；"))"
-            let reason = kinds.isEmpty ? "noKinds" : "noBaseAction"
+            let reason = kinds.isEmpty && dataMetrics.isEmpty ? "noKinds" : "noBaseAction"
             let notice = notices.first.map { " notice=\(String($0.prefix(80)))" } ?? ""
-            logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) usable=false reason=\(reason) notices=\(notices.count)\(notice)", category: "source", level: .warning)
+            logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) data=\(dataMetrics.count) usable=false reason=\(reason) notices=\(notices.count)\(notice)", category: "source", level: .warning)
             return []
         }
 
         var nameCounter: [String: Int] = [:]
-        let resolved = kinds.flatMap { kind -> [ResolvedDiscoverEntry] in
+        var resolved = kinds.flatMap { kind -> [ResolvedDiscoverEntry] in
             let actionKey = uniqueActionKey(for: kind.title, counter: &nameCounter)
             let action = actionOverride(from: baseAction, requestInfo: kind.url, displayName: kind.title)
             let entries = DiscoverFilterParser.entries(actionKey: actionKey, action: action)
             return entries.map { ResolvedDiscoverEntry(entry: $0, action: action) }
         }
+        for metric in dataMetrics {
+            let actionKey = uniqueActionKey(for: "data.\(metric.key)", counter: &nameCounter)
+            let action = actionOverride(from: baseAction, requestInfo: metric.url, displayName: metric.title)
+            let entry = DiscoverFilterEntry(
+                id: "data|\(metric.key)|\(metric.title)",
+                label: metric.title,
+                actionKey: actionKey,
+                filterKey: nil,
+                filterValue: nil,
+                group: .data,
+                additionalFilters: [:],
+                metricKey: metric.key,
+                localSort: metric.localSort,
+                candidateLimit: metric.candidateLimit,
+                metricNote: metric.note
+            )
+            resolved.append(ResolvedDiscoverEntry(entry: entry, action: action))
+        }
 
         if !isDynamic { cache[cacheKey] = CachedExploreMenu(kinds: kinds, items: menuItems) }
-        logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) entries=\(resolved.count)", category: "source")
+        logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) data=\(dataMetrics.count) entries=\(resolved.count)", category: "source")
         return resolved
     }
 

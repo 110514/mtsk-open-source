@@ -165,24 +165,18 @@ struct DiscoverDengxiaSettingsLabel: View {
     }
 }
 
-/// 新界面（悬浮导航栏）里的灯下操作行：书源名与登录已经在滚动顶栏里，
-/// 这里只摆设置与筛选，避免同一条书源名 / 登录入口出现两次。
-struct DiscoverDengxiaTrailingActions<Settings: View, Controls: View>: View {
-    private let settings: Settings
+/// 新界面（悬浮导航栏）里的灯下操作行：书源名、登录与书源设置（齿轮）已经在滚动顶栏的同一行里，
+/// 这里只摆筛选入口，避免书源名 / 登录 / 设置出现两次。
+struct DiscoverDengxiaTrailingActions<Controls: View>: View {
     private let controls: Controls
 
-    init(
-        @ViewBuilder settings: () -> Settings,
-        @ViewBuilder controls: () -> Controls
-    ) {
-        self.settings = settings()
+    init(@ViewBuilder controls: () -> Controls) {
         self.controls = controls()
     }
 
     var body: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
-            settings
             controls
         }
         .foregroundStyle(InkPaper.ink)

@@ -22,13 +22,15 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         ])
         XCTAssertEqual(config.sections[1].entries.map(\.id), [
             "readingStats", "readingHistory", "siteManager", "themeManager",
-            "rssSubscriptions", "cloudBackup", "cacheManagement"
+            "rssSubscriptions", "cloudBackup", "cacheManagement", "lanReading", "wifiTransfer"
         ])
         XCTAssertEqual(config.sections[2].entries.map(\.id), ["settings", "about"])
 
         XCTAssertEqual(config.sections[1].entries.filter(\.isEnabled).map(\.id), [
-            "readingHistory", "siteManager", "rssSubscriptions", "cloudBackup"
+            "readingHistory", "siteManager", "rssSubscriptions", "cloudBackup", "lanReading"
         ])
+        XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.lanReading))
+        XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.wifiTransfer))
         XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.readingStats))
         XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.cacheManagement))
         XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.themeManager))
@@ -64,7 +66,7 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         let tools = migrated.sections.first(where: { $0.section == .tools })?.entries ?? []
         XCTAssertEqual(tools.map(\.id), [
             "readingStats", "readingHistory", "siteManager", "themeManager",
-            "rssSubscriptions", "cloudBackup", "cacheManagement"
+            "rssSubscriptions", "cloudBackup", "cacheManagement", "lanReading", "wifiTransfer"
         ])
         XCTAssertTrue(migrated.isEnabled(DrawerMenuEntryID.readingStats))
         XCTAssertFalse(migrated.isEnabled(DrawerMenuEntryID.cacheManagement))
@@ -95,7 +97,7 @@ final class DrawerMenuConfigurationTests: XCTestCase {
 
         XCTAssertEqual(config.sections.first(where: { $0.section == .tools })?.entries.map(\.id), [
             "readingStats", "readingHistory", "siteManager",
-            "rssSubscriptions", "cloudBackup", "cacheManagement"
+            "rssSubscriptions", "cloudBackup", "cacheManagement", "lanReading", "wifiTransfer"
         ])
         XCTAssertEqual(config.sections.first(where: { $0.section == .more })?.entries.map(\.id), [
             "settings", "themeManager", "about"
@@ -111,7 +113,7 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         ))
         XCTAssertEqual(config.sections.first(where: { $0.section == .tools })?.entries.map(\.id), [
             "readingStats", "readingHistory", "siteManager", "rssSubscriptions",
-            "settings", "cloudBackup", "cacheManagement"
+            "settings", "cloudBackup", "cacheManagement", "lanReading", "wifiTransfer"
         ])
         XCTAssertEqual(config.sections.first(where: { $0.section == .more })?.entries.map(\.id), [
             "themeManager", "about"
@@ -183,6 +185,8 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.cacheManagement))
         XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.themeManager))
         XCTAssertTrue(decoded.isEnabled(DrawerMenuEntryID.readingHistory))
+        XCTAssertTrue(decoded.isEnabled(DrawerMenuEntryID.lanReading))
+        XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.wifiTransfer))
         XCTAssertEqual(decoded.sections.flatMap(\.entries).count, DrawerMenuConfiguration.fixedEntryIDs.count + 1)
 
         // 非法 JSON 回退默认配置。
@@ -220,6 +224,8 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.readingStats, customGroups: []), .readingStats)
         XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.cacheManagement, customGroups: []), .cacheManagement)
         XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.themeManager, customGroups: []), .themeManager)
+        XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.lanReading, customGroups: []), .lanReading)
+        XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.wifiTransfer, customGroups: []), .wifiTransfer)
         XCTAssertEqual(DrawerMenuItem(menuEntryID: "customShelf.tech", customGroups: [techGroup]), .customShelf(techGroup))
         XCTAssertNil(DrawerMenuItem(menuEntryID: "announcement", customGroups: []))
         XCTAssertNil(DrawerMenuItem(menuEntryID: "customShelf.missing", customGroups: [techGroup]))

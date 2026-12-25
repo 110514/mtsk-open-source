@@ -52,4 +52,15 @@ struct ReaderCapabilities: Equatable, Sendable {
         showsOriginalLayout: false,
         showsPageTurnMenu: true
     )
+
+    /// 本地 EPUB 漫画阅读器：目录（章节跳转）与阅读设置；不提供换源、翻页方式、书签、笔记、听书与缓存。
+    static let localComic = ReaderCapabilities(
+        showsBookmarks: false,
+        showsAnnotations: false,
+        showsCatalogRefresh: false,
+        showsSourceSwitch: false,
+        showsChapterCache: false,
+        showsReadAloud: false,
+        showsOriginalLayout: false
+    )
 }

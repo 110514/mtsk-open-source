@@ -95,6 +95,19 @@ final class DependencyContainer: ObservableObject {
     /// 付费功能判断；Pro 入口隐藏时不加锁。
     lazy var premiumGate = PremiumGate(entitlements: entitlementStore)
     lazy var localBookLibrary = LocalBookLibrary()
+    /// 局域网网页阅读服务由 App 容器持有：退出手机分享页后仍可继续保活，App 终止时再停止。
+    private var lanReadingServiceStorage: LANReadingService?
+    var lanReadingService: LANReadingService {
+        if let existing = lanReadingServiceStorage { return existing }
+        let service = LANReadingService(container: self)
+        lanReadingServiceStorage = service
+        return service
+    }
+
+    /// App 即将终止时主动关闭局域网服务；未打开过该页面时无需创建服务。
+    func stopLANReadingIfNeeded() {
+        lanReadingServiceStorage?.stop()
+    }
     lazy var iCloudBackupController: ICloudBackupController = {
         let viewModel = MeViewModel(
             sourceRepository: sourceRepository, cacheRepository: cacheRepository,

@@ -48,6 +48,22 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
         XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: defaults))
     }
 
+    func testImportBooksIsCandidateFeatureDisabledByDefault() {
+        let standard = HomeDockConfiguration.standard
+        XCTAssertTrue(HomeDockItemID.importBooks.isCandidateFeature)
+        XCTAssertFalse(HomeDockItemID.importBooks.isDefaultEnabled)
+        XCTAssertFalse(standard.isEnabled(.importBooks))
+        XCTAssertTrue(HomeDockItemID.settings.isCandidateFeature)
+        XCTAssertFalse(HomeDockItemID.settings.isDefaultEnabled)
+        XCTAssertEqual(HomeDockItemID.settings.category, .tools)
+        XCTAssertEqual(HomeDockItemID.settings.symbolName, "gearshape.fill")
+        XCTAssertEqual(standard.visibleItems(showsStats: true), [.shelf, .discover, .stats, .search])
+        // 候选工具仍可手动加入导航栏。
+        var enabled = standard
+        XCTAssertTrue(enabled.setEnabled(true, for: .importBooks))
+        XCTAssertTrue(enabled.isEnabled(.importBooks))
+    }
+
     func testNewPreferencesWinOverLegacyValues() throws {
         let custom = HomeDockConfiguration(entries: [
             .init(id: .shelf, isEnabled: true),
@@ -73,9 +89,13 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
         let configuration = HomeDockLegacyPreferences.configuration(
             fromLegacyOrder: "discover,stats,importBooks,shelf"
         )
-        XCTAssertEqual(configuration.visibleItems(showsStats: true), [.discover, .stats, .importBooks, .shelf])
+        // 「添加书籍」和「设置」是候选工具：旧顺序未出现时默认关闭。
+        XCTAssertEqual(configuration.visibleItems(showsStats: true), [.discover, .stats, .shelf])
+        XCTAssertFalse(configuration.isEnabled(.importBooks))
+        XCTAssertFalse(configuration.isEnabled(.settings))
         XCTAssertFalse(configuration.isEnabled(.search))
-        XCTAssertEqual(configuration.visibleItems(showsStats: false), [.discover, .importBooks, .shelf])
+        XCTAssertEqual(configuration.visibleItems(showsStats: false), [.discover, .shelf])
+        XCTAssertEqual(configuration.entries.map(\.id), [.discover, .stats, .importBooks, .shelf, .settings, .search])
         XCTAssertTrue(HomeDockLegacyPreferences.showsText(fromLegacyDisplayMode: 0))
         XCTAssertFalse(HomeDockLegacyPreferences.showsText(fromLegacyDisplayMode: 1))
         XCTAssertTrue(HomeDockLegacyPreferences.isValidLegacyOrder("shelf,discover,importBooks"))

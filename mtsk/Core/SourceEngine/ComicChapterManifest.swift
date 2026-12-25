@@ -20,8 +20,10 @@ struct ComicChapterManifest: Sendable, Equatable, Codable {
     /// 内容版本（正文指纹）：原文变化即失效，驱动清单缓存刷新。
     let revision: String
     let pages: [ComicPage]
-    /// 章节级图片解码规则原文（imageDecode），由 PR-3 管线执行，本层只透传。
-    let decodeRule: String?
+    /// 章节级图片解码 JS 脚本（imageDecode 非原生标识时）；由 PR-3 管线执行，本层只透传。
+    let decodeScript: String?
+    /// 命中的原生解码器标识（如 `jm-scramble`）；与 decodeScript 互斥，由 ComicImageDecodePlan 解析。
+    let decodeNativeDecoder: String?
     /// 章节级图片显示提示原文（imageStyle），由 PR-4 阅读器解释，本层只透传。
     let displayHintRaw: String?
     /// 混合内容块顺序（图文混排不断章；纯漫画章节可为空，按 pages 渲染）。
@@ -39,7 +41,8 @@ struct ComicChapterManifest: Sendable, Equatable, Codable {
         title: String,
         revision: String,
         pages: [ComicPage],
-        decodeRule: String? = nil,
+        decodeScript: String? = nil,
+        decodeNativeDecoder: String? = nil,
         displayHintRaw: String? = nil,
         blocks: [ComicContentBlock] = [],
         fetchedAt: Date = Date(),
@@ -53,7 +56,8 @@ struct ComicChapterManifest: Sendable, Equatable, Codable {
         self.title = title
         self.revision = revision
         self.pages = pages
-        self.decodeRule = decodeRule
+        self.decodeScript = decodeScript
+        self.decodeNativeDecoder = decodeNativeDecoder
         self.displayHintRaw = displayHintRaw
         self.blocks = blocks
         self.fetchedAt = fetchedAt
@@ -63,6 +67,64 @@ struct ComicChapterManifest: Sendable, Equatable, Codable {
     /// 稳定页身份：章节 ID + 页序号（与图片 URL 无关，签名刷新不漂移）。
     static func pageID(chapterID: String, pageIndex: Int) -> String {
         "\(chapterID)#page-\(pageIndex)"
+    }
+}
+
+extension ComicChapterManifest {
+    /// 原始 imageDecode 文本（脚本或原生标识），用于缓存盐 / 请求版本。
+    var decodeRule: String? { decodeScript ?? decodeNativeDecoder }
+
+    /// 由已落库的两个字段还原解码计划（直接使用，不再判断字符串）。
+    var decodePlan: ComicImageDecodePlan {
+        if let native = decodeNativeDecoder {
+            return ComicImageDecodePlan(raw: native)
+        }
+        return ComicImageDecodePlan(raw: decodeScript)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bookID, sourceID, chapterID, chapterURL, chapterIndex, title, revision, pages
+        case decodeScript, decodeNativeDecoder, decodeRule, displayHintRaw, blocks, fetchedAt, finalURL
+    }
+
+    /// 兼容旧版清单：旧 JSON 只有 `decodeRule` 字符串，按注册表拆回脚本 / 原生标识。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bookID = try container.decode(String.self, forKey: .bookID)
+        sourceID = try container.decode(String.self, forKey: .sourceID)
+        chapterID = try container.decode(String.self, forKey: .chapterID)
+        chapterURL = try container.decode(String.self, forKey: .chapterURL)
+        chapterIndex = try container.decode(Int.self, forKey: .chapterIndex)
+        title = try container.decode(String.self, forKey: .title)
+        revision = try container.decode(String.self, forKey: .revision)
+        pages = try container.decode([ComicPage].self, forKey: .pages)
+        let legacyPlan = ComicImageDecodePlan(raw: try container.decodeIfPresent(String.self, forKey: .decodeRule))
+        decodeScript = try container.decodeIfPresent(String.self, forKey: .decodeScript) ?? legacyPlan.script
+        decodeNativeDecoder = try container.decodeIfPresent(String.self, forKey: .decodeNativeDecoder) ?? legacyPlan.nativeDecoderIdentifier
+        displayHintRaw = try container.decodeIfPresent(String.self, forKey: .displayHintRaw)
+        blocks = try container.decodeIfPresent([ComicContentBlock].self, forKey: .blocks) ?? []
+        fetchedAt = try container.decode(Date.self, forKey: .fetchedAt)
+        finalURL = try container.decodeIfPresent(String.self, forKey: .finalURL)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(bookID, forKey: .bookID)
+        try container.encode(sourceID, forKey: .sourceID)
+        try container.encode(chapterID, forKey: .chapterID)
+        try container.encode(chapterURL, forKey: .chapterURL)
+        try container.encode(chapterIndex, forKey: .chapterIndex)
+        try container.encode(title, forKey: .title)
+        try container.encode(revision, forKey: .revision)
+        try container.encode(pages, forKey: .pages)
+        try container.encodeIfPresent(decodeScript, forKey: .decodeScript)
+        try container.encodeIfPresent(decodeNativeDecoder, forKey: .decodeNativeDecoder)
+        // 同时写回旧字段，保证回退旧版本 App 时仍能读到原始 imageDecode 文本。
+        try container.encodeIfPresent(decodeRule, forKey: .decodeRule)
+        try container.encodeIfPresent(displayHintRaw, forKey: .displayHintRaw)
+        try container.encode(blocks, forKey: .blocks)
+        try container.encode(fetchedAt, forKey: .fetchedAt)
+        try container.encodeIfPresent(finalURL, forKey: .finalURL)
     }
 }
 

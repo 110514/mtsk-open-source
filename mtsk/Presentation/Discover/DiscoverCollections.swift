@@ -1,6 +1,6 @@
 import SwiftUI
 
-// 各主题共用的精选模式：精选 / 分类 / 榜单，内容全部来自当前书源自己定义的发现入口，不编造排名。
+// 各主题共用的精选模式：精选 / 分类 / 榜单 / 数据，内容全部来自当前书源自己定义的发现入口，不编造排名。
 //
 // · 精选：第一个入口的前 5 本做成可左右滑的封面大卡，其余入口每个一行横滑（取第一页，滚到才加载）。
 //   点封面或书名进详情，点行标题进这个入口的完整列表（上滑自动翻页）。
@@ -73,20 +73,22 @@ final class DiscoverCollectionStore: ObservableObject {
 enum DiscoverCollectionsLayout {
     static func hasMultipleTabs(
         categoryEntries: [DiscoverFilterEntry],
-        rankingEntries: [DiscoverFilterEntry]
+        rankingEntries: [DiscoverFilterEntry],
+        dataEntries: [DiscoverFilterEntry] = []
     ) -> Bool {
         let categories = categoryEntries.filter { !$0.label.contains("榜") }
         let rankings = rankingEntries + categoryEntries.filter { $0.label.contains("榜") }
         var count = 1
         if !categories.isEmpty { count += 1 }
         if !rankings.isEmpty { count += 1 }
+        if !dataEntries.isEmpty { count += 1 }
         return count > 1
     }
 }
 
 struct DiscoverCollections<TrailingActions: View>: View {
     enum Tab: String, CaseIterable, Identifiable, Hashable {
-        case featured = "精选", categories = "分类", rankings = "榜单"
+        case featured = "精选", categories = "分类", rankings = "榜单", data = "数据"
         var id: String { rawValue }
 
         var title: String {
@@ -94,6 +96,7 @@ struct DiscoverCollections<TrailingActions: View>: View {
             case .featured: String(localized: "精选")
             case .categories: String(localized: "分类")
             case .rankings: String(localized: "榜单")
+            case .data: String(localized: "数据")
             }
         }
     }
@@ -133,11 +136,17 @@ struct DiscoverCollections<TrailingActions: View>: View {
 
     private var scope: String {
         let info = viewModel.exploreInfo.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
-        return "\(viewModel.selectedSource?.alias ?? "")|\(info)|\(allEntries.map(\.id).joined(separator: ","))|\(reloadKey)"
+        let dataIDs = dataEntries.map(\.id).joined(separator: ",")
+        return "\(viewModel.selectedSource?.alias ?? "")|\(info)|\(allEntries.map(\.id).joined(separator: ","))|\(dataIDs)|\(reloadKey)"
     }
 
+    /// 精选横排与分类卡使用的入口：分类 + 榜单（不含数据入口）。
     private var allEntries: [DiscoverFilterEntry] {
         viewModel.categoryEntries + viewModel.rankingEntries
+    }
+
+    private var dataEntries: [DiscoverFilterEntry] {
+        viewModel.dataEntries
     }
 
     private var rankingEntries: [DiscoverFilterEntry] {
@@ -152,6 +161,7 @@ struct DiscoverCollections<TrailingActions: View>: View {
         var result: [Tab] = [.featured]
         if !categoryEntries.isEmpty { result.append(.categories) }
         if !rankingEntries.isEmpty { result.append(.rankings) }
+        if !dataEntries.isEmpty { result.append(.data) }
         return result
     }
 
@@ -162,7 +172,7 @@ struct DiscoverCollections<TrailingActions: View>: View {
     var body: some View {
         // Lazy：横排滚到才出现，出现才请求。
         LazyVStack(alignment: .leading, spacing: 0) {
-            if allEntries.isEmpty {
+            if allEntries.isEmpty && dataEntries.isEmpty {
                 emptyState
             } else {
                 if tabs.count > 1 { tabBar }
@@ -170,6 +180,13 @@ struct DiscoverCollections<TrailingActions: View>: View {
                 case .featured: featured
                 case .categories: categories
                 case .rankings: rankings
+                case .data:
+                    DiscoverDataMetricsView(
+                        viewModel: viewModel,
+                        collectionStore: store,
+                        scope: scope,
+                        onSelectBook: onSelectBook
+                    )
                 }
             }
         }

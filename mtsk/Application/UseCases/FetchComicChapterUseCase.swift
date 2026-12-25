@@ -95,10 +95,11 @@ struct FetchComicChapterUseCase {
             : source.map { Self.comicRawContent(content, source: $0) } ?? content.rawContent
         let revision = ComicContentAdapter.revision(for: rawContent)
         let rules = Self.imageRules(source)
+        let decodePlan = ComicImageDecodePlan(raw: rules.decode)
         if !forceRefresh,
            let cached = try await manifestRepository.fetch(sourceID: sourceID, chapterURL: chapterURL, bookID: bookID),
            cached.revision == revision || (isLegacyHTML && cached.revision == ComicContentAdapter.revision(for: content.rawContent)),
-           cached.decodeRule == rules.decode,
+           cached.decodePlan == decodePlan,
            cached.displayHintRaw == rules.style,
            // finalURL 参与相对图片地址解析与 imageDecode 的 baseURL：
            // 正文逐字不变但最终响应地址变了（重定向/CDN 切换）时清单必须重建，
@@ -116,7 +117,7 @@ struct FetchComicChapterUseCase {
             title: content.title ?? title,
             rawContent: rawContent,
             finalURL: content.finalURL,
-            decodeRule: rules.decode,
+            decodePlan: decodePlan,
             displayHintRaw: rules.style
         ) {
         case .success(let manifest):

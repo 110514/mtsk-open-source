@@ -20,7 +20,8 @@ struct FetchBookDetailUseCase {
     func execute(
         sourceID: String,
         detailURL: String,
-        book: [String: String] = [:]
+        book: [String: String] = [:],
+        persistsRuntimeState: Bool = true
     ) async throws -> (BookDetailModel, SourceRunReport) {
         guard let source = try await sourceRepository.resolveBookSource(alias: sourceID) else {
             throw ReaderError.sourceNotFound(sourceID)
@@ -34,14 +35,28 @@ struct FetchBookDetailUseCase {
             if Self.trimmedNonEmpty(resolvedBook["detailRequestUrl"]) == nil {
                 resolvedBook["detailRequestUrl"] = requestURL
             }
-            DetailRequestURLStore.shared.record(sourceID: sourceID, detailURL: detailURL, requestURL: requestURL)
+            if persistsRuntimeState {
+                DetailRequestURLStore.shared.record(sourceID: sourceID, detailURL: detailURL, requestURL: requestURL)
+            }
         }
-        let output = try await runner.runBookDetail(
-            source: source.normalized,
-            inputURL: detailURL,
-            book: resolvedBook
-        )
-        if let requestURL {
+        let output: (BookDetailModel, SourceRunReport)
+        if persistsRuntimeState {
+            output = try await runner.runBookDetail(
+                source: source.normalized,
+                inputURL: detailURL,
+                book: resolvedBook
+            )
+        } else {
+            // 发现页「数据」只读详情统计：不把每本排行作品的详情塞进目录/类型运行时缓存。
+            output = try await LegadoSourceActionRunner.$skipsDetailRuntimeCaching.withValue(true) {
+                try await runner.runBookDetail(
+                    source: source.normalized,
+                    inputURL: detailURL,
+                    book: resolvedBook
+                )
+            }
+        }
+        if let requestURL, persistsRuntimeState {
             // 详情响应可能重定向到最终地址，最终地址同样可按同一请求地址补回选项。
             DetailRequestURLStore.shared.record(sourceID: sourceID, detailURL: output.0.url, requestURL: requestURL)
         }

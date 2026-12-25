@@ -153,9 +153,40 @@ private struct ReaderAutoReadLifecycleModifier: ViewModifier {
     }
 }
 
+/// 只负责「常亮」的阅读器生命周期：漫画等没有自动阅读会话的阅读器复用同一份进入前状态记录与恢复规则。
+private struct ReaderKeepScreenOnModifier: ViewModifier {
+    let keepScreenOn: Bool
+    @State private var idleTimerState = ReaderIdleTimerState()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { applyIdleTimer() }
+            .onDisappear {
+                #if canImport(UIKit)
+                if let restored = idleTimerState.restoreIfUnchanged(
+                    currentSystemValue: UIApplication.shared.isIdleTimerDisabled
+                ) {
+                    UIApplication.shared.isIdleTimerDisabled = restored
+                }
+                #endif
+            }
+            .onChangeCompat(of: keepScreenOn) { _ in applyIdleTimer() }
+    }
+
+    private func applyIdleTimer() {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = idleTimerState.apply(
+            keepScreenOn: keepScreenOn,
+            isAdvancing: false,
+            currentSystemValue: UIApplication.shared.isIdleTimerDisabled
+        )
+        #endif
+    }
+}
+
+/// 统一接线自动阅读共享生命周期（常亮及进入前状态恢复、翻页模式切换、失活暂停）。
+/// `isSuspended` 为 true（例如弹出全屏排版编辑器触发底层 onDisappear）时不恢复常亮。
 extension View {
-    /// 统一接线自动阅读共享生命周期（常亮及进入前状态恢复、翻页模式切换、失活暂停）。
-    /// `isSuspended` 为 true（例如弹出全屏排版编辑器触发底层 onDisappear）时不恢复常亮。
     func readerAutoReadLifecycle(
         session: ReaderAutoReadSession,
         keepScreenOn: Bool,
@@ -170,5 +201,10 @@ extension View {
                 isSuspended: isSuspended
             )
         )
+    }
+
+    /// 没有自动阅读会话的阅读器只接线「常亮」偏好（共用同一份阅读器常亮状态与进入前恢复规则）。
+    func readerKeepScreenOn(_ keepScreenOn: Bool) -> some View {
+        modifier(ReaderKeepScreenOnModifier(keepScreenOn: keepScreenOn))
     }
 }

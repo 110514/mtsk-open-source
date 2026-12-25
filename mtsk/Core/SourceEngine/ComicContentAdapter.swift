@@ -47,7 +47,7 @@ enum ComicContentAdapter {
         title: String,
         rawContent: String?,
         finalURL: String?,
-        decodeRule: String?,
+        decodePlan: ComicImageDecodePlan,
         displayHintRaw: String?,
         fetchedAt: Date = Date()
     ) -> Result<ComicChapterManifest, ComicManifestError> {
@@ -83,7 +83,8 @@ enum ComicContentAdapter {
                 title: title,
                 revision: revision(for: rawContent),
                 pages: pages,
-                decodeRule: nonEmpty(decodeRule),
+                decodeScript: decodePlan.script,
+                decodeNativeDecoder: decodePlan.nativeDecoderIdentifier,
                 displayHintRaw: nonEmpty(displayHintRaw),
                 blocks: pages.map { ComicContentBlock.image(pageIndex: $0.pageIndex) },
                 fetchedAt: fetchedAt,

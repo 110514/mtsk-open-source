@@ -63,19 +63,28 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
         let allowBookUpload: Bool
         let allowFontUpload: Bool
         let localOnly: Bool
+        let reading: LANHTTP?
+        let bindHost: String?
+        let allowPortFallback: Bool
 
         init(
             initialTab: LocalWiFiTransferKind = .book,
             preferredPort: UInt16 = 8080,
             allowBookUpload: Bool = true,
             allowFontUpload: Bool = true,
-            localOnly: Bool = false
+            localOnly: Bool = false,
+            reading: LANHTTP? = nil,
+            bindHost: String? = nil,
+            allowPortFallback: Bool = true
         ) {
             self.initialTab = initialTab
             self.preferredPort = preferredPort
             self.allowBookUpload = allowBookUpload
             self.allowFontUpload = allowFontUpload
             self.localOnly = localOnly
+            self.reading = reading
+            self.bindHost = bindHost
+            self.allowPortFallback = allowPortFallback
         }
     }
 
@@ -95,6 +104,7 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
     private var listener: NWListener?
     private var activeSessions: [ObjectIdentifier: ConnectionSession] = [:]
     private var isStopped = true
+    private var authority = ""
 
     init(
         configuration: Configuration = .init(),
@@ -123,14 +133,31 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
             guard isStopped else { return }
             isStopped = false
             onStateChange(.starting)
-            guard let host = configuration.localOnly ? "127.0.0.1" : Self.localWiFiIPv4Address() else {
+            let host: String
+            if configuration.localOnly {
+                host = "127.0.0.1"
+            } else if let requested = configuration.bindHost?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+                host = requested
+            } else if let detected = Self.localWiFiIPv4Address() {
+                host = detected
+            } else {
                 onStateChange(.failed("请先连接 Wi-Fi，再重新启动服务。"))
                 return
             }
             // Only the address shown on this device grants access to the current transfer session.
-            let sessionPath = "/" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-            startListener(host: host, port: configuration.preferredPort, sessionPath: sessionPath, allowFallbackPort: true)
+            let sessionPath = configuration.reading != nil ? "" : "/" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+            startListener(host: host, port: configuration.preferredPort, sessionPath: sessionPath, allowFallbackPort: configuration.allowPortFallback)
         }
+    }
+
+    private static func portMessage(port: UInt16, error: Error) -> String {
+        let rawCode: Int32
+        if case .posix(let code)? = error as? NWError { rawCode = Int32(code.rawValue) }
+        else { rawCode = Int32((error as NSError).code) }
+        if rawCode == EADDRINUSE {
+            return "端口 \(port) 已被占用，请更换端口。"
+        }
+        return "无法使用地址和端口 \(port) 启动局域网服务：\(error.localizedDescription)"
     }
 
     func stop() {
@@ -158,7 +185,7 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
                 startListener(host: host, port: 0, sessionPath: sessionPath, allowFallbackPort: false)
                 return
             }
-            onStateChange(.failed("无法启动局域网服务：\(error.localizedDescription)"))
+            onStateChange(.failed(Self.portMessage(port: port, error: error)))
             return
         }
 
@@ -169,13 +196,14 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
             switch state {
             case .ready:
                 let actualPort = newListener.port?.rawValue ?? port
+                self.authority = "\(host):\(actualPort)"
                 self.onStateChange(.running(port: actualPort, urlString: "http://\(host):\(actualPort)\(sessionPath)/"))
             case .failed(let error):
                 newListener.cancel()
                 if allowFallbackPort && port != 0 {
                     self.startListener(host: host, port: 0, sessionPath: sessionPath, allowFallbackPort: false)
                 } else {
-                    self.onStateChange(.failed("局域网服务启动失败：\(error.localizedDescription)"))
+                    self.onStateChange(.failed(Self.portMessage(port: port, error: error)))
                 }
             case .cancelled:
                 break
@@ -201,6 +229,7 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
         let session = ConnectionSession(
             connection: connection,
             configuration: configuration,
+            authority: authority,
             queue: queue,
             sessionPath: sessionPath,
             uploadHandler: uploadHandler,
@@ -229,13 +258,16 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
         return result
     }
 
-    static func localWiFiIPv4Address() -> String? {
+    /// Active IPv4 addresses, preferring Wi-Fi (`en0`) and primary `en*` interfaces.
+    static func localWiFiIPv4Addresses() -> [String] {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
 
-        var preferred: String?
-        var fallback: String?
+        var preferred: [String] = []
+        var primary: [String] = []
+        var others: [String] = []
+        var seen = Set<String>()
         var pointer: UnsafeMutablePointer<ifaddrs>? = first
         while let current = pointer {
             defer { pointer = current.pointee.ifa_next }
@@ -246,27 +278,21 @@ final class LocalWiFiTransferServer: @unchecked Sendable {
                 continue
             }
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            let result = getnameinfo(
-                addr,
-                socklen_t(addr.pointee.sa_len),
-                &hostname,
-                socklen_t(hostname.count),
-                nil,
-                0,
-                NI_NUMERICHOST
-            )
+            let result = getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname,
+                socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
             guard result == 0 else { continue }
             let ip = String(cString: hostname)
-            guard !ip.hasPrefix("169.254.") else { continue }
+            guard !ip.hasPrefix("169.254."), !ip.hasPrefix("127."), seen.insert(ip).inserted else { continue }
             let name = String(cString: current.pointee.ifa_name)
-            if name == "en0" {
-                preferred = ip
-                break
-            } else if name.hasPrefix("en") && fallback == nil {
-                fallback = ip
-            }
+            if name == "en0" { preferred.append(ip) }
+            else if name.hasPrefix("en") { primary.append(ip) }
+            else { others.append(ip) }
         }
-        return preferred ?? fallback
+        return preferred + primary + others
+    }
+
+    static func localWiFiIPv4Address() -> String? {
+        localWiFiIPv4Addresses().first
     }
 
     /// Extracts the first file part from a disk-backed `multipart/form-data` payload without loading the entire file into RAM.
@@ -388,6 +414,8 @@ private final class ConnectionSession: @unchecked Sendable {
     private let configuration: LocalWiFiTransferServer.Configuration
     private let queue: DispatchQueue
     private let sessionPath: String
+    private let authority: String
+    private var jsonBody = Data()
     private let stagingRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("mtsk-wifi-transfer-\(UUID().uuidString)", isDirectory: true)
     private let uploadHandler: LocalWiFiTransferServer.UploadHandler
@@ -401,7 +429,7 @@ private final class ConnectionSession: @unchecked Sendable {
     private var bodyBytesReceived = 0
     private var finished = false
     private var closed = false
-    private var uploadTask: Task<Void, Never>?
+    private var requestTask: Task<Void, Never>?
     private let idleTimer: DispatchSourceTimer
 
     private struct RequestHead {
@@ -415,6 +443,7 @@ private final class ConnectionSession: @unchecked Sendable {
     init(
         connection: NWConnection,
         configuration: LocalWiFiTransferServer.Configuration,
+        authority: String,
         queue: DispatchQueue,
         sessionPath: String,
         uploadHandler: @escaping LocalWiFiTransferServer.UploadHandler,
@@ -425,6 +454,7 @@ private final class ConnectionSession: @unchecked Sendable {
         self.configuration = configuration
         self.queue = queue
         self.sessionPath = sessionPath
+        self.authority = authority
         self.idleTimer = DispatchSource.makeTimerSource(queue: queue)
         self.uploadHandler = uploadHandler
         self.onEvent = onEvent
@@ -461,7 +491,7 @@ private final class ConnectionSession: @unchecked Sendable {
             }
             if !self.finished {
                 if isComplete {
-                    if let head = self.parsedRequest, self.bodyBytesReceived >= head.contentLength {
+                    if self.configuration.reading == nil, let head = self.parsedRequest, self.bodyBytesReceived >= head.contentLength {
                         self.dispatchCompletedRequest(head)
                     } else {
                         self.cleanupAndClose()
@@ -490,6 +520,15 @@ private final class ConnectionSession: @unchecked Sendable {
 
             guard var head = parseHead(headData) else {
                 sendJSON(status: 400, payload: ["ok": false, "error": "无法解析 HTTP 请求。"])
+                return
+            }
+            if let reading = configuration.reading {
+                if let error = LANHTTP.validate(method: head.method, path: head.path, headers: head.headers, authority: authority) {
+                    sendReading(error)
+                    return
+                }
+                parsedRequest = head
+                receiveReading(leftover, head: head, reading: reading)
                 return
             }
             guard head.path == sessionPath || head.path.hasPrefix(sessionPath + "/") else {
@@ -550,8 +589,37 @@ private final class ConnectionSession: @unchecked Sendable {
                 appendBodyBytes(leftover, head: head)
             }
         } else if let head = parsedRequest {
-            appendBodyBytes(chunk, head: head)
+            if let reading = configuration.reading {
+                receiveReading(chunk, head: head, reading: reading)
+            } else {
+                appendBodyBytes(chunk, head: head)
+            }
         }
+    }
+
+    private func receiveReading(_ data: Data, head: RequestHead, reading: LANHTTP) {
+        if head.method == "POST" {
+            guard jsonBody.count + data.count <= head.contentLength else {
+                sendReading(.problem(400, "请求长度不符。"))
+                return
+            }
+            jsonBody.append(data)
+            guard jsonBody.count == head.contentLength else { return }
+        }
+        finished = true
+        let request = LANHTTP.Request(route: head.path, body: jsonBody, userAgent: head.headers["user-agent"] ?? "")
+        requestTask = Task { [weak self, queue] in
+            let reply = await reading.handle(request)
+            guard !Task.isCancelled else { return }
+            queue.async { [weak self] in self?.sendReading(reply) }
+        }
+    }
+
+    private func sendReading(_ reply: LANHTTP.Response) {
+        guard !closed else { return }
+        let reason = HTTPURLResponse.localizedString(forStatusCode: reply.status)
+        sendRaw(status: reply.status, statusText: reason.unicodeScalars.allSatisfy(\.isASCII) ? reason : "Response",
+                contentType: reply.mime, body: reply.body)
     }
 
     private func appendBodyBytes(_ data: Data, head: RequestHead) {
@@ -614,7 +682,7 @@ private final class ConnectionSession: @unchecked Sendable {
         let uploadHandler = self.uploadHandler
         idleTimer.cancel()
 
-        uploadTask = Task.detached(priority: .userInitiated) { [weak self] in
+        requestTask = Task.detached(priority: .userInitiated) { [weak self] in
             defer { try? FileManager.default.removeItem(at: stagingRoot) }
             var displayFileName = "未命名文件"
             do {
@@ -708,6 +776,7 @@ private final class ConnectionSession: @unchecked Sendable {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if configuration.reading != nil, headers[key] != nil { return nil }
             headers[key] = val
         }
         let contentLength = Int(headers["content-length"] ?? "0") ?? 0
@@ -736,6 +805,7 @@ private final class ConnectionSession: @unchecked Sendable {
             "HTTP/1.1 \(status) \(statusText)\r\n" +
             "Content-Type: \(contentType)\r\n" +
             "Content-Length: \(body.count)\r\n" +
+            (configuration.reading != nil ? LANHTTP.securityHeaders : "") +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n"
         var response = Data(header.utf8)
@@ -752,9 +822,9 @@ private final class ConnectionSession: @unchecked Sendable {
         idleTimer.cancel()
         try? bodyFileHandle?.close()
         bodyFileHandle = nil
-        if let uploadTask {
+        if let requestTask {
             // The import owns its files until it has finished reading or copying them.
-            uploadTask.cancel()
+            requestTask.cancel()
         } else {
             try? FileManager.default.removeItem(at: stagingRoot)
         }

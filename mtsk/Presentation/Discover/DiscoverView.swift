@@ -172,8 +172,11 @@ struct DiscoverView: View {
                 ) {
                     if placesActionsInlineInCollections {
                         DiscoverCollectionTrailingActions {
-                            discoverSettingsTrigger {
-                                DiscoverDengxiaSettingsLabel()
+                            // 新界面吸附时齿轮已在滚动顶栏的书源名同一行，这里不再重复。
+                            if !embedsInDockHeader {
+                                discoverSettingsTrigger {
+                                    DiscoverDengxiaSettingsLabel()
+                                }
                             }
                         } controls: {
                             discoverControlsTrigger { _, activeSummary in
@@ -197,7 +200,7 @@ struct DiscoverView: View {
     }
 
     private var canBrowseCollections: Bool {
-        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty
+        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty || !viewModel.dataEntries.isEmpty
     }
 
     private var resolvedDiscoverDisplayMode: DiscoverDisplayMode {
@@ -223,7 +226,9 @@ struct DiscoverView: View {
     }
 
     private var placesSettingsInlineWithTabs: Bool {
-        !appearance.keepsActionsInSourceRow
+        // 新界面吸附时齿轮已移到滚动顶栏的书源名同一行，频道栏不再重复显示。
+        !embedsInDockHeader
+            && !appearance.keepsActionsInSourceRow
             && !(prefersCurated && canBrowseCollections)
             && viewModel.exploreControls.isEmpty
             && !resolveTopTabs().isEmpty
@@ -235,7 +240,8 @@ struct DiscoverView: View {
             && canBrowseCollections
             && DiscoverCollectionsLayout.hasMultipleTabs(
                 categoryEntries: viewModel.categoryEntries,
-                rankingEntries: viewModel.rankingEntries
+                rankingEntries: viewModel.rankingEntries,
+                dataEntries: viewModel.dataEntries
             )
     }
 
@@ -259,8 +265,8 @@ struct DiscoverView: View {
         .padding(.bottom, AppSpacing.large)
     }
 
-    /// 新界面（悬浮导航栏）里，顶栏已经放了「换书源胶囊 + 登录按钮」，
-    /// 灯下的书源行再画一遍就是重复入口，这里只保留设置与筛选。
+    /// 新界面（悬浮导航栏）里，顶栏已经把「书源名 + 登录 + 书源设置（齿轮）」放在同一行，
+    /// 灯下的书源行再画一遍就是重复入口，这里只保留筛选。
     private var embedsInDockHeader: Bool { scrollHeader != nil }
 
     @ViewBuilder
@@ -268,13 +274,12 @@ struct DiscoverView: View {
         switch appearance {
         case .dengxia:
             if embedsInDockHeader {
-                DiscoverDengxiaTrailingActions {
-                    discoverSettingsTrigger {
-                        DiscoverDengxiaSettingsLabel()
-                    }
-                } controls: {
-                    discoverControlsTrigger { _, activeSummary in
-                        DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
+                // 书源名、登录与设置都在滚动顶栏同一行；这里只保留筛选入口。
+                if !viewModel.exploreControls.isEmpty {
+                    DiscoverDengxiaTrailingActions {
+                        discoverControlsTrigger { _, activeSummary in
+                            DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
+                        }
                     }
                 }
             } else {
@@ -310,8 +315,11 @@ struct DiscoverView: View {
                         DiscoverStandardControlsLabel(summary: summary)
                     }
                 } settings: {
-                    discoverSettingsTrigger {
-                        DiscoverStandardSettingsLabel()
+                    // 新界面里齿轮已经在书源名同一行的最右侧，这里只留筛选。
+                    if !embedsInDockHeader {
+                        discoverSettingsTrigger {
+                            DiscoverStandardSettingsLabel()
+                        }
                     }
                 }
             }
@@ -366,19 +374,14 @@ struct DiscoverView: View {
 
     @ViewBuilder
     private func discoverSettingsTrigger<Label: View>(
-        @ViewBuilder label: () -> Label
+        @ViewBuilder label: @escaping () -> Label
     ) -> some View {
-        if let source = viewModel.selectedSource {
-            Button {
-                viewModel.beginSettingsRoundTrip(for: source)
-                onOpenSourceSettings(source.alias)
-            } label: {
-                label()
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("书源设置")
-            .accessibilityIdentifier("discover.source.settings")
-        }
+        DiscoverSourceSettingsButton(
+            source: viewModel.selectedSource,
+            viewModel: viewModel,
+            onOpenSettings: onOpenSourceSettings,
+            label: label
+        )
     }
 
     /// 当前已选条件的简短摘要，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值时为 nil。
@@ -900,6 +903,29 @@ struct DiscoverView: View {
         activeLoadTask?.cancel()
         activeLoadTask = Task {
             await operation()
+        }
+    }
+}
+
+/// 发现页的书源设置（齿轮）入口：发现页书源行与悬浮顶栏（底部导航栏开启时）的书源行共用，
+/// 统一点击动作（记录设置往返基线 → 打开书源详情 / 设置）与无障碍标识；没有已选书源时不显示。
+struct DiscoverSourceSettingsButton<Label: View>: View {
+    let source: StoredSource?
+    @ObservedObject var viewModel: DiscoverViewModel
+    let onOpenSettings: (String) -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        if let source {
+            Button {
+                viewModel.beginSettingsRoundTrip(for: source)
+                onOpenSettings(source.alias)
+            } label: {
+                label()
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("书源设置")
+            .accessibilityIdentifier("discover.source.settings")
         }
     }
 }

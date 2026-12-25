@@ -66,7 +66,8 @@ enum BookSourceImportComparator {
               (lhs.coverDecodeJs ?? "") == (rhs.coverDecodeJs ?? ""),
               (lhs.bookSourceComment ?? "") == (rhs.bookSourceComment ?? ""),
               (lhs.exploreUrl ?? "") == (rhs.exploreUrl ?? ""),
-              (lhs.searchUrl ?? "") == (rhs.searchUrl ?? "")
+              (lhs.searchUrl ?? "") == (rhs.searchUrl ?? ""),
+              (lhs.discoverData ?? []) == (rhs.discoverData ?? [])
         else {
             return false
         }

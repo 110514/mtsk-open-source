@@ -47,19 +47,19 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             // 底栏单独出现时首页仍可能是空白页。验证可交互的顶栏、书架及夹具书籍。
             let shelf = app.scrollViews["bookshelf.scroll"].firstMatch
             XCTAssertTrue(shelf.waitForExistence(timeout: 10))
-            let menu = app.buttons["root.drawer.button"].firstMatch
-            XCTAssertTrue(menu.waitForExistence(timeout: 10))
-            XCTAssertTrue(menu.isHittable, "书架菜单不可点击")
+            let importButton = app.buttons["root.siteManager.button"].firstMatch
+            XCTAssertTrue(importButton.waitForExistence(timeout: 10))
+            XCTAssertTrue(importButton.isHittable, "书架顶栏导入按钮不可点击")
             let book = shelf.descendants(matching: .any)
                 .matching(NSPredicate(format: "identifier BEGINSWITH 'bookshelf.local.'")).firstMatch
             XCTAssertTrue(book.waitForExistence(timeout: 15), "首屏没有显示本地测试书")
-            menu.tap()
-            XCTAssertTrue(app.buttons["drawer.editMenu.button"].firstMatch.waitForExistence(timeout: 5))
+            importButton.tap()
+            XCTAssertTrue(app.buttons["导入书籍或书源"].firstMatch.waitForExistence(timeout: 5))
             return
         }
 
         // 系统本身不支持 Dock（iOS < 26）时，才回退到旧首页控件判断根界面已渲染。
-        let rootAppeared = app.descendants(matching: .any)["root.drawer.button"].firstMatch.waitForExistence(timeout: 25)
+        let rootAppeared = app.descendants(matching: .any)["root.siteManager.button"].firstMatch.waitForExistence(timeout: 25)
             || app.descendants(matching: .any)["home.mode.picker"].firstMatch.waitForExistence(timeout: 10)
 
         XCTAssertTrue(
@@ -117,7 +117,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         XCTAssertTrue(discoverPage.waitForExistence(timeout: 8))
         XCTAssertTrue(discover.isSelected, "搜索返回应保留原标签")
         shelf.tap()
-        XCTAssertTrue(app.buttons["root.drawer.button"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["root.siteManager.button"].firstMatch.waitForExistence(timeout: 8))
     }
 
     @MainActor
@@ -143,12 +143,12 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         XCTAssertTrue(shelf.isSelected)
         add.tap()
         XCTAssertTrue(app.buttons["导入书籍或书源"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["WiFi 传书与字体"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["局域网阅读"].firstMatch.exists)
         // 点菜单外部关闭，检查没有切到空的动作页，也没有自动触发导入。
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
-        let menu = app.buttons["root.drawer.button"].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 5))
-        XCTAssertTrue(menu.isHittable)
+        let importButton = app.buttons["root.siteManager.button"].firstMatch
+        XCTAssertTrue(importButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(importButton.isHittable)
         XCTAssertTrue(shelf.isSelected)
     }
 

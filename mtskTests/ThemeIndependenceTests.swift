@@ -204,6 +204,14 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertTrue(DiscoverCollectionsLayout.hasMultipleTabs(categoryEntries: singleCategoryOnly, rankingEntries: []))
         XCTAssertTrue(DiscoverCollectionsLayout.hasMultipleTabs(categoryEntries: [categoryEntry], rankingEntries: [rankingEntry]))
         XCTAssertTrue(DiscoverCollectionsLayout.hasMultipleTabs(categoryEntries: [rankingEntry], rankingEntries: []))
+        let dataEntry = DiscoverFilterEntry(
+            id: "data.1", label: "喜欢数", actionKey: "data.likes", filterKey: nil, filterValue: nil,
+            group: .data, metricKey: "likes"
+        )
+        XCTAssertTrue(DiscoverCollectionsLayout.hasMultipleTabs(
+            categoryEntries: [categoryEntry], rankingEntries: [rankingEntry], dataEntries: [dataEntry]
+        ))
+        XCTAssertTrue(DiscoverCollectionsLayout.hasMultipleTabs(categoryEntries: [], rankingEntries: [], dataEntries: [dataEntry]))
     }
 
     func testLegacyDiscoverPrefersCuratedMigratesToTriState() throws {
