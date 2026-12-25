@@ -15,12 +15,16 @@ struct PremiumEntrySection: View {
             NavigationLink {
                 PremiumPaywallView(store: store)
             } label: {
-                HStack {
+                HStack(spacing: 8) {
                     Label("红笺墨语 Pro", systemImage: "crown")
                         .foregroundStyle(.primary)
-                    Spacer()
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
                     Text(statusText)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
             .accessibilityIdentifier("settings.premium")

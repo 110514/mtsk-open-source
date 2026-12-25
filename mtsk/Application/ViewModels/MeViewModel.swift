@@ -689,7 +689,7 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
 
 /// 设置页二级页面（iOS 16.x 根栈 path 驱动时经根路由值注册推入；混用隐藏 NavigationLink 会布局环 / 卡死）。
 enum MeExtraRoute: String, Hashable, Codable, Sendable {
-    case themeManager, appIconSettings, ttsConfig, readerInteraction, voicePackManager, configTransfer
+    case themeManager, appIconSettings, homeDockSettings, bookshelfBatchExport, ttsConfig, readerInteraction, voicePackManager, configTransfer
 }
 
 /// 「缓存管理」里两块图片缓存的统计与清理（漫画页图、正文 imageDecode 结果）。
