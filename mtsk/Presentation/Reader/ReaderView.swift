@@ -268,6 +268,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
+    @State private var scrollEdgeLoad: (id: UUID, targetIndex: Int, task: Task<Void, Never>)?
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @State private var sourceSwitchTask: Task<Void, Never>?
@@ -638,7 +639,7 @@ private struct ReaderScreen: View {
             AnyView(readerBody)
                 .zIndex(0)
                 .overlay(alignment: .top) {
-                    if catalogJumpTitle == nil && viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                    if catalogJumpTitle == nil && (viewModel.isLoading || scrollEdgeLoad != nil) && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
                         readerInlineLoadingOverlay
                     }
                 }
@@ -1028,6 +1029,8 @@ private struct ReaderScreen: View {
             readingSession.end()
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             toastTask?.cancel()
             toastTask = nil
             cancelCatalogJump()
@@ -1063,6 +1066,8 @@ private struct ReaderScreen: View {
             isSuspended: typographyEditorSession != nil
         )
         .readerOnChange(of: viewModel.bookID) { newBookID in
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             clearChapterCacheBatch()
             let oldBookID = readAloudTrackedBookID ?? ""
             readerPreferences.inheritDialogueHighlight(from: oldBookID, to: newBookID)
@@ -1090,6 +1095,8 @@ private struct ReaderScreen: View {
             currentPageLocation = .initial
             visibleChapterContext = nil
             pendingEdgeRecenter = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             lastVisiblePageSelectionKey = ""
             if currentBookmarkPageRangeSnapshot.chapterURL != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
                 currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
@@ -4452,7 +4459,10 @@ private struct ReaderScreen: View {
     }
 
     private func maybeAcceleratePrefetch(for pageIndex: Int) {
-        if totalPages > 1, pageIndex >= max(totalPages - 2, 0) {
+        if readerPreferences.turnPageType == 3, pageIndex <= 1 {
+            viewModel.ensurePreviousChapterVisible(before: visibleChapterIndex)
+        }
+        if (totalPages > 1 || readerPreferences.turnPageType == 3), pageIndex >= max(totalPages - 2, 0) {
             viewModel.ensureNextChapterVisible(after: visibleChapterIndex)
         }
         if totalPages > 1, pageIndex >= max(totalPages - 3, 0) {
@@ -6097,6 +6107,29 @@ private struct ReaderScreen: View {
         guard let target = previous ? readableChapterIndex(before: source) : readableChapterIndex(after: source) else {
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
+            return
+        }
+        if readerPreferences.turnPageType == 3, request == nil, abs(target - source) == 1 {
+            if viewModel.hasWindowContent(at: target) {
+                Task {
+                    _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+                }
+                return
+            }
+            if scrollEdgeLoad?.targetIndex == target {
+                return
+            }
+            scrollEdgeLoad?.task.cancel()
+            let loadID = UUID()
+            let task = Task { @MainActor in
+                defer {
+                    if scrollEdgeLoad?.id == loadID {
+                        scrollEdgeLoad = nil
+                    }
+                }
+                _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+            }
+            scrollEdgeLoad = (id: loadID, targetIndex: target, task: task)
             return
         }
         request?.target = target

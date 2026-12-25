@@ -27,6 +27,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var selectedRange: NSRange? {
         didSet {
+            guard oldValue != selectedRange else { return }
             updateSelectionRects()
             setNeedsDisplay()
         }
@@ -34,6 +35,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var speakingRange: NSRange? {
         didSet {
+            guard oldValue != speakingRange else { return }
             updateSpeakingRects()
             setNeedsDisplay()
         }
@@ -72,12 +74,75 @@ public final class MTSKTextReadTV: UIView {
     private var lastMediaBounds = CGRect.zero
     private lazy var accessibleText = UIAccessibilityElement(accessibilityContainer: self)
 
+    private final class CachedTextFrame: NSObject {
+        weak var source: NSAttributedString?
+        let frame: CTFrame
+        let laidOutLines: MTSKLaidOutLines
+        let drawsLinesIndividually: Bool
+
+        init(source: NSAttributedString, frame: CTFrame, laidOutLines: MTSKLaidOutLines, drawsLinesIndividually: Bool) {
+            self.source = source
+            self.frame = frame
+            self.laidOutLines = laidOutLines
+            self.drawsLinesIndividually = drawsLinesIndividually
+        }
+    }
+
+    private static let frameCache: NSCache<NSString, CachedTextFrame> = {
+        let cache = NSCache<NSString, CachedTextFrame>()
+        cache.countLimit = 24
+        return cache
+    }()
+
+    private static func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
+        "\(Int(bitPattern: Unmanaged.passUnretained(attributedString).toOpaque()))|\(Int((size.width * 2).rounded()))|\(Int((size.height * 2).rounded()))" as NSString
+    }
+
+    static func isFrameCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+        let key = cacheKey(for: attributedString, size: size)
+        return frameCache.object(forKey: key)?.source === attributedString
+    }
+
+    static func prewarmFrame(for attributedString: NSAttributedString, size: CGSize) {
+        guard size.width > 1, size.height > 1, attributedString.length > 0 else { return }
+        let key = cacheKey(for: attributedString, size: size)
+        if let cached = frameCache.object(forKey: key), cached.source === attributedString {
+            return
+        }
+        frameCache.setObject(buildCachedFrame(for: attributedString, size: size), forKey: key)
+    }
+
+    private static func buildCachedFrame(for attributedString: NSAttributedString, size: CGSize) -> CachedTextFrame {
+        let layout = MTSKHyphenatedLayout(attributedString)
+        let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
+        let frameBounds = CGRect(origin: .zero, size: size)
+        let path = CGPath(rect: frameBounds, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, layout.text.length), path, nil)
+
+        var lines = CTFrameGetLines(frame) as! [CTLine]
+        var origins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
+        var drawsLinesIndividually = false
+        if let justified = MTSKCJKTypesetter.justifiedContinuationLine(
+            lines: lines, origins: origins, attributedString: layout.text, frameWidth: size.width, offsets: layout.offsets) {
+            lines[lines.count - 1] = justified
+            drawsLinesIndividually = true
+        }
+        if layout.text.attribute(MTSKCJKTypesetter.verticalJustifyAttribute, at: 0, effectiveRange: nil) != nil {
+            let adjusted = MTSKCJKTypesetter.verticallyJustifiedOrigins(
+                lines: lines, origins: origins, string: layout.text.string as NSString, frameMinY: 0, offsets: layout.offsets)
+            if adjusted != origins { drawsLinesIndividually = true }
+            origins = adjusted
+        }
+        let laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: layout.offsets)
+        return CachedTextFrame(source: attributedString, frame: frame, laidOutLines: laidOutLines, drawsLinesIndividually: drawsLinesIndividually)
+    }
+
     private(set) var frameRef: CTFrame?
     /// 实际绘制用的行与行原点（CoreText 坐标）。页底对齐、续段末行两端对齐时与 frame 自带的不同，
     /// 命中、选区与朗读高亮必须统一读这里。
     private(set) var laidOutLines: MTSKLaidOutLines?
     private var drawsLinesIndividually = false
-    private var framesetterRef: CTFramesetter?
     private var lastFrameString: NSAttributedString?
     private var lastFrameBounds = CGRect.null
     private var selectedRects: [CGRect] = []
@@ -100,24 +165,27 @@ public final class MTSKTextReadTV: UIView {
         backgroundColor = .clear
         isOpaque = false
         contentMode = .redraw
+        layer.drawsAsynchronously = true
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        updateFrameRef()
-        updateAnnotationRects()
-        updateSelectionRects()
-        updateSpeakingRects()
-        setNeedsDisplay()
+        if updateFrameRef() {
+            updateAnnotationRects()
+            updateSelectionRects()
+            updateSpeakingRects()
+            setNeedsDisplay()
+        }
     }
 
-    public func updateFrameRef() {
+    @discardableResult
+    public func updateFrameRef() -> Bool {
         guard bounds.width > 1, bounds.height > 1,
               let attributedString, attributedString.length > 0 else {
+            let hadFrame = (frameRef != nil || lastFrameString != nil)
             lastFrameString = nil
             lastFrameBounds = .null
             frameRef = nil
-            framesetterRef = nil
             laidOutLines = nil
             drawsLinesIndividually = false
             stopInlineMedia()
@@ -125,42 +193,28 @@ public final class MTSKTextReadTV: UIView {
             mediaViewsByKey.removeAll()
             lastMediaString = nil
             updateAccessibilityElements()
-            return
+            return hadFrame
         }
 
-        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return }
+        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return false }
         lastFrameString = attributedString
         lastFrameBounds = bounds
         let id = ReaderPerformance.begin("TextFrameBuild")
         defer { ReaderPerformance.end("TextFrameBuild", id: id) }
-        let layout = MTSKHyphenatedLayout(attributedString)
-        let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
-        self.framesetterRef = framesetter
 
-        let path = CGPath(rect: bounds, transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, layout.text.length), path, nil)
-        self.frameRef = frame
-        updateLaidOutLines(in: frame, attributedString: layout.text, offsets: layout.offsets)
-        updateInlineMedia(in: frame, attributedString: attributedString)
-    }
-
-    private func updateLaidOutLines(in frame: CTFrame, attributedString: NSAttributedString, offsets: MTSKHyphenationOffsets) {
-        var lines = CTFrameGetLines(frame) as! [CTLine]
-        var origins = [CGPoint](repeating: .zero, count: lines.count)
-        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
-        drawsLinesIndividually = false
-        if let justified = MTSKCJKTypesetter.justifiedContinuationLine(
-            lines: lines, origins: origins, attributedString: attributedString, frameWidth: bounds.width, offsets: offsets) {
-            lines[lines.count - 1] = justified
-            drawsLinesIndividually = true
+        let key = Self.cacheKey(for: attributedString, size: bounds.size)
+        let resolved: CachedTextFrame
+        if let cached = Self.frameCache.object(forKey: key), cached.source === attributedString {
+            resolved = cached
+        } else {
+            resolved = Self.buildCachedFrame(for: attributedString, size: bounds.size)
+            Self.frameCache.setObject(resolved, forKey: key)
         }
-        if attributedString.attribute(MTSKCJKTypesetter.verticalJustifyAttribute, at: 0, effectiveRange: nil) != nil {
-            let adjusted = MTSKCJKTypesetter.verticallyJustifiedOrigins(
-                lines: lines, origins: origins, string: attributedString.string as NSString, frameMinY: 0, offsets: offsets)
-            if adjusted != origins { drawsLinesIndividually = true }
-            origins = adjusted
-        }
-        laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: offsets)
+        self.frameRef = resolved.frame
+        self.laidOutLines = resolved.laidOutLines
+        self.drawsLinesIndividually = resolved.drawsLinesIndividually
+        updateInlineMedia(in: resolved.frame, attributedString: attributedString)
+        return true
     }
 
     /// A line anchor survives width/font changes without estimating character
