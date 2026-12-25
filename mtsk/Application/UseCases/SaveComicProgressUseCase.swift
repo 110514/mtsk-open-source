@@ -83,8 +83,11 @@ struct SaveComicProgressUseCase {
         // 协同跳过时两表都未改动，广播只会让书架做一次无意义刷新；
         // 阅读滚动期间的后台自动落盘可关闭通知（与文字阅读器一致），待退出阅读时统一通知一次书架。
         if applied && notifyBookshelf {
+            let event: BookshelfChangeEvent = (addToBookshelf || autoAddOnRead())
+                ? .bookUpserted(bookID: updatedLocator.bookID)
+                : .progressUpdated(bookID: updatedLocator.bookID)
             await MainActor.run {
-                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                BookshelfChangeEvent.post(event)
             }
         }
     }

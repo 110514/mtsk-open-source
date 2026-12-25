@@ -249,8 +249,8 @@ struct ComicReaderBootstrapView: View {
                         if let pendingAutosave {
                             let ok = await pendingAutosave.flush()
                             await MainActor.run {
-                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一刷新一次。
-                                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一通知一次。
+                                BookshelfChangeEvent.post(.progressUpdated(bookID: exitBookID))
                                 if !ok {
                                     container.logger.log(
                                         "[ComicAutosave] Flush failed on exit for book=\(exitBookID)",
@@ -269,7 +269,9 @@ struct ComicReaderBootstrapView: View {
                     // 退后台立即落盘：防抖 1.5 s 未到点时 App 可能被系统清掉，最后几页进度会丢。
                     // 小说阅读器在同一时机落盘；已冻结/已换代的 session 不写。
                     guard !isSessionFrozen, let pendingAutosave = autosave else { return }
-                    Task { _ = await pendingAutosave.flush() }
+                    AppBackgroundTaskLease.run(name: "mtsk.comic.flush") {
+                        _ = await pendingAutosave.flush()
+                    }
                 }
             } else if let loadFailure {
                 AppPageStateView(

@@ -502,7 +502,7 @@ final class ChapterListViewModel: ObservableObject {
         progress = commitResult.targetProgress
         isPersistedBookshelfEntry = commitResult.didReplaceBookshelfEntry
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         didAttemptProgressHydration = true
         availableSources.removeAll { $0.sourceID == sourceID }

@@ -17,17 +17,130 @@ extension SQLiteSourceRepository {
         return try await fetchSource(alias: alias)?.normalized.sourceType
     }
 
+    func fetchSourceCount() async throws -> Int {
+        let rows = try await database.query("SELECT COUNT(*) AS total FROM sources;")
+        return Int(rows.first?.integer("total") ?? 0)
+    }
+
+    func fetchSourceTypes(aliases: Set<String>) async throws -> [String: String] {
+        let unique = Array(Set(aliases.filter { !$0.isEmpty }))
+        guard !unique.isEmpty else { return [:] }
+        // 4 个 IN 子句共享 SQLite 999 参数上限，每批 225（4 * 225 = 900）。
+        let batchSize = 225
+        struct CandidateRow {
+            let id: String
+            let alias: String
+            let bookSourceURL: String
+            let sourceURL: String
+            let listMetadata: String
+        }
+        var byAlias: [String: CandidateRow] = [:]
+        var byID: [String: CandidateRow] = [:]
+        var byBookSourceURL: [String: CandidateRow] = [:]
+        var bySourceURL: [String: CandidateRow] = [:]
+        for start in stride(from: 0, to: unique.count, by: batchSize) {
+            let batch = Array(unique[start..<min(start + batchSize, unique.count)])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            let valueBindings = batch.map(SQLiteValue.text)
+            let bindings = valueBindings + valueBindings + valueBindings + valueBindings
+            let rows = try await database.query(
+                """
+                SELECT id, alias, book_source_url, source_url, list_metadata FROM sources
+                WHERE alias IN (\(placeholders))
+                   OR id IN (\(placeholders))
+                   OR book_source_url IN (\(placeholders))
+                   OR source_url IN (\(placeholders))
+                ORDER BY custom_order ASC, weight ASC;
+                """,
+                bindings: bindings
+            )
+            for row in rows {
+                let candidate = CandidateRow(
+                    id: row.string("id"),
+                    alias: row.string("alias"),
+                    bookSourceURL: row.string("book_source_url"),
+                    sourceURL: row.string("source_url"),
+                    listMetadata: row.string("list_metadata")
+                )
+                if !candidate.alias.isEmpty, byAlias[candidate.alias] == nil { byAlias[candidate.alias] = candidate }
+                if !candidate.id.isEmpty, byID[candidate.id] == nil { byID[candidate.id] = candidate }
+                if !candidate.bookSourceURL.isEmpty, byBookSourceURL[candidate.bookSourceURL] == nil {
+                    byBookSourceURL[candidate.bookSourceURL] = candidate
+                }
+                if !candidate.sourceURL.isEmpty, bySourceURL[candidate.sourceURL] == nil {
+                    bySourceURL[candidate.sourceURL] = candidate
+                }
+            }
+        }
+        let decoder = JSONDecoder()
+        var resolved: [String: String] = [:]
+        var legacyFallbackAliases: [String] = []
+        for alias in unique {
+            guard let matched = byAlias[alias] ?? byID[alias] ?? byBookSourceURL[alias] ?? bySourceURL[alias] else {
+                continue
+            }
+            if let metadata = try? decoder.decode(SourceSummary.Metadata.self, from: Data(matched.listMetadata.utf8)) {
+                resolved[alias] = metadata.sourceType
+            } else {
+                legacyFallbackAliases.append(alias)
+            }
+        }
+        for alias in legacyFallbackAliases {
+            if let type = try await fetchSource(alias: alias)?.normalized.sourceType {
+                resolved[alias] = type
+            }
+        }
+        return resolved
+    }
+
     func setMetadataBackfillHook(_ hook: (@Sendable () async -> Void)?) { metadataBackfillHook = hook }
 
     /// Only list columns are read after the one-time, bounded legacy backfill.
-    /// This is deliberately invoked by list consumers, never by cold startup.
+    /// Results are cached per `sourceGeneration` and in-flight calls coalesce.
     func fetchSummaries() async throws -> [SourceSummary] {
+        if let cachedSummaries, cachedSummaries.generation == sourceGeneration {
+            return cachedSummaries.summaries
+        }
         try await backfillListMetadataIfNeeded()
-        let rows = try await database.query("""
-            SELECT alias, source_name, source_url, source_group, enable, weight,
-                   created_at, updated_at, list_metadata
-            FROM sources ORDER BY custom_order ASC, weight ASC;
-            """)
+        if let cachedSummaries, cachedSummaries.generation == sourceGeneration {
+            return cachedSummaries.summaries
+        }
+        let generation = sourceGeneration
+        let task: Task<[SourceSummary], Error>
+        let taskID: UUID
+        if let inFlight = inFlightFetchSummaries, inFlight.generation == generation {
+            task = inFlight.task
+            taskID = inFlight.id
+        } else {
+            taskID = UUID()
+            let database = database
+            task = Task {
+                let rows = try await database.query("""
+                    SELECT alias, source_name, source_url, source_group, enable, weight,
+                           created_at, updated_at, list_metadata
+                    FROM sources ORDER BY custom_order ASC, weight ASC;
+                    """)
+                return await Task.detached(priority: Task.currentPriority) {
+                    SQLiteSourceRepository.decodeSourceSummaries(rows)
+                }.value
+            }
+            inFlightFetchSummaries = (generation, taskID, task)
+        }
+        let summaries: [SourceSummary]
+        do {
+            summaries = try await task.value
+        } catch {
+            if inFlightFetchSummaries?.id == taskID { inFlightFetchSummaries = nil }
+            throw error
+        }
+        if inFlightFetchSummaries?.id == taskID { inFlightFetchSummaries = nil }
+        if generation == sourceGeneration {
+            cachedSummaries = (generation, summaries)
+        }
+        return summaries
+    }
+
+    private static func decodeSourceSummaries(_ rows: [[String: SQLiteValue]]) -> [SourceSummary] {
         let decoder = JSONDecoder()
         return rows.compactMap { row in
             guard let metadata = try? decoder.decode(SourceSummary.Metadata.self,
@@ -80,6 +193,7 @@ extension SQLiteSourceRepository {
             }.value
             await metadataBackfillHook?()
             diagnostics.rowDecodes += rows.count
+            invalidateExecutionIndex()
             try await database.executeTransaction(statements)
             invalidateExecutionIndex()
         }

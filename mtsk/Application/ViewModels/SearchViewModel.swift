@@ -782,17 +782,48 @@ final class SearchViewModel: ObservableObject {
     func updateBookshelfKeys(from books: [BookshelfItemViewData]) {
         var keys = Set<String>()
         for book in books {
-            let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
-            // 用户改过书名后，搜索结果里的原书名仍要能识别为“已在书架”。
-            for title in Set([book.title, book.originalTitle ?? book.title]) {
-                keys.insert(author.isEmpty || author == "未知作者" ? title : "\(title)-\(author)")
-                keys.insert(title)
-            }
-            if let url = book.detailURL, !url.isEmpty {
-                keys.insert(url)
-            }
+            Self.insertBookshelfKeys(
+                title: book.title,
+                originalTitle: book.originalTitle,
+                author: book.author,
+                detailURL: book.detailURL,
+                into: &keys
+            )
         }
         bookshelfKeys = keys
+    }
+
+    /// 从轻量书架身份投影更新匹配键集合，避免仅判断「已在书架」时执行完整书架补全。
+    func updateBookshelfKeys(from records: [BookshelfIdentityRecord]) {
+        var keys = Set<String>()
+        for record in records {
+            Self.insertBookshelfKeys(
+                title: record.title,
+                originalTitle: record.originalTitle,
+                author: record.author,
+                detailURL: ReadingDataHealth.detailURL(from: record.bookID),
+                into: &keys
+            )
+        }
+        bookshelfKeys = keys
+    }
+
+    private static func insertBookshelfKeys(
+        title: String,
+        originalTitle: String?,
+        author rawAuthor: String,
+        detailURL: String?,
+        into keys: inout Set<String>
+    ) {
+        let author = rawAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 用户改过书名后，搜索结果里的原书名仍要能识别为“已在书架”。
+        for candidateTitle in Set([title, originalTitle ?? title]) {
+            keys.insert(author.isEmpty || author == "未知作者" ? candidateTitle : "\(candidateTitle)-\(author)")
+            keys.insert(candidateTitle)
+        }
+        if let url = detailURL, !url.isEmpty {
+            keys.insert(url)
+        }
     }
 
     /// 对标安卓 SearchViewModel.isInBookShelf(book):

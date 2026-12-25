@@ -1012,8 +1012,8 @@ struct RootView: View {
         .onChangeCompat(of: drawerMenuConfigurationJSON) { _ in
             reconcileSelectedShelfWithDrawerMenu()
         }
-        // 对标安卓：书架数据变化时同步更新搜索页的 bookshelf 匹配集合
-        .onChangeCompat(of: bookshelfViewModel.books.count) { _ in
+        // 对标安卓：书架成员或书名/作者键变化时同步更新搜索页的 bookshelf 匹配集合
+        .onChangeCompat(of: bookshelfViewModel.identityRevision) { _ in
             searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
         }
         // 书源库变化（删除/导入/启用）后同步刷新发现页书源列表，
@@ -1143,12 +1143,12 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             if #available(iOS 16.1, *) { ListeningActivityController.shared.foregrounded() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
+            let event = BookshelfChangeEvent.decode(from: notification)
             container.readingWidgets?.refresh()
-            bookshelfViewModel.requestReload {
-                searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
+            bookshelfViewModel.requestChange(event) { _ in
                 container.logger.log(
-                    "bookshelfDidChange reloaded books=\(bookshelfViewModel.books.count)",
+                    "bookshelfDidChange synced event=\(event) books=\(bookshelfViewModel.books.count)",
                     category: "bookshelf"
                 )
             }
@@ -2950,8 +2950,8 @@ struct RootView: View {
                 initialQuery: author,
                 detailFactory: { makeBookDetailView($0) }
             )
-            .onReceive(bookshelfViewModel.$books) { books in
-                vm.updateBookshelfKeys(from: books)
+            .onReceive(bookshelfViewModel.$identityRevision.dropFirst()) { _ in
+                vm.updateBookshelfKeys(from: bookshelfViewModel.books)
             }
         }
     }

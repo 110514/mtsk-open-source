@@ -1597,7 +1597,7 @@ final class MeViewModel: ObservableObject {
 
     private func isLocalBackupDataEmpty() async -> Bool {
         do {
-            let sourceCount = try await sourceRepository.fetchSummaries().count
+            let sourceCount = try await sourceRepository.fetchSourceCount()
             let progressCount = try await progressRepository.count()
             return sourceCount == 0 && progressCount == 0
         } catch {
@@ -2409,7 +2409,7 @@ final class MeViewModel: ObservableObject {
         }
 
         await loadSummary()
-        if category != .sources { NotificationCenter.default.post(name: .bookshelfDidChange, object: nil) }
+        if category != .sources { BookshelfChangeEvent.post(.bulkReload) }
         let restored = category == .readingHistory
             ? String(localized: "已恢复\(category.title)：\(restoredCount) 条记录")
             : String(localized: "已恢复\(category.title)：\(restoredCount) 项")
@@ -2544,7 +2544,7 @@ final class MeViewModel: ObservableObject {
 
         await loadSummary()
         // 首页书架只在收到这个通知时重载；不发的话恢复的书要下拉或重启才出现。
-        NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+        BookshelfChangeEvent.post(.bulkReload)
 
         let hasOtherRestorableContent = !package.sources.isEmpty
             || !package.readingProgress.isEmpty

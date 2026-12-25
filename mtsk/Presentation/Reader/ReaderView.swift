@@ -1129,7 +1129,7 @@ private struct ReaderScreen: View {
             guard phase == .inactive || phase == .background else { return }
             logReaderEvent("scenePhase=\(phase.readerLogName) flushProgress+pausePrefetch page=\(currentPage + 1)/\(max(totalPages, 1))")
             viewModel.pauseAutomaticChapterWorkForBackground()
-            flushVisibleProgressInBackground(reason: "scenePhase")
+            flushVisibleProgressInBackground(reason: "scenePhase", protectInBackground: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             readingSession.pause()
@@ -4546,10 +4546,14 @@ private struct ReaderScreen: View {
         currentVisibleChapterContext.chapterTitle
     }
 
-    private func flushVisibleProgressInBackground(reason: String, notifyBookshelf: Bool = false) {
+    private func flushVisibleProgressInBackground(
+        reason: String,
+        notifyBookshelf: Bool = false,
+        protectInBackground: Bool = false
+    ) {
         let context = currentVisibleChapterContext
         logReaderEvent("\(reason) flushVisibleProgress chapterIndex=\(context.chapterIndex) page=\(currentPage + 1)/\(max(totalPages, 1))")
-        viewModel.flushProgressSaveInBackground(
+        let saveTask = viewModel.flushProgressSaveInBackground(
             chapterID: context.chapterID,
             chapterURL: context.chapterURL,
             chapterTitle: context.chapterTitle,
@@ -4558,6 +4562,13 @@ private struct ReaderScreen: View {
             update: currentProgressUpdate(),
             notifyBookshelfWhenSaved: notifyBookshelf
         )
+        #if canImport(UIKit)
+        if protectInBackground {
+            AppBackgroundTaskLease.run(name: "mtsk.reader.flush") {
+                await saveTask.value
+            }
+        }
+        #endif
     }
 
     private func recenterPageWindowIfNeeded(around chapterIndex: Int, keep pageID: ReaderPageID) {
@@ -5785,7 +5796,7 @@ private struct ReaderScreen: View {
 
     private func flushReaderProgressForLifecycle(reason: String) {
         logReaderEvent("\(reason) flushProgress page=\(currentPage + 1)/\(max(totalPages, 1))")
-        flushVisibleProgressInBackground(reason: reason)
+        flushVisibleProgressInBackground(reason: reason, protectInBackground: true)
     }
 
     /// 换源后 bookID 变了：听书进度和正在播的会话还绑在旧 bookID 上，结果底部“原进度 | 从本页听”
