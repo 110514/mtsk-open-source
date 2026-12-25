@@ -161,6 +161,8 @@ struct HomeDockConfiguration: Equatable {
     }
 
     /// 去重、补齐缺失项、强制固定项开启、限制可见数量，并把固定末尾项挪到最后。
+    /// 已显式存在的条目标记（如 `settings: false`）在此原样保留；旧版持久化默认四项的升级由
+    /// `HomeDockLegacyPreferences.migrateIfNeeded(in:)` 执行一次性版本迁移。
     private static func normalized(_ raw: [Entry]) -> [Entry] {
         var seen: Set<HomeDockItemID> = []
         var result = raw.filter { seen.insert($0.id).inserted }
@@ -204,10 +206,14 @@ enum HomeDockLegacyPreferences {
     static let autoShrinkKey = "ui.homeDock.autoShrink.v1"
 
     static let allKeys: [String] = [orderKey, displayModeKey, positionKey, autoShrinkKey]
+    /// 一次性版本迁移标记：升级旧版默认四项配置（含基线完整 6 项编码中的 `settings: false`）为新版默认五项；
+    /// 置位后即使用户在设置中主动关闭「设置」，后续启动也不会再次强制开启。
+    static let settingsDefaultMigrationKey = "ui.homeDock.migration.settingsDefault.v1"
 
     /// 旧 `HomeDockDisplayMode.iconOnly` 的原始值；其余值按「图标 + 文字」处理。
     private static let iconOnlyDisplayModeRaw = 1
     private static let defaultOrder: [HomeDockItemID] = [.shelf, .discover, .stats, .search, .importBooks]
+    private static let legacyDefaultVisibleItems: [HomeDockItemID] = [.shelf, .discover, .stats, .search]
 
     /// 旧 `HomeDockLayout.decode` 的等价实现：按旧存储顺序解码按键，去重、忽略未知值并补齐必需项。
     static func items(fromLegacyOrder raw: String) -> [HomeDockItemID] {
@@ -294,7 +300,43 @@ enum HomeDockLegacyPreferences {
         // 系统原生标签栏没有停靠位置与自动收缩开关，旧值直接清理。
         defaults.removeObject(forKey: positionKey)
         defaults.removeObject(forKey: autoShrinkKey)
+
+        // 一次性版本迁移：仅在首次升级且本地配置仍为旧版默认四项（未改顺序也未增删开关）时补齐「设置」。
+        if !defaults.bool(forKey: settingsDefaultMigrationKey) {
+            if let raw = defaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey),
+               let upgraded = upgradedLegacyDefaultConfiguration(from: raw),
+               let encoded = upgraded.encodedJSONString() {
+                defaults.set(encoded, forKey: HomeDockConfiguration.dockConfigStorageKey)
+                didMigrate = true
+            }
+            defaults.set(true, forKey: settingsDefaultMigrationKey)
+        }
         return didMigrate
+    }
+
+    /// 识别旧版默认四项配置并一次性升级为新版 `.standard`（五项，含「设置」）：
+    /// - 基线 `37c6ac7` 完整 6 项默认编码（`shelf/discover/stats/search` 开启，`importBooks/settings` 关闭）→ 升级为 `.standard`；
+    /// - 更早省略 `settings` 字段的 5 项默认编码（`importBooks` 关闭）→ 规范化写入 `.standard` 顺序；
+    /// - 满 5 项自定义、关闭了统计/搜索、调整过顺序或已开启「设置」的配置均返回 `nil` 原样保留。
+    private static func upgradedLegacyDefaultConfiguration(from raw: String) -> HomeDockConfiguration? {
+        guard let data = raw.data(using: .utf8),
+              let rawEntries = try? JSONDecoder().decode([HomeDockConfiguration.Entry].self, from: data) else {
+            return nil
+        }
+        let decoded = HomeDockConfiguration(entries: rawEntries)
+        if decoded.visibleItems(showsStats: true) == legacyDefaultVisibleItems,
+           !decoded.isEnabled(.importBooks),
+           !decoded.isEnabled(.settings) {
+            return .standard
+        }
+        let omittedSettings = !rawEntries.contains { $0.id == .settings }
+        if omittedSettings,
+           decoded.visibleItems(showsStats: true) == HomeDockConfiguration.standard.visibleItems(showsStats: true),
+           !decoded.isEnabled(.importBooks),
+           decoded != .standard {
+            return .standard
+        }
+        return nil
     }
 }
 

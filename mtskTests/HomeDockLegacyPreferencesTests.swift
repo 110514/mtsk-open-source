@@ -118,8 +118,8 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
         )
         XCTAssertFalse(HomeDockConfiguration.standard.isEnabled(.importBooks))
 
-        // 旧版 5 项自定义配置升级后不得顶掉用户已开启的「添加书籍」或「搜索」。
-        let fiveItemOldJSON = """
+        // 更早未包含 settings 字段的 5 项自定义配置：解码补齐后超上限优先裁掉新增的设置项，不得顶掉用户已开启的项。
+        let fiveItemLegacyWithoutSettingsJSON = """
         [
           {"id":"shelf","isEnabled":true},
           {"id":"discover","isEnabled":true},
@@ -128,15 +128,15 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
           {"id":"search","isEnabled":true}
         ]
         """
-        let upgradedFive = HomeDockConfiguration.decoded(from: fiveItemOldJSON)
+        let upgradedFive = HomeDockConfiguration.decoded(from: fiveItemLegacyWithoutSettingsJSON)
         XCTAssertEqual(
             upgradedFive.visibleItems(showsStats: true),
             [.shelf, .discover, .stats, .importBooks, .search]
         )
         XCTAssertFalse(upgradedFive.isEnabled(.settings))
 
-        // 旧版 4 项默认配置升级后自动补齐「设置」并保持「搜索」在末尾。
-        let fourItemOldJSON = """
+        // 更早未包含 settings 字段的 4 项配置：缺失的 settings 按新默认值自动补齐并保持搜索在末尾。
+        let fourItemLegacyWithoutSettingsJSON = """
         [
           {"id":"shelf","isEnabled":true},
           {"id":"discover","isEnabled":true},
@@ -145,7 +145,7 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
           {"id":"search","isEnabled":true}
         ]
         """
-        let upgradedFour = HomeDockConfiguration.decoded(from: fourItemOldJSON)
+        let upgradedFour = HomeDockConfiguration.decoded(from: fourItemLegacyWithoutSettingsJSON)
         XCTAssertEqual(
             upgradedFour.visibleItems(showsStats: true),
             [.shelf, .discover, .stats, .settings, .search]
@@ -159,6 +159,188 @@ final class HomeDockLegacyPreferencesTests: XCTestCase {
             [.discover, .shelf, .importBooks, .search]
         )
         XCTAssertTrue(upgradedPartial.isEnabled(.search))
+
+        // 基线 37c6ac7 完整 6 项编码中显式 settings:false 时，纯解码必须保留显式 false（供配置导入与用户关闭场景使用）。
+        let baselineSixItemDefaultJSON = """
+        [
+          {"id":"shelf","isEnabled":true},
+          {"id":"discover","isEnabled":true},
+          {"id":"stats","isEnabled":true},
+          {"id":"importBooks","isEnabled":false},
+          {"id":"settings","isEnabled":false},
+          {"id":"search","isEnabled":true}
+        ]
+        """
+        let pureDecodedBaseline = HomeDockConfiguration.decoded(from: baselineSixItemDefaultJSON)
+        XCTAssertEqual(
+            pureDecodedBaseline.visibleItems(showsStats: true),
+            [.shelf, .discover, .stats, .search]
+        )
+        XCTAssertFalse(pureDecodedBaseline.isEnabled(.settings))
+    }
+
+    func testOneTimeMigrationUpgradesBaselineSixItemDefaultWithoutReenablingUserOptOut() throws {
+        // 1. 基线 37c6ac7 真实持久化出的完整 6 项默认四项配置：首次启动一次性升级为新版默认五项（含设置）。
+        let baselineSixItemDefaultJSON = """
+        [
+          {"id":"shelf","isEnabled":true},
+          {"id":"discover","isEnabled":true},
+          {"id":"stats","isEnabled":true},
+          {"id":"importBooks","isEnabled":false},
+          {"id":"settings","isEnabled":false},
+          {"id":"search","isEnabled":true}
+        ]
+        """
+        defaults.set(baselineSixItemDefaultJSON, forKey: HomeDockConfiguration.dockConfigStorageKey)
+
+        XCTAssertTrue(HomeDockLegacyPreferences.migrateIfNeeded(in: defaults))
+        let migrated = HomeDockConfiguration.decoded(
+            from: defaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+        )
+        XCTAssertEqual(migrated, .standard)
+        XCTAssertEqual(migrated.visibleItems(showsStats: true), [.shelf, .discover, .stats, .settings, .search])
+        XCTAssertTrue(defaults.bool(forKey: HomeDockLegacyPreferences.settingsDefaultMigrationKey))
+        // 幂等：再次启动不再重复写入。
+        XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: defaults))
+
+        // 2. 升级后用户主动关闭「设置」：再次启动绝不得再强制打开。
+        var userOptedOut = migrated
+        XCTAssertTrue(userOptedOut.setEnabled(false, for: .settings))
+        let optOutJSON = try XCTUnwrap(userOptedOut.encodedJSONString())
+        defaults.set(optOutJSON, forKey: HomeDockConfiguration.dockConfigStorageKey)
+
+        XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: defaults))
+        let afterRelaunch = HomeDockConfiguration.decoded(
+            from: defaults.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+        )
+        XCTAssertFalse(afterRelaunch.isEnabled(.settings))
+        XCTAssertEqual(afterRelaunch.visibleItems(showsStats: true), [.shelf, .discover, .stats, .search])
+    }
+
+    func testOneTimeMigrationPreservesBaselineSixItemCustomChoicesAndFreshOptOut() throws {
+        func makeIsolatedDefaults() throws -> (String, UserDefaults) {
+            let name = "home-dock-migration.\(UUID().uuidString)"
+            let isolated = try XCTUnwrap(UserDefaults(suiteName: name))
+            isolated.removePersistentDomain(forName: name)
+            return (name, isolated)
+        }
+
+        // 1. 基线 6 项满 5 项自定义（开启了添加书籍）：保留满 5 项，不打开设置。
+        do {
+            let (name, isolated) = try makeIsolatedDefaults()
+            defer { isolated.removePersistentDomain(forName: name) }
+            let fiveItemBaselineJSON = """
+            [
+              {"id":"shelf","isEnabled":true},
+              {"id":"discover","isEnabled":true},
+              {"id":"stats","isEnabled":true},
+              {"id":"importBooks","isEnabled":true},
+              {"id":"settings","isEnabled":false},
+              {"id":"search","isEnabled":true}
+            ]
+            """
+            isolated.set(fiveItemBaselineJSON, forKey: HomeDockConfiguration.dockConfigStorageKey)
+            XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+            let result = HomeDockConfiguration.decoded(
+                from: isolated.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+            )
+            XCTAssertEqual(result.visibleItems(showsStats: true), [.shelf, .discover, .stats, .importBooks, .search])
+            XCTAssertFalse(result.isEnabled(.settings))
+        }
+
+        // 2. 基线 6 项自定义顺序（调整了书架/发现顺序）或关闭了统计/搜索：视为自定义选择，原样保留。
+        for (rawJSON, expected) in [
+            (
+                """
+                [
+                  {"id":"discover","isEnabled":true},
+                  {"id":"shelf","isEnabled":true},
+                  {"id":"stats","isEnabled":true},
+                  {"id":"importBooks","isEnabled":false},
+                  {"id":"settings","isEnabled":false},
+                  {"id":"search","isEnabled":true}
+                ]
+                """,
+                [HomeDockItemID.discover, .shelf, .stats, .search]
+            ),
+            (
+                """
+                [
+                  {"id":"shelf","isEnabled":true},
+                  {"id":"discover","isEnabled":true},
+                  {"id":"stats","isEnabled":false},
+                  {"id":"importBooks","isEnabled":false},
+                  {"id":"settings","isEnabled":false},
+                  {"id":"search","isEnabled":true}
+                ]
+                """,
+                [HomeDockItemID.shelf, .discover, .search]
+            ),
+            (
+                """
+                [
+                  {"id":"shelf","isEnabled":true},
+                  {"id":"discover","isEnabled":true},
+                  {"id":"stats","isEnabled":true},
+                  {"id":"importBooks","isEnabled":false},
+                  {"id":"settings","isEnabled":false},
+                  {"id":"search","isEnabled":false}
+                ]
+                """,
+                [HomeDockItemID.shelf, .discover, .stats]
+            )
+        ] {
+            let (name, isolated) = try makeIsolatedDefaults()
+            defer { isolated.removePersistentDomain(forName: name) }
+            isolated.set(rawJSON, forKey: HomeDockConfiguration.dockConfigStorageKey)
+            XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+            let result = HomeDockConfiguration.decoded(
+                from: isolated.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+            )
+            XCTAssertEqual(result.visibleItems(showsStats: true), expected)
+            XCTAssertFalse(result.isEnabled(.settings))
+        }
+
+        // 3. 更早省略 settings 字段的 5 项默认配置：一次性迁移规范化写入 `.standard` 顺序且幂等。
+        do {
+            let (name, isolated) = try makeIsolatedDefaults()
+            defer { isolated.removePersistentDomain(forName: name) }
+            let preBaselineFiveItemDefaultJSON = """
+            [
+              {"id":"shelf","isEnabled":true},
+              {"id":"discover","isEnabled":true},
+              {"id":"stats","isEnabled":true},
+              {"id":"importBooks","isEnabled":false},
+              {"id":"search","isEnabled":true}
+            ]
+            """
+            isolated.set(preBaselineFiveItemDefaultJSON, forKey: HomeDockConfiguration.dockConfigStorageKey)
+            XCTAssertTrue(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+            let result = HomeDockConfiguration.decoded(
+                from: isolated.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+            )
+            XCTAssertEqual(result, .standard)
+            XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+        }
+
+        // 4. 新装用户首次启动无本地键，后续在设置中主动关闭「设置」再重启：不得被强制重新开启。
+        do {
+            let (name, isolated) = try makeIsolatedDefaults()
+            defer { isolated.removePersistentDomain(forName: name) }
+            XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+            XCTAssertTrue(isolated.bool(forKey: HomeDockLegacyPreferences.settingsDefaultMigrationKey))
+
+            var custom = HomeDockConfiguration.standard
+            XCTAssertTrue(custom.setEnabled(false, for: .settings))
+            isolated.set(try XCTUnwrap(custom.encodedJSONString()), forKey: HomeDockConfiguration.dockConfigStorageKey)
+
+            XCTAssertFalse(HomeDockLegacyPreferences.migrateIfNeeded(in: isolated))
+            let result = HomeDockConfiguration.decoded(
+                from: isolated.string(forKey: HomeDockConfiguration.dockConfigStorageKey)
+            )
+            XCTAssertFalse(result.isEnabled(.settings))
+            XCTAssertEqual(result.visibleItems(showsStats: true), [.shelf, .discover, .stats, .search])
+        }
     }
 
     func testHomeDockGreetingMatchesLocalHourBands() throws {
