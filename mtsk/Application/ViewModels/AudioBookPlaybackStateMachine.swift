@@ -157,10 +157,15 @@ struct AudioBookInterruptionState: Equatable {
 
 /// 有声书播放生命周期纯值类型状态机。
 ///
-/// 将原先分散在 `AudioBookPlayerViewModel` 中的播放意图、让路、中断、
-/// 离开、播完本章续播、流失效与自动刷新记账收口为单一真相，
-/// 使自动起播、切换暂停/播放、后台保活、切章与失败重试遵循同一套判定边界。
+/// 收口播放意图、抢占让路、中断结算、离开、播完本章续播、流失效与自动刷新记账，
+/// 并通过 `intentGeneration` 区分「用户当下重试」与「异步登录回调恢复」，
+/// 防止迟到登录回调覆盖更新的暂停、切章或其他播放器所有权。
 struct AudioBookPlaybackStateMachine: Equatable {
+    struct AuthRecoveryTicket: Equatable, Sendable {
+        let chapterID: String
+        let intentGeneration: UInt64
+    }
+
     enum ToggleAction: Equatable {
         case pause
         case resume
@@ -195,6 +200,7 @@ struct AudioBookPlaybackStateMachine: Equatable {
     private(set) var yieldedToOtherPlayback = false
     private(set) var resumesAtNextChapter = false
     private(set) var requiresFreshStream = false
+    private(set) var intentGeneration: UInt64 = 0
     private(set) var interruption = AudioBookInterruptionState()
     private(set) var streamAutoRefresh = AudioStreamAutoRefreshPolicy()
 
@@ -207,28 +213,12 @@ struct AudioBookPlaybackStateMachine: Equatable {
         !hasLeftPlayer && !yieldedToOtherPlayback
     }
 
-    var canStartQueuedResumeLoad: Bool {
-        canAutoPlay
-    }
-
-    var shouldHandleChapterEnd: Bool {
-        canAutoPlay
-    }
-
     var pendingAutoRefresh: AudioStreamAutoRefreshPolicy.PendingRefresh? {
         streamAutoRefresh.pendingRefresh
     }
 
-    func canStartPlaybackAutomatically(
-        hasPendingResumeTime: Bool,
-        isRestoringPosition: Bool,
-        isPlaying: Bool
-    ) -> Bool {
-        canAutoPlay && !hasPendingResumeTime && !isRestoringPosition && !isPlaying
-    }
-
-    func shouldRetryAsMP3(alreadyRetried: Bool) -> Bool {
-        !alreadyRetried && canAutoPlay
+    func makeAuthRecoveryTicket(chapterID: String) -> AuthRecoveryTicket {
+        AuthRecoveryTicket(chapterID: chapterID, intentGeneration: intentGeneration)
     }
 
     func shouldSustainBackgroundGap(
@@ -269,6 +259,7 @@ struct AudioBookPlaybackStateMachine: Equatable {
         guard !hasLeftPlayer else {
             return ResumeOutcome(action: .ignore, clearedInterruption: false)
         }
+        intentGeneration &+= 1
         let clearedInterruption = interruption.isInterrupted
         if clearedInterruption {
             interruption.explicitResume()
@@ -283,29 +274,31 @@ struct AudioBookPlaybackStateMachine: Equatable {
         yieldedToOtherPlayback = false
         let needsRefresh = requiresFreshStream || playerOrItemFailed
         if !hasPlayer || needsRefresh {
-            if isLoadingURL {
-                return ResumeOutcome(action: .waitForInFlightLoad, clearedInterruption: clearedInterruption)
-            }
-            return ResumeOutcome(action: .loadChapter(forceRefresh: needsRefresh), clearedInterruption: clearedInterruption)
+            let action: ResumeAction = isLoadingURL ? .waitForInFlightLoad : .loadChapter(forceRefresh: needsRefresh)
+            return ResumeOutcome(action: action, clearedInterruption: clearedInterruption)
         }
         return ResumeOutcome(action: .startPlayback, clearedInterruption: clearedInterruption)
     }
 
     /// 显式切换新章或重新加载：同步清理残留中断、让路标志与旧章自动刷新记账，并确立播放意图。
-    mutating func beginChapterSwitch() {
-        guard !hasLeftPlayer else { return }
+    @discardableResult
+    mutating func beginChapterSwitch() -> Bool {
+        guard !hasLeftPlayer else { return false }
+        intentGeneration &+= 1
         interruption.explicitResume()
         resumesAtNextChapter = false
         requiresFreshStream = false
         streamAutoRefresh.reset()
         wantsPlayback = true
         yieldedToOtherPlayback = false
+        return true
     }
 
-    /// 用户手动点击重试或登录恢复后重试：恢复播放意图并清掉残留中断/让路与旧章刷新记账。
+    /// 用户当下点击「重试」：直接恢复播放意图并清掉残留中断/让路与旧章刷新记账。
     @discardableResult
     mutating func beginExplicitRetry() -> Bool {
         guard !hasLeftPlayer else { return false }
+        intentGeneration &+= 1
         interruption.explicitResume()
         resumesAtNextChapter = false
         wantsPlayback = true
@@ -314,16 +307,41 @@ struct AudioBookPlaybackStateMachine: Equatable {
         return true
     }
 
+    /// 异步登录完成后的恢复：必须核验请求时的章节与播放意图世代，
+    /// 若等待登录期间已暂停、切章、离开、中断或被其他播放方抢占，则拒绝接管，不覆盖较新意图。
+    @discardableResult
+    mutating func beginAuthRecovery(
+        ticket: AuthRecoveryTicket,
+        currentChapterID: String
+    ) -> Bool {
+        guard !hasLeftPlayer,
+              !yieldedToOtherPlayback,
+              !interruption.isInterrupted,
+              currentChapterID == ticket.chapterID,
+              intentGeneration == ticket.intentGeneration
+        else {
+            return false
+        }
+        intentGeneration &+= 1
+        resumesAtNextChapter = false
+        wantsPlayback = true
+        streamAutoRefresh.reset()
+        return true
+    }
+
     mutating func pause(preservingIntent: Bool) {
         if !preservingIntent {
             wantsPlayback = false
+            intentGeneration &+= 1
         }
     }
 
-    /// 被朗读或视频抢占出声权：同步收回播放意图，避免缓冲中让路后首次点击播放误判为暂停或退后台误持保活。
+    /// 被朗读或视频抢占出声权：同步收回播放意图并推进世代，
+    /// 避免缓冲中让路后首次点播放误判为暂停、退后台误持保活或迟到登录回调抢回出声权。
     mutating func yieldToOtherPlayback() {
         yieldedToOtherPlayback = true
         wantsPlayback = false
+        intentGeneration &+= 1
     }
 
     mutating func interruptionBegan(isEffectivelyPlaying: Bool) {
@@ -337,11 +355,13 @@ struct AudioBookPlaybackStateMachine: Equatable {
         case .resume:
             guard !hasLeftPlayer, !yieldedToOtherPlayback else {
                 wantsPlayback = false
+                intentGeneration &+= 1
                 return .stop
             }
             return .resume
         case .stop:
             wantsPlayback = false
+            intentGeneration &+= 1
             return .stop
         }
     }
@@ -349,11 +369,13 @@ struct AudioBookPlaybackStateMachine: Equatable {
     mutating func routeUnavailable() {
         interruption.routeUnavailable()
         wantsPlayback = false
+        intentGeneration &+= 1
     }
 
     mutating func markStopAtChapterEnd() {
         wantsPlayback = false
         resumesAtNextChapter = true
+        intentGeneration &+= 1
     }
 
     mutating func clearNextChapterResume() {
@@ -371,6 +393,7 @@ struct AudioBookPlaybackStateMachine: Equatable {
     mutating func markPlaybackFailed() {
         requiresFreshStream = true
         wantsPlayback = false
+        intentGeneration &+= 1
     }
 
     mutating func resetStreamAutoRefresh() {
@@ -419,6 +442,7 @@ struct AudioBookPlaybackStateMachine: Equatable {
         hasLeftPlayer = true
         wantsPlayback = false
         resumesAtNextChapter = false
+        intentGeneration &+= 1
         interruption.reset()
         streamAutoRefresh.reset()
     }

@@ -187,7 +187,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
             // togglePlayPause 首次点击误判为暂停，或退后台误持保活任务。
             self.playbackState.yieldToOtherPlayback()
             if self.isPlaying {
-                self.pausePlayback()
+                self.pausePlayback(preservingIntent: true)
             } else {
                 self.releaseBackgroundGapSustain()
             }
@@ -376,7 +376,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 // 但系统未必补发中断结束，清掉标志免得之后耳机续播被挡住。
                 self.playbackState.routeUnavailable()
                 self.logDiagnostic("audioRouteOldDeviceUnavailable")
-                self.pausePlayback()
+                self.pausePlayback(preservingIntent: true)
             }
         }
     }
@@ -467,7 +467,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
             sustainBackgroundGapIfNeeded()
             let generation = loadGeneration
             Task { [weak self] in
-                guard let self, self.playbackState.canStartQueuedResumeLoad, !self.isLoadingURL,
+                guard let self, self.playbackState.canAutoPlay, !self.isLoadingURL,
                       self.loadGeneration == generation else { return }
                 await self.loadCurrentChapter(forceRefresh: forceRefresh)
             }
@@ -592,6 +592,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     func selectChapter(_ chapter: ChapterItem, restartingCurrent: Bool = false) {
+        guard !hasLeftPlayer else { return }
         playbackState.clearNextChapterResume()
         if (chapter.id == currentChapter.id || chapter.id == resolvedCurrentChapterID), player != nil {
             if restartingCurrent {
@@ -601,11 +602,11 @@ final class AudioBookPlayerViewModel: ObservableObject {
             }
             return
         }
+        guard playbackState.beginChapterSwitch() else { return }
         pausePlayback(preservingIntent: true)
         removePlayerObservers()
         player = nil
         playerItem = nil
-        playbackState.beginChapterSwitch()
         pendingResumeTime = nil
         isRestoringPosition = false
         currentChapter = chapter
@@ -750,7 +751,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         guard sleepTimerOption == .endOfChapter else { return false }
         clearSleepTimer()
         playbackState.markStopAtChapterEnd()
-        pausePlayback()
+        pausePlayback(preservingIntent: true)
         return true
     }
 
@@ -856,15 +857,32 @@ final class AudioBookPlayerViewModel: ObservableObject {
         )
     }
 
+    func makeAuthRecoveryTicket() -> AudioBookPlaybackStateMachine.AuthRecoveryTicket {
+        playbackState.makeAuthRecoveryTicket(chapterID: currentChapter.id)
+    }
+
     func retry() {
+        guard playbackState.beginExplicitRetry() else { return }
+        let expectedGeneration = playbackState.intentGeneration
         Task { [weak self] in
-            _ = await self?.retryAfterAuthentication()
+            guard let self,
+                  self.playbackState.intentGeneration == expectedGeneration,
+                  self.playbackState.canAutoPlay else { return }
+            _ = await self.performRetryLoad()
         }
     }
 
     @discardableResult
-    func retryAfterAuthentication() async -> Bool {
-        guard playbackState.beginExplicitRetry() else { return false }
+    func retryAfterAuthentication(
+        ticket: AudioBookPlaybackStateMachine.AuthRecoveryTicket
+    ) async -> AuthResumeOutcome {
+        guard playbackState.beginAuthRecovery(ticket: ticket, currentChapterID: currentChapter.id) else {
+            return .skipped
+        }
+        return await performRetryLoad() ? .resumed : .failed
+    }
+
+    private func performRetryLoad() async -> Bool {
         errorMessage = nil
         accessFailure = nil
         if !hasPlayableChapter {
@@ -987,7 +1005,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
                 case .failed:
                     // 部分有声源把 MP3 标为 video/mp4。仅在首次解析格式失败时重试一次，
                     // 仍使用原地址和请求头，并尊重切章、暂停和离开播放器的操作。
-                    if #available(iOS 17.0, *), self.playbackState.shouldRetryAsMP3(alreadyRetried: retryAsMP3),
+                    if #available(iOS 17.0, *), !retryAsMP3, self.playbackState.canAutoPlay,
                        let failure = item.error as NSError?, failure.domain == AVFoundationErrorDomain,
                        [AVError.Code.fileFailedToParse.rawValue, AVError.Code.fileFormatNotRecognized.rawValue].contains(failure.code) {
                         self.playAudio(url: url, headers: headers, retryAsMP3: true)
@@ -1032,7 +1050,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         ) { [weak self, weak item] _ in
             let handleEnd: @MainActor () -> Void = {
                 guard let self, let item, self.playerItem === item,
-                      self.playbackState.shouldHandleChapterEnd else { return }
+                      self.playbackState.canAutoPlay else { return }
                 // 不能再 hop 到 Task：回到 run loop 之前进程可能已被挂起，下一章永远不会加载。
                 if self.stopAtChapterEndIfRequested() { return }
                 self.sustainBackgroundGapIfNeeded()
@@ -1088,11 +1106,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
             releaseBackgroundGapSustain()
             return
         }
-        guard playbackState.canStartPlaybackAutomatically(
-            hasPendingResumeTime: pendingResumeTime != nil,
-            isRestoringPosition: isRestoringPosition,
-            isPlaying: isPlaying
-        ) else { return }
+        guard pendingResumeTime == nil, !isRestoringPosition, !isPlaying else { return }
         startPlayerPlayback()
     }
 
@@ -1161,7 +1175,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     private func markPlaybackFailed(_ message: String) {
         playbackState.markPlaybackFailed()
-        pausePlayback()
+        pausePlayback(preservingIntent: true)
         isLoadingURL = false
         errorMessage = message
     }
