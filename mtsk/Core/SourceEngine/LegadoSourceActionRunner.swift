@@ -992,7 +992,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
     @TaskLocal static var catalogHeadLimit: Int?
     /// 发现页「数据」只读取详情统计时置为 true：不把详情响应写进目录/类型运行时缓存。
     @TaskLocal static var skipsDetailRuntimeCaching = false
-    @TaskLocal static var catalogProgress: ReaderCatalogSessionStore.Publish?
+    @TaskLocal static var catalogProgress: ReaderCatalogSessionStore.ProgressChannel?
 
     static func isReverseToc(_ book: [String: String]) -> Bool {
         book["reverseToc"]?.lowercased() == "true" || book["reverseToc"] == "1"
@@ -1028,11 +1028,11 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         )
         // Final title formatting and reverse ordering require the complete list.
         // Keep their evaluation order intact; only stable prefixes are exposed.
-        let publishesStablePrefix = Self.catalogProgress != nil
+        let progressChannel = Self.catalogProgress
+        let publishesStablePrefix = progressChannel != nil
             && (rule.formatJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
             && LegadoChapterListOrderPipeline.preservesRawOrder(
                 listRule: rule.chapterList, reverseToc: Self.isReverseToc(book))
-        var lastPrefixPublish = ProcessInfo.processInfo.systemUptime
         let rootBookContext = chapterListBookContext(book, inputURL: inputURL, pageURL: inputURL)
         let rootContext = LegadoRuntimeContext(
             source: legado,
@@ -1257,13 +1257,11 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     guard let chapter = chapterForExpansion else {
                         continue
                     }
-                    if publishesStablePrefix,
-                       chapters.count <= 12 || ProcessInfo.processInfo.systemUptime - lastPrefixPublish >= 0.15 {
-                        let prefix = LegadoChapterListOrderPipeline.finalizeChapters(
-                            chapters, listRule: rule.chapterList, reverseToc: Self.isReverseToc(rootBookContext))
-                        await Self.catalogProgress?(prefix)
-                        lastPrefixPublish = ProcessInfo.processInfo.systemUptime
-                        await Task.yield()
+                    if publishesStablePrefix, let progressChannel {
+                        await progressChannel.publishIfNeeded(chapterCount: chapters.count) {
+                            LegadoChapterListOrderPipeline.finalizeChapters(
+                                chapters, listRule: rule.chapterList, reverseToc: Self.isReverseToc(rootBookContext))
+                        }
                     }
                     if let headLimit, chapters.count >= headLimit, !chapter.isVolume,
                        LegadoChapterListOrderPipeline.preservesRawOrder(
@@ -3616,7 +3614,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         }
 
         var chapters: [ChapterItem] = []
-        var lastPrefixPublish = ProcessInfo.processInfo.systemUptime
+        let progressChannel = Self.catalogProgress
         var pageURL = volumeURL
         var page = 1
         var finalResponseURL: String?
@@ -3718,14 +3716,12 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 guard let chapter = chapterForExpansion else {
                     continue
                 }
-                if let progressBase,
-                   chapters.count <= 12 || ProcessInfo.processInfo.systemUptime - lastPrefixPublish >= 0.15 {
-                    let prefix = LegadoChapterListOrderPipeline.finalizeChapters(
-                        progressBase + chapters, listRule: rule.chapterList,
-                        reverseToc: Self.isReverseToc(runtimeContext.runtimeParams.book))
-                    await Self.catalogProgress?(prefix)
-                    lastPrefixPublish = ProcessInfo.processInfo.systemUptime
-                    await Task.yield()
+                if let progressBase, let progressChannel {
+                    await progressChannel.publishIfNeeded(chapterCount: progressBase.count + chapters.count) {
+                        LegadoChapterListOrderPipeline.finalizeChapters(
+                            progressBase + chapters, listRule: rule.chapterList,
+                            reverseToc: Self.isReverseToc(runtimeContext.runtimeParams.book))
+                    }
                 }
                 guard chapter.isVolume,
                       let nestedURL = nestedExpansionURL,

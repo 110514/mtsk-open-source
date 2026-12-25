@@ -254,12 +254,11 @@ struct FetchChapterListUseCase {
         let target = refreshContext?.currentChapter
         let targetScope = target.map { "\($0.url)::\($0.title)" } ?? ""
         let key = "\(sourceID)::\(normalizedChapterURLMatchText(chapterListURL))::rules=\(Self.ruleFingerprint(source))::ctx=\(scope)::target=\(targetScope)"
-        let result = try await ChapterListInFlightStore.shared.value(for: key, target: openingTarget) { publish in
-            // catalogProgress 为 @Sendable async 闭包类型，先单独对齐 Swift 6 的 @backDeployed(before: iOS 18.0) 边界；
-            // iOS 18 以下直接执行而不传递进度发布器：目录照常加载，仅失去流式前缀共享。
+        let result = try await ChapterListInFlightStore.shared.value(for: key, target: openingTarget) { progressChannel in
+            // 保持 iOS 18.0+ TaskLocal 边界；iOS 18 以下直接执行而不传递进度发布器，仅失去流式前缀共享。
             if #available(iOS 18.0, *) {
                 logger?.logRuntime("[detail.stage] stage=catalogSessionEnter sourceID=\(sourceID) forceRefresh=false openingTarget=\(openingTarget != nil) usesCatalogProgress=true", category: "diagnostic", level: .info)
-                return try await LegadoSourceActionRunner.$catalogProgress.withValue(publish) {
+                return try await LegadoSourceActionRunner.$catalogProgress.withValue(progressChannel) {
                     try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
                         refreshContext: refreshContext, bookContext: bookContext)
                 }
