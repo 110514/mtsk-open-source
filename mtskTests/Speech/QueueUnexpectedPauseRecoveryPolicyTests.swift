@@ -10,9 +10,12 @@ struct QueueUnexpectedPauseRecoveryPolicyTests {
         let itemID = ObjectIdentifier(item)
         var policy = QueueUnexpectedPauseRecoveryPolicy()
 
-        #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
-        #expect(!policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
-        #expect(!policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 1.9))
+        let initial = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0)
+        #expect(initial)
+        let repeated = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0)
+        #expect(!repeated)
+        let beforeThreshold = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 1.9)
+        #expect(!beforeThreshold)
     }
 
     @Test func recoveryAllowedAgainAfterPlaybackProgresses() {
@@ -20,9 +23,12 @@ struct QueueUnexpectedPauseRecoveryPolicyTests {
         let itemID = ObjectIdentifier(item)
         var policy = QueueUnexpectedPauseRecoveryPolicy()
 
-        #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 3))
-        #expect(!policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 4))
-        #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 5))
+        let initial = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 3)
+        #expect(initial)
+        let beforeThreshold = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 4)
+        #expect(!beforeThreshold)
+        let atThreshold = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 5)
+        #expect(atThreshold)
     }
 
     @Test func nextSegmentGetsItsOwnRecoveryAttempt() {
@@ -30,9 +36,12 @@ struct QueueUnexpectedPauseRecoveryPolicyTests {
         let second = NSObject()
         var policy = QueueUnexpectedPauseRecoveryPolicy()
 
-        #expect(policy.shouldAttemptRecovery(itemID: ObjectIdentifier(first), playbackTime: 0))
-        #expect(!policy.shouldAttemptRecovery(itemID: ObjectIdentifier(first), playbackTime: 0))
-        #expect(policy.shouldAttemptRecovery(itemID: ObjectIdentifier(second), playbackTime: 0))
+        let firstAttempt = policy.shouldAttemptRecovery(itemID: ObjectIdentifier(first), playbackTime: 0)
+        #expect(firstAttempt)
+        let repeated = policy.shouldAttemptRecovery(itemID: ObjectIdentifier(first), playbackTime: 0)
+        #expect(!repeated)
+        let nextSegment = policy.shouldAttemptRecovery(itemID: ObjectIdentifier(second), playbackTime: 0)
+        #expect(nextSegment)
     }
 
     @Test func manualResetAllowsRecoveryAtSamePosition() {
@@ -40,10 +49,13 @@ struct QueueUnexpectedPauseRecoveryPolicyTests {
         let itemID = ObjectIdentifier(item)
         var policy = QueueUnexpectedPauseRecoveryPolicy()
 
-        #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
-        #expect(!policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
+        let initial = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0)
+        #expect(initial)
+        let repeated = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0)
+        #expect(!repeated)
         policy.reset()
-        #expect(policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0))
+        let afterReset = policy.shouldAttemptRecovery(itemID: itemID, playbackTime: 0)
+        #expect(afterReset)
     }
 }
 
