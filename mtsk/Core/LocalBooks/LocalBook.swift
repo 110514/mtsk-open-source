@@ -15,6 +15,7 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
         let title: String
         var sourceUTF16Offset: Int? = nil
         var txtByteRange: TXTByteRange? = nil
+        var volumeTitle: String? = nil
         var id: String { path }
     }
     let id: String
@@ -27,6 +28,7 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     var txtChapterTitleReplacement: String? = nil
     var txtEncodingName: String? = nil
     var txtCatalogVersion: Int? = nil
+    var epubCatalogVersion: Int? = nil
     let coverPath: String?
     var customCoverPath: String? = nil
     var introduction: String? = nil
@@ -99,8 +101,17 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
         var nextMissing = 0
         for link in navigation {
             if let index = readingIndices[LocalBookFiles.documentPath(link.path)] {
+                let bridgedVolume: String? = {
+                    guard let current = link.volumeTitle, !current.isEmpty,
+                          entries.last?.volumeTitle == current else { return nil }
+                    return current
+                }()
                 while nextMissing < missing.count, missing[nextMissing].offset < index {
-                    entries.append(missing[nextMissing].element)
+                    var item = missing[nextMissing].element
+                    if item.volumeTitle == nil, let bridgedVolume {
+                        item.volumeTitle = bridgedVolume
+                    }
+                    entries.append(item)
                     nextMissing += 1
                 }
             }

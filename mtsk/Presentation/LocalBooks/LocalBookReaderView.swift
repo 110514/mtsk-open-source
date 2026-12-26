@@ -589,6 +589,15 @@ struct LocalBookReaderView: View {
         .task(id: book.id) {
             await annotationController.load(bookID: annotationBookID, repository: container.bookAnnotationRepository)
             await loadLocalBookmarks()
+            if activeCatalogBook.format == .epub {
+                await library.refreshEPUBCatalogIfNeeded(id: book.id)
+            }
+        }
+        .onChangeCompat(of: activeCatalogBook.navigation) { _ in
+            reloadCatalogChapters()
+        }
+        .onChangeCompat(of: activeCatalogBook.epubCatalogVersion) { _ in
+            reloadCatalogChapters()
         }
         .onChangeCompat(of: chapter) { _ in
             syncLocalBookmarkStatus()
@@ -598,7 +607,12 @@ struct LocalBookReaderView: View {
         }
         .onChangeCompat(of: panel == .contents) { isCatalogOpen in
             if isCatalogOpen && book.format != .pdf {
-                Task { await loadLocalBookmarks() }
+                Task {
+                    await loadLocalBookmarks()
+                    if activeCatalogBook.format == .epub {
+                        await library.refreshEPUBCatalogIfNeeded(id: book.id)
+                    }
+                }
             }
         }
         .onChangeCompat(of: pdf != nil) { _ in
@@ -2570,7 +2584,7 @@ struct LocalBookReaderView: View {
             presentationContext: .readerFullscreen,
             isInteractiveDismissing: isCatalogInteractiveDismissing,
             closeButtonSystemImage: nil,
-            onEditChapters: book.format == .txt ? openChapterEditor : nil,
+            onEditChapters: book.format == .txt ? openChapterEditor : (book.format == .epub ? rebuildEPUBCatalogFromReader : nil),
             onEditAnnotation: { entry in
                 editAnnotation(id: entry.id)
             },
@@ -2721,12 +2735,28 @@ struct LocalBookReaderView: View {
         catalogChapterIDSet = Set(items.map(\.id))
     }
 
+    private var activeCatalogBook: LocalBook {
+        library.books.first(where: { $0.id == book.id }) ?? book
+    }
+
+    private func rebuildEPUBCatalogFromReader() {
+        Task {
+            do {
+                let refreshed = try await library.rebuildEPUBCatalog(id: book.id)
+                reloadCatalogChapters()
+                showReaderToast(refreshed ? "目录已刷新" : "目录已是最新")
+            } catch {
+                showReaderToast(error.localizedDescription)
+            }
+        }
+    }
+
     private func makeCatalogChapters() -> [ChapterItem] {
         if book.format == .pdf {
             return Self.pdfChapters(bookID: book.id, pageCount: chapterCount, outline: pdfOutline)
         }
-        return book.catalogEntries.enumerated().map { index, item in
-            ChapterItem(sourceID: "local", title: item.title, url: item.path, bookUrl: book.id, index: index)
+        return activeCatalogBook.catalogEntries.enumerated().map { index, item in
+            ChapterItem(sourceID: "local", title: item.title, url: item.path, bookUrl: book.id, index: index, volumeTitle: item.volumeTitle)
         }
     }
 

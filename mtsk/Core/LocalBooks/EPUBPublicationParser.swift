@@ -113,6 +113,8 @@ private final class PublicationXML: NSObject, XMLParserDelegate {
 }
 
 enum EPUBPublicationParser {
+    static let currentCatalogVersion = 2
+
     struct Result {
         let title: String
         let author: String
@@ -121,6 +123,12 @@ enum EPUBPublicationParser {
         let cover: String?
         let introduction: String?
         let tags: [String]?
+    }
+
+    struct NavigationResult: Equatable, Sendable {
+        let navigation: [LocalBook.Chapter]
+        let titlesByRelativePath: [String: String]
+        let titlesByLowercasedPath: [String: String]
     }
 
     enum PageLayout: Equatable, Sendable {
@@ -270,6 +278,20 @@ enum EPUBPublicationParser {
         return withUnsafeBytes(of: &bytes) { Array($0) }
     }
 
+    /// Read-only navigation extraction used by both fresh imports and legacy book refreshes.
+    /// Never runs `restoreEmbeddedFonts` or writes back to the publication directory.
+    static func parseNavigation(at root: URL) throws -> NavigationResult {
+        let fileIndex = FileIndex(root: root)
+        let packageURL = try packageDocument(in: root, fileIndex: fileIndex)
+        let opf = try PublicationXML.read(packageURL)
+        let base = packageURL.deletingLastPathComponent()
+        let items = opf.descendants("item")
+        var manifest: [String: PublicationXML.Node] = [:]
+        for item in items { if let id = item.attributes["id"] { manifest[id] = item } }
+        guard let spine = opf.descendants("spine").first else { throw LocalBookImportError.invalid("EPUB 缺少阅读顺序。") }
+        return try extractNavigation(opf: opf, manifest: manifest, spine: spine, items: items, base: base, fileIndex: fileIndex)
+    }
+
     static func parse(at root: URL, fallbackTitle: String) throws -> Result {
         let fileIndex = FileIndex(root: root)
         try validateMimetypeIfPresent(in: root, fileIndex: fileIndex)
@@ -282,67 +304,16 @@ enum EPUBPublicationParser {
         for item in items { if let id = item.attributes["id"] { manifest[id] = item } }
         guard let spine = opf.descendants("spine").first else { throw LocalBookImportError.invalid("EPUB 缺少阅读顺序。") }
 
-        var titles: [String: String] = [:]
-        var titlesLower: [String: String] = [:]
-        var navigation: [LocalBook.Chapter] = []
-        var seenNavigation = Set<String>()
+        let navResult = try extractNavigation(opf: opf, manifest: manifest, spine: spine, items: items, base: base, fileIndex: fileIndex)
+        let navigation = navResult.navigation
+        let titles = navResult.titlesByRelativePath
+        let titlesLower = navResult.titlesByLowercasedPath
 
-        func appendNavigation(_ reference: String, title: String, relativeTo documentURL: URL, documentFile: URL? = nil) throws {
-            guard let resolved = try resolveResource(reference, relativeTo: documentURL, documentFile: documentFile, fileIndex: fileIndex) else {
-                return
-            }
-            let cleanTitle = title.nonEmptySingleLine ?? "章节"
-            if seenNavigation.insert(resolved.storedPath).inserted {
-                navigation.append(.init(path: resolved.storedPath, title: cleanTitle))
-            }
-            if titles[resolved.relativePath] == nil {
-                titles[resolved.relativePath] = cleanTitle
-            }
-            let lowered = resolved.relativePath.lowercased()
-            if titlesLower[lowered] == nil {
-                titlesLower[lowered] = cleanTitle
-            }
-        }
 
-        if let nav = items.first(where: { hasToken("nav", in: $0.attributes["properties"]) }),
-           let href = nav.attributes["href"],
-           let navRes = try resolveResource(href, relativeTo: base, fileIndex: fileIndex),
-           let navData = try? Data(contentsOf: navRes.url),
-           let navHTML = LocalTextEncodingDecoder.decodeHTML(navData),
-           let document = try? SwiftSoup.parse(navHTML) {
-            let navElements = try document.select("nav").array()
-            let toc = selectTOCNav(from: navElements)
-            for link in try toc?.select("a[href]").array() ?? [] {
-                let rawTitle = try linkTitle(for: link)
-                guard let rawTitle, !rawTitle.isEmpty else { continue }
-                try appendNavigation(try link.attr("href"), title: rawTitle, relativeTo: navRes.url.deletingLastPathComponent(), documentFile: navRes.url)
-            }
-        }
 
-        if navigation.isEmpty {
-            let ncxMediaType = "application/x-dtbncx+xml"
-            let declaredNCX = spine.attributes["toc"].flatMap { manifest[$0] }
-            let preferredHref: String? = {
-                guard let declaredNCX, let href = declaredNCX.attributes["href"] else { return nil }
-                let type = normalizedMediaType(declaredNCX.attributes["media-type"])
-                return (type == ncxMediaType || type.isEmpty || href.lowercased().hasSuffix(".ncx")) ? href : nil
-            }()
-            let legacyHref = items.first {
-                normalizedMediaType($0.attributes["media-type"]) == ncxMediaType
-                    || ($0.attributes["href"]?.lowercased().hasSuffix(".ncx") == true)
-            }?.attributes["href"]
-            if let href = preferredHref ?? legacyHref,
-               let ncxRes = try resolveResource(href, relativeTo: base, fileIndex: fileIndex),
-               let document = try? PublicationXML.read(ncxRes.url) {
-                let ncxDir = ncxRes.url.deletingLastPathComponent()
-                for point in document.descendants("navPoint") {
-                    if let src = point.descendants("content").first?.attributes["src"] {
-                        let label = point.descendants("text").first?.text ?? "章节"
-                        try appendNavigation(src, title: label, relativeTo: ncxDir)
-                    }
-                }
-            }
-        }
+
+
+
 
         let itemRefs = spine.children.filter { $0.name == "itemref" }
         func extractChapters(from refs: [PublicationXML.Node]) throws -> [LocalBook.Chapter] {
@@ -608,6 +579,365 @@ enum EPUBPublicationParser {
 
     // MARK: - Nav Helpers
 
+    private static func extractNavigation(
+        opf: PublicationXML.Node,
+        manifest: [String: PublicationXML.Node],
+        spine: PublicationXML.Node,
+        items: [PublicationXML.Node],
+        base: URL,
+        fileIndex: FileIndex
+    ) throws -> NavigationResult {
+        _ = opf
+        let navResult = try parseNAVNavigation(items: items, base: base, fileIndex: fileIndex)
+        let navHasHierarchy = navResult.navigation.contains { !($0.volumeTitle?.isEmpty ?? true) }
+
+        let chosen: NavigationResult
+        if navResult.navigation.isEmpty {
+            chosen = try parseNCXNavigation(manifest: manifest, spine: spine, items: items, base: base, fileIndex: fileIndex)
+        } else if navHasHierarchy {
+            chosen = navResult
+        } else {
+            let ncxResult = try parseNCXNavigation(manifest: manifest, spine: spine, items: items, base: base, fileIndex: fileIndex)
+            let ncxHasHierarchy = ncxResult.navigation.contains { !($0.volumeTitle?.isEmpty ?? true) }
+            if ncxHasHierarchy {
+                let merged = enrichFlatNavigation(navResult.navigation, withHierarchical: ncxResult.navigation)
+                chosen = NavigationResult(
+                    navigation: merged,
+                    titlesByRelativePath: navResult.titlesByRelativePath,
+                    titlesByLowercasedPath: navResult.titlesByLowercasedPath
+                )
+            } else {
+                chosen = navResult
+            }
+        }
+
+        let grouped = applyFlatVolumeGrouping(to: chosen.navigation)
+        return NavigationResult(
+            navigation: grouped,
+            titlesByRelativePath: chosen.titlesByRelativePath,
+            titlesByLowercasedPath: chosen.titlesByLowercasedPath
+        )
+    }
+
+    private static func resolvedChildVolume(ownTitle: String?, inheritedVolume: String?) -> String? {
+        let cleanOwn = ownTitle?.nonEmptySingleLine
+        let cleanInherited = inheritedVolume?.nonEmptySingleLine
+        guard let cleanInherited else { return cleanOwn }
+        guard let cleanOwn else { return cleanInherited }
+        if !CatalogVolumeTitleParser.isStandaloneVolumeTitle(cleanInherited),
+           CatalogVolumeTitleParser.isStandaloneVolumeTitle(cleanOwn) {
+            return cleanOwn
+        }
+        return cleanInherited
+    }
+
+    private static func firstDescendantNCXSrc(in points: [PublicationXML.Node]) -> String? {
+        for point in points {
+            if let directSrc = point.children.first(where: { $0.name == "content" })?.attributes["src"]?.nonEmptyTrimmed {
+                return directSrc
+            }
+            let children = point.children.filter { $0.name == "navPoint" }
+            if let nested = firstDescendantNCXSrc(in: children) {
+                return nested
+            }
+        }
+        return nil
+    }
+
+    private static func parseNAVNavigation(
+        items: [PublicationXML.Node],
+        base: URL,
+        fileIndex: FileIndex
+    ) throws -> NavigationResult {
+        var titles: [String: String] = [:]
+        var titlesLower: [String: String] = [:]
+        var navigation: [LocalBook.Chapter] = []
+        var seenNavigation = Set<String>()
+
+        func appendNavigation(
+            _ reference: String,
+            title: String,
+            relativeTo documentURL: URL,
+            documentFile: URL,
+            volumeTitle: String? = nil
+        ) throws {
+            guard let resolved = try resolveResource(reference, relativeTo: documentURL, documentFile: documentFile, fileIndex: fileIndex) else {
+                return
+            }
+            let cleanTitle = title.nonEmptySingleLine ?? "章节"
+            let cleanVolume = volumeTitle?.nonEmptySingleLine
+            if seenNavigation.insert(resolved.storedPath).inserted {
+                navigation.append(.init(path: resolved.storedPath, title: cleanTitle, volumeTitle: cleanVolume))
+            }
+            if titles[resolved.relativePath] == nil {
+                titles[resolved.relativePath] = cleanTitle
+            }
+            let lowered = resolved.relativePath.lowercased()
+            if titlesLower[lowered] == nil {
+                titlesLower[lowered] = cleanTitle
+            }
+        }
+
+        func collectNavList(
+            _ listElement: Element,
+            inheritedVolume: String?,
+            navDir: URL,
+            navFile: URL
+        ) throws {
+            for item in listElement.children().array() where item.tagName().lowercased() == "li" {
+                let sublists = item.children().array().filter {
+                    let tag = $0.tagName().lowercased()
+                    return tag == "ol" || tag == "ul"
+                }
+                let nestedLinks = try sublists.flatMap { try $0.select("a[href]").array() }
+                let directLink = item.children().array().first {
+                    $0.tagName().lowercased() == "a" && $0.hasAttr("href")
+                }
+                if !nestedLinks.isEmpty {
+                    let ownTitle: String?
+                    if let directLink, let text = try linkTitle(for: directLink) {
+                        ownTitle = text
+                    } else {
+                        ownTitle = try navItemLabelText(for: item)
+                    }
+                    let childVolume = resolvedChildVolume(ownTitle: ownTitle, inheritedVolume: inheritedVolume)
+                    if let directLink, let ownTitle {
+                        let parentHref = try directLink.attr("href")
+                        let parentResolved = try resolveResource(parentHref, relativeTo: navDir, documentFile: navFile, fileIndex: fileIndex)
+                        let firstChildHref = try nestedLinks[0].attr("href")
+                        let firstChildResolved = try resolveResource(firstChildHref, relativeTo: navDir, documentFile: navFile, fileIndex: fileIndex)
+                        if let parentResolved, parentResolved.storedPath != firstChildResolved?.storedPath {
+                            try appendNavigation(parentHref, title: ownTitle, relativeTo: navDir, documentFile: navFile, volumeTitle: childVolume)
+                        }
+                    }
+                    for sublist in sublists {
+                        try collectNavList(sublist, inheritedVolume: childVolume, navDir: navDir, navFile: navFile)
+                    }
+                } else {
+                    let leafLinks = try item.select("a[href]").array()
+                    for link in leafLinks {
+                        let rawTitle = try linkTitle(for: link)
+                        guard let rawTitle, !rawTitle.isEmpty else { continue }
+                        try appendNavigation(try link.attr("href"), title: rawTitle, relativeTo: navDir, documentFile: navFile, volumeTitle: inheritedVolume)
+                    }
+                }
+            }
+        }
+
+
+
+        return NavigationResult(navigation: navigation, titlesByRelativePath: titles, titlesByLowercasedPath: titlesLower)
+    }
+
+    private static func parseNCXNavigation(
+        manifest: [String: PublicationXML.Node],
+        spine: PublicationXML.Node,
+        items: [PublicationXML.Node],
+        base: URL,
+        fileIndex: FileIndex
+    ) throws -> NavigationResult {
+        var titles: [String: String] = [:]
+        var titlesLower: [String: String] = [:]
+        var navigation: [LocalBook.Chapter] = []
+        var seenNavigation = Set<String>()
+
+        func appendNavigation(
+            _ reference: String,
+            title: String,
+            relativeTo documentURL: URL,
+            volumeTitle: String? = nil
+        ) throws {
+            guard let resolved = try resolveResource(reference, relativeTo: documentURL, fileIndex: fileIndex) else {
+                return
+            }
+            let cleanTitle = title.nonEmptySingleLine ?? "章节"
+            let cleanVolume = volumeTitle?.nonEmptySingleLine
+            if seenNavigation.insert(resolved.storedPath).inserted {
+                navigation.append(.init(path: resolved.storedPath, title: cleanTitle, volumeTitle: cleanVolume))
+            }
+            if titles[resolved.relativePath] == nil {
+                titles[resolved.relativePath] = cleanTitle
+            }
+            let lowered = resolved.relativePath.lowercased()
+            if titlesLower[lowered] == nil {
+                titlesLower[lowered] = cleanTitle
+            }
+        }
+
+        let ncxMediaType = "application/x-dtbncx+xml"
+        let declaredNCX = spine.attributes["toc"].flatMap { manifest[$0] }
+        let preferredHref: String? = {
+            guard let declaredNCX, let href = declaredNCX.attributes["href"] else { return nil }
+            let type = normalizedMediaType(declaredNCX.attributes["media-type"])
+            return (type == ncxMediaType || type.isEmpty || href.lowercased().hasSuffix(".ncx")) ? href : nil
+        }()
+        let legacyHref = items.first {
+            normalizedMediaType($0.attributes["media-type"]) == ncxMediaType
+                || ($0.attributes["href"]?.lowercased().hasSuffix(".ncx") == true)
+        }?.attributes["href"]
+        if let href = preferredHref ?? legacyHref,
+           let ncxRes = try resolveResource(href, relativeTo: base, fileIndex: fileIndex),
+           let document = try? PublicationXML.read(ncxRes.url) {
+            let ncxDir = ncxRes.url.deletingLastPathComponent()
+            func collectNCXPoints(_ points: [PublicationXML.Node], inheritedVolume: String?) throws {
+                for point in points {
+                    let directLabel = point.children.first(where: { $0.name == "navLabel" })?
+                        .descendants("text").first?.text.nonEmptySingleLine
+                    let directSrc = point.children.first(where: { $0.name == "content" })?.attributes["src"]
+                    let childPoints = point.children.filter { $0.name == "navPoint" }
+                    if !childPoints.isEmpty {
+                        let childVolume = resolvedChildVolume(ownTitle: directLabel, inheritedVolume: inheritedVolume)
+                        if let directSrc {
+                            let parentResolved = try resolveResource(directSrc, relativeTo: ncxDir, fileIndex: fileIndex)
+                            let firstChildSrc = firstDescendantNCXSrc(in: childPoints)
+                            let firstChildResolved = firstChildSrc.flatMap { try? resolveResource($0, relativeTo: ncxDir, fileIndex: fileIndex) }
+                            if let parentResolved, parentResolved.storedPath != firstChildResolved?.storedPath {
+                                try appendNavigation(directSrc, title: directLabel ?? "章节", relativeTo: ncxDir, volumeTitle: childVolume)
+                            }
+                        }
+                        try collectNCXPoints(childPoints, inheritedVolume: childVolume)
+                    } else if let directSrc {
+                        try appendNavigation(directSrc, title: directLabel ?? "章节", relativeTo: ncxDir, volumeTitle: inheritedVolume)
+                    }
+                }
+            }
+            let rootPoints = document.descendants("navMap").flatMap { map in
+                map.children.filter { $0.name == "navPoint" }
+            }
+            if !rootPoints.isEmpty {
+                try collectNCXPoints(rootPoints, inheritedVolume: nil)
+            }
+            if navigation.isEmpty {
+                for point in document.descendants("navPoint") {
+                    if let src = point.descendants("content").first?.attributes["src"] {
+                        let label = point.descendants("text").first?.text ?? "章节"
+                        try appendNavigation(src, title: label, relativeTo: ncxDir)
+                    }
+                }
+            }
+        }
+
+        return NavigationResult(navigation: navigation, titlesByRelativePath: titles, titlesByLowercasedPath: titlesLower)
+    }
+
+    /// Enriches a flat EPUB 3 NAV using a hierarchical NCX only when resolved paths
+    /// (including `#fragment`) match unambiguously and relative reading order is strictly monotonic.
+    static func enrichFlatNavigation(
+        _ nav: [LocalBook.Chapter],
+        withHierarchical ncx: [LocalBook.Chapter]
+    ) -> [LocalBook.Chapter] {
+        var volumeByPath: [String: String] = [:]
+        var indexByPath: [String: Int] = [:]
+        var ambiguousPaths = Set<String>()
+
+        for (index, entry) in ncx.enumerated() {
+            let key = entry.path
+            guard !ambiguousPaths.contains(key) else { continue }
+            if let existingIndex = indexByPath[key], existingIndex != index {
+                ambiguousPaths.insert(key)
+                volumeByPath.removeValue(forKey: key)
+                indexByPath.removeValue(forKey: key)
+                continue
+            }
+            indexByPath[key] = index
+            if let volume = entry.volumeTitle?.nonEmptySingleLine {
+                if let existingVolume = volumeByPath[key], existingVolume != volume {
+                    ambiguousPaths.insert(key)
+                    volumeByPath.removeValue(forKey: key)
+                    indexByPath.removeValue(forKey: key)
+                } else {
+                    volumeByPath[key] = volume
+                }
+            }
+        }
+
+        var lastMatchedNCXIndex = -1
+        var matchedCount = 0
+        var updated = nav
+        for i in updated.indices {
+            let key = updated[i].path
+            guard let ncxIndex = indexByPath[key] else { continue }
+            guard ncxIndex > lastMatchedNCXIndex else {
+                // Relative order conflict between NAV and NCX: keep original flat NAV untouched.
+                return nav
+            }
+            lastMatchedNCXIndex = ncxIndex
+            if let volume = volumeByPath[key] {
+                updated[i].volumeTitle = volume
+                matchedCount += 1
+            }
+        }
+        return matchedCount > 0 ? updated : nav
+    }
+
+    /// Assigns `volumeTitle` to ungrouped flat EPUB volume-page segments when headings,
+    /// child counts, and volume ordinals provide strong structural evidence.
+    /// Existing nested `volumeTitle` ranges are never overwritten; links and order stay intact.
+    static func applyFlatVolumeGrouping(to entries: [LocalBook.Chapter]) -> [LocalBook.Chapter] {
+        guard !entries.isEmpty else { return entries }
+        var output: [LocalBook.Chapter] = []
+        output.reserveCapacity(entries.count)
+
+        var index = 0
+        while index < entries.count {
+            if let existingVolume = entries[index].volumeTitle?.nonEmptySingleLine {
+                var item = entries[index]
+                item.volumeTitle = existingVolume
+                output.append(item)
+                index += 1
+                continue
+            }
+            let start = index
+            while index < entries.count, entries[index].volumeTitle?.nonEmptySingleLine == nil {
+                index += 1
+            }
+            let segment = Array(entries[start..<index])
+            output.append(contentsOf: groupFlatSegment(segment))
+        }
+        return output
+    }
+
+    private static func groupFlatSegment(_ segment: [LocalBook.Chapter]) -> [LocalBook.Chapter] {
+        let candidateIndices = segment.indices.filter {
+            CatalogVolumeTitleParser.isFlatEPUBVolumePageTitle(segment[$0].title)
+        }
+        guard !candidateIndices.isEmpty else { return segment }
+
+        var childCounts: [Int] = []
+        childCounts.reserveCapacity(candidateIndices.count)
+        for (pos, candidateIndex) in candidateIndices.enumerated() {
+            let nextBoundary = (pos + 1 < candidateIndices.count) ? candidateIndices[pos + 1] : segment.count
+            childCounts.append(max(0, nextBoundary - candidateIndex - 1))
+        }
+
+        let totalNonVolume = childCounts.reduce(0, +)
+        guard totalNonVolume >= 2 else { return segment }
+
+        if candidateIndices.count == 1 {
+            guard childCounts[0] >= 2 else { return segment }
+        } else {
+            let nonEmptyVolumes = childCounts.filter { $0 >= 1 }.count
+            guard nonEmptyVolumes >= max(1, candidateIndices.count - 1) else { return segment }
+        }
+
+        let ordinals = candidateIndices.compactMap { CatalogVolumeTitleParser.volumeOrdinal(from: segment[$0].title) }
+        if ordinals.count >= 2 {
+            let monotonic = zip(ordinals, ordinals.dropFirst()).allSatisfy { $0 <= $1 }
+            guard monotonic else { return segment }
+        }
+
+        var result = segment
+        for (pos, candidateIndex) in candidateIndices.enumerated() {
+            let volumeTitle = CatalogVolumeTitleParser.unwrapMatchingBrackets(segment[candidateIndex].title)
+                .nonEmptySingleLine ?? segment[candidateIndex].title
+            let end = (pos + 1 < candidateIndices.count) ? candidateIndices[pos + 1] : segment.count
+            for idx in candidateIndex..<end {
+                result[idx].volumeTitle = volumeTitle
+            }
+        }
+        return result
+    }
+
     private static func selectTOCNav(from navs: [Element]) -> Element? {
         if let explicit = navs.first(where: { el in
             let role = ((try? el.attr("role")) ?? "").lowercased()
@@ -647,6 +977,15 @@ enum EPUBPublicationParser {
             return alt
         }
         return (try? link.attr("title"))?.nonEmptySingleLine
+    }
+
+    private static func navItemLabelText(for item: Element) throws -> String? {
+        for child in item.children().array() {
+            let tag = child.tagName().lowercased()
+            guard tag != "ol" && tag != "ul" else { continue }
+            if let text = (try child.text()).nonEmptySingleLine { return text }
+        }
+        return item.ownText().nonEmptySingleLine
     }
 
     // MARK: - Path Resolution

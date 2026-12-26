@@ -510,4 +510,247 @@ struct CatalogDisplayProjectionTests {
         observer.handleDisappearStart(isInteractive: false)
         #expect(!guardState.isExiting)
     }
+
+    @Test func explicitVolumeRowsDefaultExpandCurrentVolumeReverseAndSearch() {
+        var chapters: [ChapterItem] = [
+            makeChapter(index: 0, title: "第一卷 江南", url: "", isVolume: true)
+        ]
+        for i in 1...50 {
+            chapters.append(makeChapter(index: chapters.count, title: "第\(i)章 江南篇", url: "/v1/c\(i)"))
+        }
+        chapters.append(makeChapter(index: chapters.count, title: "第二卷 山南", url: "", isVolume: true))
+        for i in 51...150 {
+            chapters.append(makeChapter(index: chapters.count, title: "第\(i)章 山南篇", url: "/v2/c\(i)"))
+        }
+
+        let snapshot = ChapterCatalogSnapshot(chapters: chapters)
+        let projection = CatalogDisplayProjection()
+        let structure = projection.volumeStructure(snapshot: snapshot, chapters: chapters)
+        #expect(structure.hasCollapsibleVolumes)
+        #expect(structure.volumeIDs.count == 2)
+
+        // With no progress: default expands volume 1 only.
+        let defaultNoProgress = structure.defaultExpandedVolumeIDs(currentChapterID: nil)
+        #expect(defaultNoProgress == [structure.volumeIDs[0]])
+
+        // Reading chapter 65 (in volume 2): default expands volume 2 only, volume 1 collapsed.
+        let currentChapter = chapters.first { $0.url == "/v2/c65" }!
+        let defaultWithProgress = structure.defaultExpandedVolumeIDs(currentChapterID: currentChapter.id)
+        #expect(defaultWithProgress == [structure.volumeIDs[1]])
+
+        let forwardSections = projection.sections(
+            snapshot: snapshot,
+            chapters: chapters,
+            keyword: "",
+            reversed: false,
+            expandedVolumeIDs: defaultWithProgress,
+            currentChapterID: currentChapter.id
+        )
+        #expect(forwardSections.count == 2)
+        #expect(forwardSections[0].header?.title == "第一卷 江南")
+        #expect(forwardSections[0].header?.totalChapterCount == 50)
+        #expect(forwardSections[0].header?.containsCurrentChapter == false)
+        #expect(!forwardSections[0].isExpanded)
+        #expect(forwardSections[0].visibleItemCount == 0)
+
+        #expect(forwardSections[1].header?.title == "第二卷 山南")
+        #expect(forwardSections[1].header?.totalChapterCount == 100)
+        #expect(forwardSections[1].header?.containsCurrentChapter == true)
+        #expect(forwardSections[1].isExpanded)
+        #expect(forwardSections[1].visibleItemCount == 100)
+
+        // Reverse keeps each volume header at the top of its section while reversing volume and chapter order.
+        let reversedSections = projection.sections(
+            snapshot: snapshot,
+            chapters: chapters,
+            keyword: "",
+            reversed: true,
+            expandedVolumeIDs: Set(structure.volumeIDs),
+            currentChapterID: currentChapter.id
+        )
+        #expect(reversedSections.map { $0.header?.title } == ["第二卷 山南", "第一卷 江南"])
+        #expect(chapters[reversedSections[0].items.first!.row.offset].title == "第150章 山南篇")
+        #expect(chapters[reversedSections[0].items.last!.row.offset].title == "第51章 山南篇")
+        #expect(chapters[reversedSections[1].items.first!.row.offset].title == "第50章 江南篇")
+
+        // Search auto-expands collapsed volume 1 and reports matched count.
+        let searchByChapter = projection.sections(
+            snapshot: snapshot,
+            chapters: chapters,
+            keyword: "第12章",
+            reversed: false,
+            expandedVolumeIDs: [],
+            currentChapterID: currentChapter.id
+        )
+        #expect(searchByChapter.count == 1)
+        #expect(searchByChapter[0].header?.title == "第一卷 江南")
+        #expect(searchByChapter[0].header?.matchedChapterCount == 1)
+        #expect(searchByChapter[0].isExpanded)
+        #expect(searchByChapter[0].visibleItemCount == 1)
+
+        // Search by volume title expands all chapters of that volume.
+        let searchByVolume = projection.sections(
+            snapshot: snapshot,
+            chapters: chapters,
+            keyword: "第一卷",
+            reversed: false,
+            expandedVolumeIDs: [],
+            currentChapterID: currentChapter.id
+        )
+        #expect(searchByVolume.count == 1)
+        #expect(searchByVolume[0].header?.matchedChapterCount == 50)
+        #expect(searchByVolume[0].visibleItemCount == 50)
+    }
+
+    @Test func inferredAndExplicitVolumeTitleGroupingHandlesLegacyTXTOnlineAndGuardsFalsePositives() {
+        // 1. Legacy TXT chapters without volumeTitle metadata (volume carried forward from "卷 · 章").
+        let legacyTXT = [
+            makeChapter(index: 0, title: "序章 引子", url: "c0.html", sourceID: "local"),
+            makeChapter(index: 1, title: "第一卷 崛起 · 第一章 初遇", url: "c1.html", sourceID: "local"),
+            makeChapter(index: 2, title: "第二章 启程", url: "c2.html", sourceID: "local"),
+            makeChapter(index: 3, title: "第二卷 破局 · 第三章 新篇", url: "c3.html", sourceID: "local"),
+            makeChapter(index: 4, title: "第四章 归途", url: "c4.html", sourceID: "local")
+        ]
+        let txtProjection = CatalogDisplayProjection()
+        let txtStructure = txtProjection.volumeStructure(snapshot: nil, chapters: legacyTXT)
+        #expect(txtStructure.hasCollapsibleVolumes)
+        #expect(txtStructure.groups.count == 3)
+        #expect(txtStructure.groups[0].header == nil)
+        #expect(txtStructure.groups[0].items.count == 1)
+        #expect(txtStructure.groups[1].header?.title == "第一卷 崛起")
+        #expect(txtStructure.groups[1].items.count == 2)
+        #expect(txtStructure.groups[1].items[0].strippedTitle == "第一章 初遇")
+        #expect(txtStructure.groups[2].header?.title == "第二卷 破局")
+        #expect(txtStructure.groups[2].items.count == 2)
+        #expect(txtStructure.groups[2].items[0].strippedTitle == "第三章 新篇")
+
+        // 2. Flat online chapters without `isVolume` stay flat (structure-first, no heuristic prefix splitting).
+        let onlinePrefixed = [
+            makeChapter(index: 0, title: "第一卷 苍穹 第一章 问剑", url: "/1"),
+            makeChapter(index: 1, title: "第一卷 苍穹 第二章 惊雷", url: "/2"),
+            makeChapter(index: 2, title: "第二卷 归墟 第三章 沧海", url: "/3"),
+            makeChapter(index: 3, title: "第二卷 归墟 第四章 破晓", url: "/4")
+        ]
+        let onlineStructure = CatalogDisplayProjection().volumeStructure(
+            snapshot: ChapterCatalogSnapshot(chapters: onlinePrefixed),
+            chapters: onlinePrefixed
+        )
+        #expect(!onlineStructure.hasCollapsibleVolumes)
+        #expect(onlineStructure.groups.count == 1)
+        #expect(onlineStructure.groups[0].header == nil)
+        #expect(onlineStructure.groups[0].items.allSatisfy { $0.strippedTitle == nil })
+
+        // 3. Explicit volumeTitle metadata (EPUB / newly imported TXT).
+        let explicitMeta = [
+            ChapterItem(sourceID: "local", title: "第一卷 起源 · 第一章 序幕", url: "p1", bookUrl: "b", index: 0, volumeTitle: "第一卷 起源"),
+            ChapterItem(sourceID: "local", title: "第二章 远行", url: "p2", bookUrl: "b", index: 1, volumeTitle: "第一卷 起源")
+        ]
+        let metaStructure = CatalogDisplayProjection().volumeStructure(snapshot: nil, chapters: explicitMeta)
+        #expect(metaStructure.hasCollapsibleVolumes)
+        #expect(metaStructure.groups.count == 1)
+        #expect(metaStructure.groups[0].header?.title == "第一卷 起源")
+        #expect(metaStructure.groups[0].items[0].strippedTitle == "第一章 序幕")
+
+        // 4. False-positive guards: clickable manga volumes without sub-chapters and ordinary titles stay flat.
+        let mangaTankobon = [
+            makeChapter(index: 0, title: "第一卷", url: "/vol1"),
+            makeChapter(index: 1, title: "第二卷", url: "/vol2"),
+            makeChapter(index: 2, title: "第三卷", url: "/vol3")
+        ]
+        #expect(!CatalogDisplayProjection().volumeStructure(snapshot: nil, chapters: mangaTankobon).hasCollapsibleVolumes)
+
+        let ordinary = [
+            makeChapter(index: 0, title: "卷首 · 山河图", url: "cover.xhtml", sourceID: "local"),
+            makeChapter(index: 1, title: "第一部手机", url: "c1.xhtml", sourceID: "local"),
+            makeChapter(index: 2, title: "第一章 第一卷的秘密", url: "c2.xhtml", sourceID: "local")
+        ]
+        #expect(!CatalogDisplayProjection().volumeStructure(snapshot: nil, chapters: ordinary).hasCollapsibleVolumes)
+    }
+
+    @Test func inferredPlaceholderVolumeHeadersShareContinuousNumberingWithNumericSearch() {
+        let chapters = [
+            makeChapter(index: 0, title: "第一卷", url: "#"),
+            makeChapter(index: 1, title: "第一章 风起", url: "/c1"),
+            makeChapter(index: 2, title: "第二章 听雨", url: "/c2"),
+            makeChapter(index: 3, title: "第二卷", url: ""),
+            makeChapter(index: 4, title: "第三章 归途", url: "/c3")
+        ]
+        let snapshot = ChapterCatalogSnapshot(chapters: chapters)
+        let onlineProjection = CatalogDisplayProjection()
+        let onlineStructure = onlineProjection.volumeStructure(snapshot: snapshot, chapters: chapters)
+        let onlineNumbering = onlineProjection.continuousNumbering(snapshot: snapshot, chapters: chapters)
+
+        let legacyProjection = CatalogDisplayProjection()
+        let legacyStructure = legacyProjection.volumeStructure(snapshot: nil, chapters: chapters)
+        let legacyNumbering = legacyProjection.continuousNumbering(snapshot: nil, chapters: chapters)
+
+        #expect(onlineNumbering.readableChapterCount == 3)
+        #expect(onlineNumbering.numbersByOffset == [nil, 1, 2, nil, 3])
+        #expect(onlineProjection.displayNumbersByOffset(
+            snapshot: snapshot, chapters: chapters, numbering: onlineNumbering, structure: onlineStructure
+        ) == [nil, 1, 2, nil, 3])
+        #expect(onlineNumbering == legacyNumbering)
+        #expect(legacyProjection.displayNumbersByOffset(
+            snapshot: nil, chapters: chapters, numbering: legacyNumbering, structure: legacyStructure
+        ) == [nil, 1, 2, nil, 3])
+
+        #expect(onlineProjection.rows(in: snapshot, keyword: "1", reversed: false).map(\.offset) == [1])
+        #expect(onlineProjection.rows(in: snapshot, keyword: "2", reversed: false).map(\.offset) == [2])
+        #expect(onlineProjection.rows(in: snapshot, keyword: "3", reversed: false).map(\.offset) == [4])
+        #expect(onlineProjection.rows(in: snapshot, keyword: "4", reversed: false).isEmpty)
+
+        #expect(legacyProjection.legacyRows(in: chapters, keyword: "1", reversed: false).map(\.offset) == [1])
+        #expect(legacyProjection.legacyRows(in: chapters, keyword: "2", reversed: false).map(\.offset) == [2])
+        #expect(legacyProjection.legacyRows(in: chapters, keyword: "3", reversed: false).map(\.offset) == [4])
+        #expect(legacyProjection.legacyRows(in: chapters, keyword: "4", reversed: false).isEmpty)
+    }
+
+    @Test func qidianFlatOnlineChaptersStayFlatWithoutHeuristicVolumeSplitting() {
+        let chapters = [
+            makeChapter(index: 0, title: "新篇 第707章 18岁那一年", url: "https://m.qidian.com/chapter/1027339371/707/"),
+            makeChapter(index: 1, title: "新篇 第712章 破晓", url: "https://m.qidian.com/chapter/1027339371/712/"),
+            makeChapter(index: 2, title: "终篇 第72章 星海深处", url: "https://m.qidian.com/chapter/1027339371/772/"),
+            makeChapter(index: 3, title: "终篇 73章 无尽长夜中远行", url: "https://m.qidian.com/chapter/1027339371/773/"),
+            makeChapter(index: 4, title: "终篇 第74章 归来", url: "https://m.qidian.com/chapter/1027339371/774/")
+        ]
+        let snapshot = ChapterCatalogSnapshot(chapters: chapters)
+        let structure = CatalogDisplayProjection().volumeStructure(snapshot: snapshot, chapters: chapters)
+
+        #expect(!structure.hasCollapsibleVolumes)
+        #expect(structure.groups.count == 1)
+        #expect(structure.groups[0].header == nil)
+        #expect(structure.groups[0].items.count == 5)
+        #expect(structure.groups[0].items.allSatisfy { $0.strippedTitle == nil })
+        #expect(!CatalogVolumeTitleParser.isStandaloneVolumeTitle("终篇 73章 无尽长夜中远行"))
+        #expect(!CatalogVolumeTitleParser.isStandaloneVolumeTitle("新篇章"))
+        #expect(!CatalogVolumeTitleParser.isStandaloneVolumeTitle("新篇的秘密"))
+    }
+
+    @Test func flatEPUBVolumePagesKeepReadableItemsAndRefreshProjectionOnSameCountUpdate() {
+        let initial = [
+            ChapterItem(sourceID: "local", title: "第1卷", url: "v1.xhtml", bookUrl: "b", index: 0),
+            ChapterItem(sourceID: "local", title: "第1章", url: "c1.xhtml", bookUrl: "b", index: 1),
+            ChapterItem(sourceID: "local", title: "第2章", url: "c2.xhtml", bookUrl: "b", index: 2)
+        ]
+        let projection = CatalogDisplayProjection()
+        let beforeToken = projection.generationToken(snapshot: nil, chapters: initial, keyword: "", conversionMode: 0)
+        let beforeStructure = projection.volumeStructure(snapshot: nil, chapters: initial)
+        #expect(!beforeStructure.hasCollapsibleVolumes)
+
+        let upgraded = [
+            ChapterItem(sourceID: "local", title: "第1卷", url: "v1.xhtml", bookUrl: "b", index: 0, volumeTitle: "第1卷"),
+            ChapterItem(sourceID: "local", title: "第1章", url: "c1.xhtml", bookUrl: "b", index: 1, volumeTitle: "第1卷"),
+            ChapterItem(sourceID: "local", title: "第2章", url: "c2.xhtml", bookUrl: "b", index: 2, volumeTitle: "第1卷")
+        ]
+        let afterToken = projection.generationToken(snapshot: nil, chapters: upgraded, keyword: "", conversionMode: 0)
+        let afterStructure = projection.volumeStructure(snapshot: nil, chapters: upgraded)
+        let numbering = projection.continuousNumbering(snapshot: nil, chapters: upgraded)
+        #expect(afterToken != beforeToken)
+        #expect(afterStructure.hasCollapsibleVolumes)
+        #expect(afterStructure.groups.count == 1)
+        #expect(afterStructure.groups[0].header?.title == "第1卷")
+        #expect(afterStructure.groups[0].items.count == 3)
+        #expect(numbering.numbersByOffset == [1, 2, 3])
+        #expect(projection.legacyRows(in: upgraded, keyword: "2", reversed: false).map(\.offset) == [1])
+    }
 }

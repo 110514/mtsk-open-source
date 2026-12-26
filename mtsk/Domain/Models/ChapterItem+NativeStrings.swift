@@ -22,7 +22,8 @@ extension ChapterItem {
                 index: chapter.index,
                 isVolume: chapter.isVolume,
                 updateTime: chapter.updateTime.map(NativeStringPool.native),
-                ruleVariables: chapter.ruleVariables
+                ruleVariables: chapter.ruleVariables,
+                volumeTitle: chapter.volumeTitle.map { pool.shared($0) }
             )
         }
     }

@@ -149,6 +149,7 @@ actor LocalBookLibraryWorker {
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation,
+                             epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
                              coverPath: publication.cover.map { "contents/" + $0 },
                              introduction: publication.introduction, tags: publication.tags, importedAt: Date())
         case .txt:
@@ -641,6 +642,65 @@ actor LocalBookLibraryWorker {
             throw error
         }
     }
+
+    struct EPUBCatalogRefreshContext: Sendable {
+        let contentsURL: URL
+        let existingBook: LocalBook
+    }
+
+    func epubCatalogRefreshContext(id: String, force: Bool) throws -> EPUBCatalogRefreshContext? {
+        let books = try load()
+        guard let book = books.first(where: { $0.id == id }), book.format == .epub else {
+            return nil
+        }
+        if !force && (book.epubCatalogVersion ?? 0) >= EPUBPublicationParser.currentCatalogVersion {
+            return nil
+        }
+        let contentsURL = directory(id).appendingPathComponent("contents", isDirectory: true)
+        guard manager.fileExists(atPath: contentsURL.path) else {
+            throw LocalBookImportError.invalid("书籍内容目录不存在，无法刷新目录。")
+        }
+        return EPUBCatalogRefreshContext(contentsURL: contentsURL, existingBook: book)
+    }
+
+    static func validateEPUBCatalogCandidate(
+        existing: LocalBook,
+        candidateNavigation: [LocalBook.Chapter],
+        contentsURL: URL
+    ) throws {
+        if !existing.navigation.isEmpty && candidateNavigation.isEmpty {
+            throw LocalBookImportError.invalid("重新解析出的目录为空，已保留原目录。")
+        }
+        var existingReadableDocs = Set<String>()
+        for entry in existing.navigation {
+            guard let target = try? LocalBookFiles.resource(entry.path, in: contentsURL),
+                  FileManager.default.fileExists(atPath: target.path) else { continue }
+            existingReadableDocs.insert(String(LocalBookFiles.documentPath(entry.path)))
+        }
+        guard !existingReadableDocs.isEmpty else { return }
+        var candidateBook = existing
+        candidateBook.navigation = candidateNavigation
+        let candidateDocs = Set(candidateBook.catalogEntries.map { String(LocalBookFiles.documentPath($0.path)) })
+        let missing = existingReadableDocs.subtracting(candidateDocs)
+        guard missing.isEmpty else {
+            throw LocalBookImportError.invalid("新目录缺少原有可读章节（\(missing.count) 处），已保留原目录。")
+        }
+    }
+
+    func commitRefreshedEPUBCatalog(
+        id: String,
+        navigation: [LocalBook.Chapter],
+        version: Int
+    ) throws -> [LocalBook] {
+        var latest = try load()
+        guard let index = latest.firstIndex(where: { $0.id == id }), latest[index].format == .epub else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        latest[index].navigation = navigation
+        latest[index].epubCatalogVersion = version
+        try save(latest)
+        return latest
+    }
 }
 
 @MainActor
@@ -655,6 +715,7 @@ final class LocalBookLibrary: ObservableObject {
     @Published private(set) var hasLoadedOnce = false
     private let worker: LocalBookLibraryWorker
     private var activeImports = 0
+    private var epubCatalogRefreshTasks: [String: Task<Bool, Error>] = [:]
     /// 书库目录：默认 Application Support/LocalBooks；测试注入临时目录。
     let rootURL: URL
 
@@ -908,6 +969,53 @@ final class LocalBookLibrary: ObservableObject {
             allowUnmatchedFallback: allowUnmatchedFallback,
             legacyCompatibility: legacyCompatibility
         )
+    }
+
+    /// Lazily upgrades legacy EPUB navigation metadata once per book when needed.
+    /// Failures preserve the original index, chapters, progress, bookmarks, and notes.
+    func refreshEPUBCatalogIfNeeded(id: String) async {
+        _ = try? await performEPUBCatalogRefresh(id: id, force: false)
+    }
+
+    /// Manually re-parses an EPUB's navigation hierarchy without altering spine, fonts, or reading progress.
+    @discardableResult
+    func rebuildEPUBCatalog(id: String) async throws -> Bool {
+        try await performEPUBCatalogRefresh(id: id, force: true)
+    }
+
+    private func performEPUBCatalogRefresh(id: String, force: Bool) async throws -> Bool {
+        if let existingTask = epubCatalogRefreshTasks[id] {
+            return try await existingTask.value
+        }
+        let worker = self.worker
+        let task = Task<Bool, Error> {
+            guard let context = try await worker.epubCatalogRefreshContext(id: id, force: force) else {
+                return false
+            }
+            let navResult = try await Task.detached(priority: .utility) {
+                try EPUBPublicationParser.parseNavigation(at: context.contentsURL)
+            }.value
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: context.existingBook,
+                candidateNavigation: navResult.navigation,
+                contentsURL: context.contentsURL
+            )
+            let updatedBooks = try await worker.commitRefreshedEPUBCatalog(
+                id: id,
+                navigation: navResult.navigation,
+                version: EPUBPublicationParser.currentCatalogVersion
+            )
+            #if DEBUG
+            let volumeCount = navResult.navigation.filter { !($0.volumeTitle?.isEmpty ?? true) }.count
+            let entryCount = updatedBooks.first(where: { $0.id == id })?.catalogEntries.count ?? 0
+            print("[EPUBCatalogRefresh] idPrefix=\(id.prefix(8)) nav=\(navResult.navigation.count) withVolume=\(volumeCount) entries=\(entryCount) force=\(force)")
+            #endif
+            self.books = updatedBooks
+            return true
+        }
+        epubCatalogRefreshTasks[id] = task
+        defer { epubCatalogRefreshTasks[id] = nil }
+        return try await task.value
     }
     @discardableResult func remove(_ book: LocalBook) async -> Bool {
         do {

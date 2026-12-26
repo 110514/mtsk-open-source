@@ -3,7 +3,7 @@ import Foundation
 /// One immutable projection per catalog replacement. Identity deliberately uses
 /// ChapterItem.id verbatim: source/book scope, URL options and volume rows survive.
 struct ChapterCatalogSnapshot: Sendable {
-    struct Row: Sendable {
+    struct Row: Equatable, Sendable {
         let offset: Int
         let id: String
         let displayTitle: String
@@ -257,6 +257,25 @@ struct CatalogContinuousNumbering: Equatable, Sendable {
         self.readableChapterCount = nextNumber
     }
 
+    init(chapters: [ChapterItem], structure: CatalogVolumeStructure) {
+        let readableOffsets = Set(structure.groups.flatMap { group in
+            group.items.map(\.row.offset)
+        })
+        var numbers: [Int?] = []
+        numbers.reserveCapacity(chapters.count)
+        var nextNumber = 0
+        for (offset, chapter) in chapters.enumerated() {
+            if chapter.isVolume || !readableOffsets.contains(offset) {
+                numbers.append(nil)
+            } else {
+                nextNumber += 1
+                numbers.append(nextNumber)
+            }
+        }
+        self.numbersByOffset = numbers
+        self.readableChapterCount = nextNumber
+    }
+
     func displayNumber(atOffset offset: Int) -> Int? {
         guard numbersByOffset.indices.contains(offset) else { return nil }
         return numbersByOffset[offset]
@@ -265,5 +284,374 @@ struct CatalogContinuousNumbering: Equatable, Sendable {
     func numberSearchText(atOffset offset: Int) -> String {
         guard let number = displayNumber(atOffset: offset) else { return "" }
         return "\(number)"
+    }
+}
+
+/// One visual section in the catalog table.
+/// - `header == nil`: ungrouped chapters (volume-less books or leading preface before volume 1), always expanded.
+/// - `header != nil`: a collapsible volume section with sticky section header metadata.
+struct CatalogDisplaySection: Equatable, Sendable {
+    struct Header: Equatable, Sendable {
+        let id: String
+        let title: String
+        let sourceOffset: Int?
+        let totalChapterCount: Int
+        /// Non-nil while search filtering is active.
+        let matchedChapterCount: Int?
+        let containsCurrentChapter: Bool
+    }
+
+    struct Item: Equatable, Sendable {
+        let row: ChapterCatalogSnapshot.Row
+        /// Cleaned chapter title when a redundant volume prefix (e.g. "第一卷 崛起 · ") is stripped inside its volume section.
+        let strippedTitle: String?
+    }
+
+    let header: Header?
+    let items: [Item]
+    let isExpanded: Bool
+
+    var visibleItemCount: Int {
+        (header == nil || isExpanded) ? items.count : 0
+    }
+}
+
+/// Immutable, per-catalog-generation volume hierarchy used to project collapsible sticky sections.
+/// Supports three structure-first layers in priority order (aligned with Legado / Readest):
+/// 1. Explicit `ChapterItem.isVolume == true` headers (online sources).
+/// 2. Explicit `ChapterItem.volumeTitle` metadata (EPUB nested TOC / TXT imports).
+/// 3. Deterministic structural fallback: non-readable placeholder volume dividers and legacy
+///    local TXT `" · "` volume prefixes. Flat clickable online chapters are never heuristically split.
+struct CatalogVolumeStructure: Sendable {
+    struct Group: Equatable, Sendable {
+        let header: CatalogDisplaySection.Header?
+        let items: [CatalogDisplaySection.Item]
+    }
+
+    let groups: [Group]
+    let hasCollapsibleVolumes: Bool
+    let volumeIDs: [String]
+    private let volumeIDByChapterID: [String: String]
+
+    init(chapters: [ChapterItem], rows: [ChapterCatalogSnapshot.Row], usesSnapshotDisplayTitles: Bool = true) {
+        let builtGroups: [Group]
+        if chapters.contains(where: \.isVolume) {
+            builtGroups = Self.buildFromExplicitVolumeRows(chapters: chapters, rows: rows, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+        } else if chapters.contains(where: { !($0.volumeTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }) {
+            builtGroups = Self.buildFromExplicitVolumeTitles(chapters: chapters, rows: rows, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+        } else {
+            builtGroups = Self.buildFromStructuralFallback(chapters: chapters, rows: rows, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+        }
+
+        self.groups = builtGroups
+        var ids: [String] = []
+        var chapterToVolume: [String: String] = [:]
+        for group in builtGroups {
+            if let header = group.header {
+                ids.append(header.id)
+                for item in group.items where chapterToVolume[item.row.id] == nil {
+                    chapterToVolume[item.row.id] = header.id
+                }
+            }
+        }
+        self.volumeIDs = ids
+        self.hasCollapsibleVolumes = !ids.isEmpty
+        self.volumeIDByChapterID = chapterToVolume
+    }
+
+    func volumeID(containingChapterID chapterID: String?) -> String? {
+        guard let chapterID else { return nil }
+        return volumeIDByChapterID[chapterID]
+    }
+
+    /// Default expansion rule: expand only the volume containing the active reading chapter;
+    /// when there is no progress (or progress is in ungrouped preface), expand the first volume.
+    func defaultExpandedVolumeIDs(currentChapterID: String?) -> Set<String> {
+        guard hasCollapsibleVolumes else { return [] }
+        if let activeVolume = volumeID(containingChapterID: currentChapterID) {
+            return [activeVolume]
+        }
+        if let first = volumeIDs.first {
+            return [first]
+        }
+        return []
+    }
+
+    func sections(
+        chapters: [ChapterItem],
+        numbering: CatalogContinuousNumbering,
+        keyword: String,
+        reversed: Bool,
+        conversionMode: Int,
+        expandedVolumeIDs: Set<String>,
+        currentChapterID: String?,
+        hasFilteredTitles: Bool
+    ) -> [CatalogDisplaySection] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeVolumeID = volumeID(containingChapterID: currentChapterID)
+        let orderedGroups = reversed ? Array(groups.reversed()) : groups
+
+        if trimmed.isEmpty {
+            return orderedGroups.map { group in
+                let orderedItems = reversed ? Array(group.items.reversed()) : group.items
+                guard let baseHeader = group.header else {
+                    return CatalogDisplaySection(header: nil, items: orderedItems, isExpanded: true)
+                }
+                let header = CatalogDisplaySection.Header(
+                    id: baseHeader.id,
+                    title: baseHeader.title,
+                    sourceOffset: baseHeader.sourceOffset,
+                    totalChapterCount: baseHeader.totalChapterCount,
+                    matchedChapterCount: nil,
+                    containsCurrentChapter: activeVolumeID == baseHeader.id
+                )
+                return CatalogDisplaySection(
+                    header: header,
+                    items: orderedItems,
+                    isExpanded: expandedVolumeIDs.contains(baseHeader.id)
+                )
+            }
+        }
+
+        // Search active: auto-expand matching sections without mutating saved user fold state.
+        var result: [CatalogDisplaySection] = []
+        result.reserveCapacity(orderedGroups.count)
+        for group in orderedGroups {
+            let headerMatches = group.header.map {
+                Self.matches($0.title, number: "", keyword: trimmed, conversionMode: conversionMode)
+            } ?? false
+            let matchedItems: [CatalogDisplaySection.Item]
+            if headerMatches {
+                matchedItems = group.items
+            } else {
+                matchedItems = group.items.filter { item in
+                    let numberText = numbering.numberSearchText(atOffset: item.row.offset)
+                    let rawTitle = chapters[item.row.offset].title
+                    if Self.matches(rawTitle, number: numberText, keyword: trimmed, conversionMode: conversionMode) {
+                        return true
+                    }
+                    if hasFilteredTitles, Self.matches(item.row.displayTitle, number: "", keyword: trimmed, conversionMode: conversionMode) {
+                        return true
+                    }
+                    if let stripped = item.strippedTitle,
+                       Self.matches(stripped, number: "", keyword: trimmed, conversionMode: conversionMode) {
+                        return true
+                    }
+                    return false
+                }
+            }
+            guard !matchedItems.isEmpty else { continue }
+            let orderedItems = reversed ? Array(matchedItems.reversed()) : matchedItems
+            if let baseHeader = group.header {
+                let header = CatalogDisplaySection.Header(
+                    id: baseHeader.id,
+                    title: baseHeader.title,
+                    sourceOffset: baseHeader.sourceOffset,
+                    totalChapterCount: baseHeader.totalChapterCount,
+                    matchedChapterCount: orderedItems.count,
+                    containsCurrentChapter: activeVolumeID == baseHeader.id
+                )
+                result.append(CatalogDisplaySection(header: header, items: orderedItems, isExpanded: true))
+            } else {
+                result.append(CatalogDisplaySection(header: nil, items: orderedItems, isExpanded: true))
+            }
+        }
+        return result
+    }
+
+    private static func matches(_ title: String, number: String, keyword: String, conversionMode: Int) -> Bool {
+        title.localizedCaseInsensitiveContains(keyword)
+            || (!number.isEmpty && number.contains(keyword))
+            || (conversionMode != 0 && ChineseConverter.convert(title, mode: conversionMode).localizedCaseInsensitiveContains(keyword))
+    }
+
+    private static func displayTitle(for row: ChapterCatalogSnapshot.Row, chapter: ChapterItem, usesSnapshotDisplayTitles: Bool) -> String {
+        usesSnapshotDisplayTitles ? row.displayTitle : ChapterCatalogSnapshot.displayTitle(chapter.title)
+    }
+
+    // MARK: - Layer 1: Explicit `isVolume == true`
+
+    private static func buildFromExplicitVolumeRows(
+        chapters: [ChapterItem],
+        rows: [ChapterCatalogSnapshot.Row],
+        usesSnapshotDisplayTitles: Bool
+    ) -> [Group] {
+        var result: [Group] = []
+        var pendingHeader: (id: String, title: String, sourceOffset: Int)?
+        var currentItems: [CatalogDisplaySection.Item] = []
+        var idOccurrences: [String: Int] = [:]
+
+        func flush() {
+            if let header = pendingHeader {
+                result.append(Group(
+                    header: .init(
+                        id: header.id,
+                        title: header.title,
+                        sourceOffset: header.sourceOffset,
+                        totalChapterCount: currentItems.count,
+                        matchedChapterCount: nil,
+                        containsCurrentChapter: false
+                    ),
+                    items: currentItems
+                ))
+            } else if !currentItems.isEmpty {
+                result.append(Group(header: nil, items: currentItems))
+            }
+            pendingHeader = nil
+            currentItems = []
+        }
+
+        for row in rows {
+            let chapter = chapters[row.offset]
+            if chapter.isVolume {
+                flush()
+                let title = displayTitle(for: row, chapter: chapter, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+                let baseID = "vol:\(row.id)"
+                let occurrence = idOccurrences[baseID, default: 0]
+                idOccurrences[baseID] = occurrence + 1
+                let uniqueID = occurrence == 0 ? baseID : "\(baseID)#\(occurrence)"
+                pendingHeader = (id: uniqueID, title: title.isEmpty ? chapter.title : title, sourceOffset: row.offset)
+            } else {
+                currentItems.append(.init(row: row, strippedTitle: nil))
+            }
+        }
+        flush()
+        return result
+    }
+
+    // MARK: - Layer 2: Explicit `chapter.volumeTitle` (EPUB / TXT)
+
+    private static func buildFromExplicitVolumeTitles(
+        chapters: [ChapterItem],
+        rows: [ChapterCatalogSnapshot.Row],
+        usesSnapshotDisplayTitles: Bool
+    ) -> [Group] {
+        var result: [Group] = []
+        var currentVolumeTitle: String?
+        var currentItems: [CatalogDisplaySection.Item] = []
+        var titleOccurrences: [String: Int] = [:]
+
+        func flush() {
+            guard !currentItems.isEmpty else {
+                currentVolumeTitle = nil
+                return
+            }
+            if let title = currentVolumeTitle {
+                let occurrence = titleOccurrences[title, default: 0]
+                titleOccurrences[title] = occurrence + 1
+                let id = "vol-title:\(title)#\(occurrence)"
+                result.append(Group(
+                    header: .init(
+                        id: id,
+                        title: title,
+                        sourceOffset: nil,
+                        totalChapterCount: currentItems.count,
+                        matchedChapterCount: nil,
+                        containsCurrentChapter: false
+                    ),
+                    items: currentItems
+                ))
+            } else {
+                result.append(Group(header: nil, items: currentItems))
+            }
+            currentVolumeTitle = nil
+            currentItems = []
+        }
+
+        for row in rows {
+            let chapter = chapters[row.offset]
+            let rawVol = chapter.volumeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let vol = (rawVol?.isEmpty == false) ? rawVol : nil
+            if vol != currentVolumeTitle {
+                flush()
+                currentVolumeTitle = vol
+            }
+            let title = displayTitle(for: row, chapter: chapter, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+            let stripped = vol.flatMap { CatalogVolumeTitleParser.stripRedundantVolumePrefix(title, volumeTitle: $0) }
+            currentItems.append(.init(row: row, strippedTitle: stripped))
+        }
+        flush()
+        return result
+    }
+
+    // MARK: - Layer 3: Deterministic Structural Fallback (Placeholder Dividers & Legacy Local TXT)
+
+    private static func buildFromStructuralFallback(
+        chapters: [ChapterItem],
+        rows: [ChapterCatalogSnapshot.Row],
+        usesSnapshotDisplayTitles: Bool
+    ) -> [Group] {
+        guard !rows.isEmpty else { return [] }
+        var built: [Group] = []
+        var currentVolumeTitle: String?
+        var currentSourceOffset: Int?
+        var currentItems: [CatalogDisplaySection.Item] = []
+        var titleOccurrences: [String: Int] = [:]
+        var nonVolumeChildCount = 0
+
+        func flush() {
+            if let title = currentVolumeTitle {
+                let occurrence = titleOccurrences[title, default: 0]
+                titleOccurrences[title] = occurrence + 1
+                built.append(Group(
+                    header: .init(
+                        id: "vol-fallback:\(title)#\(occurrence)",
+                        title: title,
+                        sourceOffset: currentSourceOffset,
+                        totalChapterCount: currentItems.count,
+                        matchedChapterCount: nil,
+                        containsCurrentChapter: false
+                    ),
+                    items: currentItems
+                ))
+            } else if !currentItems.isEmpty {
+                built.append(Group(header: nil, items: currentItems))
+            }
+            currentVolumeTitle = nil
+            currentSourceOffset = nil
+            currentItems = []
+        }
+
+        for row in rows {
+            let chapter = chapters[row.offset]
+            let title = displayTitle(for: row, chapter: chapter, usesSnapshotDisplayTitles: usesSnapshotDisplayTitles)
+            if isNonReadableVolumeDivider(chapter),
+               CatalogVolumeTitleParser.isStandaloneVolumeTitle(title) {
+                flush()
+                currentVolumeTitle = CatalogVolumeTitleParser.unwrapMatchingBrackets(title)
+                currentSourceOffset = row.offset
+            } else if chapter.sourceID == "local",
+                      let extracted = CatalogVolumeTitleParser.extractLegacyLocalTXTVolumePrefix(title) {
+                nonVolumeChildCount += 1
+                if currentVolumeTitle != extracted.volume {
+                    flush()
+                    currentVolumeTitle = extracted.volume
+                    currentSourceOffset = nil
+                }
+                currentItems.append(.init(row: row, strippedTitle: extracted.chapterTitle))
+            } else {
+                nonVolumeChildCount += 1
+                currentItems.append(.init(row: row, strippedTitle: nil))
+            }
+        }
+        flush()
+
+        let volumeGroups = built.filter { $0.header != nil }
+        let hasValidGrouping: Bool = {
+            guard !volumeGroups.isEmpty, nonVolumeChildCount >= 2 else { return false }
+            if volumeGroups.count == 1 {
+                return volumeGroups[0].items.count >= 2
+            }
+            return volumeGroups.contains { !$0.items.isEmpty }
+        }()
+
+        guard hasValidGrouping else {
+            return [Group(header: nil, items: rows.map { .init(row: $0, strippedTitle: nil) })]
+        }
+        return built
+    }
+
+    private static func isNonReadableVolumeDivider(_ chapter: ChapterItem) -> Bool {
+        ReaderCatalogCoordinator.isNonReadableVolumeDividerURL(chapter)
     }
 }

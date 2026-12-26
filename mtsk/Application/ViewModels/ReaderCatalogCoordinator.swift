@@ -12,7 +12,10 @@ enum ReaderCatalogCoordinator {
         }
 
         func isNavigation(_ chapter: ChapterItem) -> Bool {
-            if chapter.isVolume || isVolumeSentinel(url: chapter.url, title: chapter.title) { return true }
+            if ReaderCatalogCoordinator.isUnreadableVolumeHeader(chapter, detailURLMatchText: detailURLMatchText)
+                || ReaderCatalogCoordinator.isPlaceholderChapterURL(chapter.url) {
+                return true
+            }
             let trimmedTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if catalogNavigationTitles.contains(trimmedTitle) || ChapterListPlausibility.isNavigationTitle(trimmedTitle) {
                 return true
@@ -45,23 +48,36 @@ enum ReaderCatalogCoordinator {
         bookID: String
     ) -> Bool {
         if isVolumeSentinel(url: chapterURL, title: chapterTitle) { return false }
-        if let trimmedTitle = chapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let trimmedURL = chapterURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTitle = chapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedURL.isEmpty, isPlaceholderChapterURL(trimmedURL) {
+            return false
+        }
+        if !trimmedTitle.isEmpty,
            catalogNavigationTitles.contains(trimmedTitle) || ChapterListPlausibility.isNavigationTitle(trimmedTitle) {
             return false
         }
 
-        if let trimmedTitle = chapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let detailURL = ReadingDataHealth.detailURL(from: bookID)
+        if !trimmedURL.isEmpty,
+           !trimmedTitle.isEmpty,
+           CatalogVolumeTitleParser.isStandaloneVolumeTitle(ChapterCatalogSnapshot.displayTitle(trimmedTitle)),
+           let detailURL,
+           ReadingDataHealth.urlsMatch(trimmedURL, detailURL) {
+            return false
+        }
+
+        if !trimmedTitle.isEmpty,
            isLikelyReadableChapterTitle(trimmedTitle) {
             return true
         }
 
-        if let trimmedURL = chapterURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmedURL.isEmpty {
+        if !trimmedURL.isEmpty {
             if ReadingDataHealth.looksLikeBookRootURL(trimmedURL) {
                 return false
             }
 
-            if let detailURL = ReadingDataHealth.detailURL(from: bookID),
+            if let detailURL,
                ReadingDataHealth.urlsMatch(trimmedURL, detailURL) {
                 return false
             }
@@ -79,8 +95,18 @@ enum ReaderCatalogCoordinator {
         if catalogNavigationTitles.contains(trimmed) || ChapterListPlausibility.isNavigationTitle(trimmed) {
             return false
         }
+        if matchesReadableChapterHeading(trimmed) {
+            return true
+        }
+        if CatalogVolumeTitleParser.containsChapterMarker(trimmed) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesReadableChapterHeading(_ trimmed: String) -> Bool {
         if trimmed.range(
-            of: #"^第\s*[0-9一二三四五六七八九十百千万零〇两\d]+\s*[章节话幕回卷页集部篇]"#,
+            of: #"^第\s*[0-9０-９一二三四五六七八九十百千万亿零〇两\d]+\s*[章节话幕回卷页集部篇]"#,
             options: .regularExpression
         ) != nil {
             return true
@@ -92,7 +118,7 @@ enum ReaderCatalogCoordinator {
             return true
         }
         if trimmed.range(
-            of: #"^(chapter\s*\d+|\d+(\.\d+)?\s*(页|章|话|回|集)?)$"#,
+            of: #"^(chapter\s*\d+|\d+(\.\d+)?\s*(?:页|章|话|回|集)|\d+(\.\d+)?$)"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil {
             return true
@@ -159,6 +185,57 @@ enum ReaderCatalogCoordinator {
 
     static func isCatalogNavigationChapter(_ chapter: ChapterItem, bookID: String) -> Bool {
         NavigationClassifier(bookID: bookID).isNavigation(chapter)
+    }
+
+    static func isPlaceholderChapterURL(_ rawURL: String?) -> Bool {
+        let trimmed = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty
+            || trimmed.hasPrefix("#")
+            || trimmed.lowercased().hasPrefix("javascript:")
+    }
+
+    static func isNonReadableVolumeDividerURL(
+        _ chapter: ChapterItem,
+        detailURLMatchText: String? = nil
+    ) -> Bool {
+        if isPlaceholderChapterURL(chapter.url)
+            || isVolumeSentinel(url: chapter.url, title: chapter.title) {
+            return true
+        }
+        guard chapter.sourceID != "local",
+              chapter.ruleVariables[XBSKernelService.catalogPageChapterKey] != "1" else {
+            return false
+        }
+        let trimmedURL = chapter.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = normalizedChapterURLMatchText(trimmedURL)
+        if !normalized.isEmpty {
+            // 香色 XBS 书源的 chapter.detailUrl 存的是章节自身正文 URL，不可当成书籍详情页父级。
+            for parentURL in [chapter.baseUrl, chapter.bookUrl] {
+                if let parentURL,
+                   !parentURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   normalizedChapterURLMatchText(parentURL) == normalized {
+                    return true
+                }
+            }
+        }
+        if let detailURLMatchText, !detailURLMatchText.isEmpty,
+           ReadingDataHealth.normalizedURLMatchText(trimmedURL) == detailURLMatchText {
+            return true
+        }
+        return false
+    }
+
+    static func isUnreadableVolumeHeader(
+        _ chapter: ChapterItem,
+        detailURLMatchText: String? = nil
+    ) -> Bool {
+        if chapter.isVolume || isVolumeSentinel(url: chapter.url, title: chapter.title) {
+            return true
+        }
+        if CatalogVolumeTitleParser.isStandaloneVolumeTitle(ChapterCatalogSnapshot.displayTitle(chapter.title)) {
+            return isNonReadableVolumeDividerURL(chapter, detailURLMatchText: detailURLMatchText)
+        }
+        return false
     }
 
     /// Legado gives a volume without a URL the identity `title + nodeIndex`.
