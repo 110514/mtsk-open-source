@@ -146,6 +146,7 @@ struct XBSRequest: Sendable, Equatable {
         case .bookDetail, .searchShudan, .shudanDetail, .relatedWord: return 864_000
         case .chapterList: return 600
         case .chapterContent: return 86_400_000
+        case .paraCount: return 0
         case .bookWorld, .shudanList: return 86_400
         case .shupingList: return 3_600
         case .shupingHome: return 60

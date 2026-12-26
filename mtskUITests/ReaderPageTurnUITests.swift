@@ -30,7 +30,17 @@ final class ReaderPageTurnUITests: XCTestCase {
     private var expectedPolicy = ""
 
     private func openReader(mode: Int, reduced: Bool, follows: Bool = true,
-                            tapAnimation: Bool = true, longChapters: Bool = true) throws -> Page {
+                            tapAnimation: Bool = true, longChapters: Bool = true, paragraphs: Bool = false) throws -> Page {
+        try enterReader(mode: mode, reduced: reduced, follows: follows, tapAnimation: tapAnimation,
+                        longChapters: longChapters, paragraphs: paragraphs)
+        let page = try waitForPage(chapter: 0, index: 0, timeout: 20)
+        XCTAssertTrue(page.text.contains("第一章正文"))
+        if longChapters { XCTAssertGreaterThanOrEqual(page.count, 4) }
+        return page
+    }
+
+    private func enterReader(mode: Int, reduced: Bool, follows: Bool, tapAnimation: Bool,
+                             longChapters: Bool, paragraphs: Bool) throws {
         continueAfterFailure = false
         let layout: [String: Any] = [
             "tr_turnPageType": mode, "tr_fontSize": 22,
@@ -44,6 +54,7 @@ final class ReaderPageTurnUITests: XCTestCase {
                                "-ui.homeDock.mode.v2", "1",
                                "-discover.displayMode", "curated"]
         if longChapters { app.launchArguments.append("-ui-test-long-reader-pages") }
+        if paragraphs { app.launchArguments.append("-ui-test-paragraph-fixture") }
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-reading-flow-\(UUID().uuidString).sqlite"
         app.launchEnvironment["MTSK_UI_READER_LAYOUT"] = String(decoding: data, as: UTF8.self)
         app.launchEnvironment["MTSK_UI_PAGE_TURN_REDUCE_MOTION"] = reduced ? "1" : "0"
@@ -73,10 +84,6 @@ final class ReaderPageTurnUITests: XCTestCase {
         let ready = expectation(for: NSPredicate(format: "enabled == YES AND hittable == YES"), evaluatedWith: start)
         wait(for: [ready], timeout: 10)
         start.tap()
-        let page = try waitForPage(chapter: 0, index: 0, timeout: 20)
-        XCTAssertTrue(page.text.contains("第一章正文"))
-        if longChapters { XCTAssertGreaterThanOrEqual(page.count, 4) }
-        return page
     }
 
     // 转场可能同时暴露预加载的相邻页。只接受唯一可触达且连续稳定的正文。
@@ -142,6 +149,43 @@ final class ReaderPageTurnUITests: XCTestCase {
         try drag(forward: false, vertical: mode == 2)
         let restored = try waitForPage(chapter: 0, index: 0)
         XCTAssertEqual(restored, first)
+    }
+
+    func testXBSParagraphReviewWithoutRepagination() throws {
+        let page = try openReader(mode: 0, reduced: false, paragraphs: true)
+        let bubble = app.buttons["reader.paragraph.0"].firstMatch
+        XCTAssertTrue(bubble.waitForExistence(timeout: 12))
+        XCTAssertTrue(bubble.isHittable)
+        XCTAssertFalse(app.buttons["reader.paragraph.1"].exists)
+        func capture(_ name: String) {
+            let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            image.name = name
+            image.lifetime = .keepAlways
+            add(image)
+        }
+        capture("xbs-reader")
+        bubble.tap()
+        XCTAssertTrue(app.navigationBars["段评"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["纸上春天"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["读到这里，刚好下起了雨。"].exists)
+        let excerpt = app.descendants(matching: .any)["paragraph.excerpt"].firstMatch
+        XCTAssertTrue(excerpt.label.contains("第一章正文"))
+        capture("xbs-sheet")
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertEqual(try waitForPage(chapter: 0, index: 0), page)
+        try drag(vertical: false)
+        let next = try waitForPage(chapter: 0, index: 1)
+        XCTAssertEqual(next.count, page.count)
+        XCTAssertFalse(bubble.exists && bubble.isHittable)
+    }
+
+    func testXBSParagraphReviewWhileScrolling() throws {
+        try enterReader(mode: 3, reduced: false, follows: true, tapAnimation: true, longChapters: true, paragraphs: true)
+        let bubble = app.buttons["reader.paragraph.0"].firstMatch
+        XCTAssertTrue(bubble.waitForExistence(timeout: 20))
+        bubble.tap()
+        XCTAssertTrue(app.navigationBars["段评"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["读到这里，刚好下起了雨。"].waitForExistence(timeout: 8))
     }
 
     func testCurlSwipeWithTapAnimationOff() throws {

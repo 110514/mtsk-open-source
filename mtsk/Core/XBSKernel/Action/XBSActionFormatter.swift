@@ -36,7 +36,7 @@ enum XBSActionFormatter {
     ) throws -> Any {
         guard let response else {
             // 列表类动作取不到列表时 parse1 没有结果（`parse2:` 失败），报得具体一点。
-            let isList = ![.bookDetail, .chapterContent].contains(config.actionID)
+            let isList = ![.bookDetail, .chapterContent, .paraCount].contains(config.actionID)
             throw XBSActionError.invalidResponse(isList ? "列表为空" : "没有返回数据")
         }
         var keptHTML = XBSResponseParser.keptHTMLKeys(config)
@@ -55,6 +55,9 @@ enum XBSActionFormatter {
         // 字符串正文先包成字典，和字典形式一起清洗。
         let shaped: Any = config.actionID == .chapterContent && response is String ? ["content": response] : response
         let cleaned = clean(shaped, keptHTML: keptHTML, regex: source.removeHtmlRegex)
+        if config.isParagraphList, let list = (cleaned as? [String: Any])?["list"] as? [Any], list.isEmpty {
+            return cleaned
+        }
         try check(cleaned, actionID: config.actionID, sourceType: source.sourceType)
         let blocked = config.actionID == .bookWorld ? appDefaults.dictionary(forKey: "forbidBookKeys") : nil
         return format(cleaned, actionID: config.actionID, host: source.sourceUrl, keyWord: keyWord,
@@ -84,6 +87,10 @@ enum XBSActionFormatter {
 
     static func check(_ response: Any?, actionID: XBSActionID, sourceType: String? = nil) throws {
         switch actionID {
+        case .paraCount:
+            guard response is String || (response as? [String: Any])?["content"] != nil else {
+                throw XBSActionError.invalidResponse("没有段评计数")
+            }
         case .bookDetail:
             guard response is [String: Any] else { throw XBSActionError.invalidResponse("详情不是字典") }
         case .chapterContent:
@@ -154,7 +161,7 @@ enum XBSActionFormatter {
                 return chapter
             }
             return dict
-        case .chapterContent:
+        case .chapterContent, .paraCount:
             if let text = response as? String { return ["content": text] }
             return response
         case .relatedWord:

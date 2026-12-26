@@ -315,10 +315,17 @@ struct XBSReviewListView: View {
     }
 }
 
-private struct XBSReviewRow: View {
+struct XBSReviewRow: View {
     let sourceID: String
     let review: XBSReview
+    var isParagraph = false
     @State private var expanded = false
+
+    private var displayTime: String? {
+        guard isParagraph, let value = review.time, let seconds = Double(value),
+              seconds.isFinite, seconds > 0, seconds < 253402300800 else { return review.time }
+        return Date(timeIntervalSince1970: seconds).formatted(date: .abbreviated, time: .shortened)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -330,9 +337,12 @@ private struct XBSReviewRow: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     if let author = review.author { Text(author).appFont(size: 13, weight: .medium) }
-                    if let time = review.time { Text(time).appFont(size: 11).foregroundStyle(.tertiary) }
+                    if let time = displayTime { Text(time).appFont(size: 11).foregroundStyle(.tertiary) }
                 }
                 Spacer(minLength: 0)
+                if isParagraph, let likes = review.score {
+                    Label(likes, systemImage: "hand.thumbsup").appFont(size: 12).foregroundStyle(.secondary)
+                }
                 if let replies = review.replyCount {
                     Label(replies, systemImage: "bubble.left").appFont(size: 12).foregroundStyle(.secondary)
                 }

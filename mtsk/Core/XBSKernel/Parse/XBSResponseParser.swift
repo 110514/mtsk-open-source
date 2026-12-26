@@ -86,13 +86,14 @@ enum XBSResponseParser {
     ) throws -> [String: Any]? {
         var result: [String: Any]
         if let listRule = config.rule("list") {
-            switch try XBSRuleEvaluator.value(of: listRule, in: response, ruleKey: "list", removeHtml: false, context: context) {
+            switch try XBSRuleEvaluator.value(of: listRule, in: response, ruleKey: "list", removeHtml: false,
+                                              context: context, preserveEmptyList: config.isParagraphList) {
             case let dict as [String: Any]:
                 if let list = dict["list"] as? [Any] {
                     context.diagnostics?.recordListNodes(list.count)
                 }
                 result = dict
-            case let array as [Any] where !array.isEmpty:
+            case let array as [Any] where !array.isEmpty || config.isParagraphList:
                 // `parse2:`（0x1000ca854）只在 skipCount 小于条数时才跳过；不小于就整表保留，不是清空。
                 let skipCount = XBSValue.int(config.moreKeys["skipCount"]?.foundationValue) ?? 0
                 let skip = skipCount > 0 && skipCount < array.count ? skipCount : 0
@@ -100,7 +101,7 @@ enum XBSResponseParser {
                 context.diagnostics?.recordListNodes(kept.count)
                 // `parseNormalNode:` 一个字段都没取到时返回空，`parse2:` 不把它放进列表（表格里的空格子、装饰行就这样被跳过）。
                 result = ["list": try kept.compactMap { node -> [String: Any]? in
-                    let item = try fields(of: node, config: config, keptHTML: keptHTML, includeContent: false, context: context)
+                    let item = try fields(of: node, config: config, keptHTML: keptHTML, includeContent: config.isParagraphList, context: context)
                     return item.isEmpty ? nil : item
                 }]
             default:
