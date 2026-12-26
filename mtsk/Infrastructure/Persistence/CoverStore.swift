@@ -127,8 +127,12 @@ actor CoverStore {
                 }
                 imageData = transformed
             } else {
+                // 部分图片 CDN（例如拷贝漫画的 s*.mangafunb.fun 节点）把 JPEG/PNG 以
+                // `binary/octet-stream` 下发，Content-Type 不可信：不是 image/* 时用文件头
+                // 确认确实是图片，避免把 HTML 错误页写进封面缓存，同时不再误杀这类封面。
                 if let mimeType = response.mimeType?.lowercased(),
-                   !mimeType.hasPrefix("image/") {
+                   !mimeType.hasPrefix("image/"),
+                   !Self.looksLikeImageData(data) {
                     return .permanentFailure
                 }
                 imageData = data
@@ -143,6 +147,25 @@ actor CoverStore {
         } catch {
             return .transientFailure
         }
+    }
+
+    /// 按文件头判断字节是否像图片（JPEG / PNG / GIF / WebP / BMP / TIFF / HEIC·AVIF 等 `ftyp` 容器）。
+    /// 只用于 Content-Type 不是 `image/*` 时兜底放行，最终仍由图片解码器校验。
+    static func looksLikeImageData(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(16))
+        guard bytes.count >= 4 else { return false }
+        if bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF { return true } // JPEG
+        if bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 { return true } // PNG
+        if bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 { return true } // GIF
+        if bytes[0] == 0x42, bytes[1] == 0x4D { return true } // BMP
+        if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes.count >= 12,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 { return true } // WebP
+        if bytes[0] == 0x49, bytes[1] == 0x49, bytes[2] == 0x2A, bytes[3] == 0x00 { return true } // TIFF LE
+        if bytes[0] == 0x4D, bytes[1] == 0x4D, bytes[2] == 0x00, bytes[3] == 0x2A { return true } // TIFF BE
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 { return true } // HEIC / AVIF
+        return false
     }
 
     private func coverRequestKey(remoteURLString: String, cacheKeySalt: String?) -> String {
