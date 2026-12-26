@@ -441,20 +441,29 @@ enum ReadingDataHealth {
         looksLikeBookRootURL(matchText: normalizedURLMatchText(url))
     }
 
+    private static let chapterPathURLPattern = try! NSRegularExpression(pattern: [
+        #"(^|/)(chapter|chap|read|section)(/|$)"#,
+        #"/\d+/\d+(\.html?)?$"#
+    ].map { "(?:\($0))" }.joined(separator: "|"))
+
     private static let bookRootURLPattern = try! NSRegularExpression(pattern: [
         #"/novel/\d+(\.html)?$"#,
         #"(^|/)(book|novel)/\d+(\.html)?$"#,
         #"(^|/)(api/)?(book|novel|comic|manga)/detail/\d+(\.html?)?$"#,
         #"(^|/)detail/\d+(\.html?)?$"#,
-        #"(^|/)\d+$"#,
+        #"^(?:[^/]+/)?\d+$"#,
         #"(^|/)\d+_\d+$"#,
         #"(^|/)\d+/index([_-]\d+)?\.html$"#,
         #"(^|/)\d+_\d+/index([_-]\d+)?\.html$"#
     ].map { "(?:\($0))" }.joined(separator: "|"))
 
     static func looksLikeBookRootURL(matchText: String) -> Bool {
-        matchText.hasSuffix("/catalog") || bookRootURLPattern.firstMatch(
-            in: matchText, range: NSRange(matchText.startIndex..., in: matchText)
+        let range = NSRange(matchText.startIndex..., in: matchText)
+        if chapterPathURLPattern.firstMatch(in: matchText, range: range) != nil {
+            return false
+        }
+        return matchText.hasSuffix("/catalog") || bookRootURLPattern.firstMatch(
+            in: matchText, range: range
         ) != nil
     }
 

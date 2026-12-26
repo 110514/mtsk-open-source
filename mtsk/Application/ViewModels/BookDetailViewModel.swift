@@ -210,14 +210,18 @@ final class BookDetailViewModel: ObservableObject {
 
     private(set) var hasTextCatalogFailure = false
 
-    func makeReaderViewModel() async -> ReaderViewModel? {
+    func makeReaderViewModel(startingAt requested: ChapterItem? = nil) async -> ReaderViewModel? {
         guard !isLocalBook else { return nil }
         hasTextCatalogFailure = false
         guard supportsTextReader else { return nil }
         guard let detail = detail else { return nil }
         let trace = appLogger.map { ReaderOpeningTrace(logger: $0) }
         trace?.mark("entry")
-        let seed = await buildReaderSeed(for: detail, loadChapterListImmediately: true, allowCachedProgress: true)
+        let seed = await buildReaderSeed(
+            for: detail,
+            loadChapterListImmediately: true,
+            allowCachedProgress: requested == nil
+        )
         trace?.mark("seedReady", count: seed.chapters.count)
         guard !Task.isCancelled else { return nil }
         guard !seed.isBlocked else {
@@ -227,12 +231,15 @@ final class BookDetailViewModel: ObservableObject {
             return nil
         }
         accessFailure = nil
+        let startChapter = requested.flatMap { pick in
+            seed.chapters.first { $0.id == pick.id || chapterURLMatches($0.url, pick.url) } ?? pick
+        } ?? seed.chapter
         let initialCatalog: ChapterCatalogSnapshot?
         if let prepared = seed.catalogSnapshot {
             initialCatalog = prepared
         } else {
             initialCatalog = try? await ChapterCatalogSnapshot.prepare(
-                chapters: seed.chapters.isEmpty ? [seed.chapter] : seed.chapters)
+                chapters: seed.chapters.isEmpty ? [startChapter] : seed.chapters)
         }
         guard let initialCatalog, !Task.isCancelled else { return nil }
         return ReaderViewModel(
@@ -243,7 +250,7 @@ final class BookDetailViewModel: ObservableObject {
             bookCoverLocalPath: customCoverLocalPath,
             bookDetailURL: detail.url ?? item.detailUrl,
             chapterListURL: resolvedChapterListURL(for: detail),
-            chapter: seed.chapter,
+            chapter: startChapter,
             chapters: seed.chapters,
             initialCatalogSnapshot: initialCatalog,
             chapterListLoader: seed.chapterListLoader,
@@ -257,6 +264,7 @@ final class BookDetailViewModel: ObservableObject {
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
             bookExtraRepository: bookExtraRepository,
+            restoreSavedProgress: requested == nil,
             initialTocHTML: detail.tocHtml ?? detail.infoHtml,
             isPersistedBookshelfEntry: isInBookshelf,
             switchBookSourceUseCase: switchBookSourceUseCase,

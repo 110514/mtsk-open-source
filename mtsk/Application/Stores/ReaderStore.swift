@@ -1098,8 +1098,9 @@ final class ReaderStore: ObservableObject {
             let progress = try await progressService.fetch(bookID: bookID)
             openingTrace?.mark("progressFetched")
             guard isCurrentChapterLoad(loadGeneration) else { return }
-            let preferredURL = didBootstrapProgress ? currentChapter.url : progress?.chapterURL
-            let preferredTitle = didBootstrapProgress ? currentChapter.title : progress?.chapterTitle
+            let shouldUseSavedPreferredChapter = !didBootstrapProgress && restoreSavedProgressOnInitialLoad
+            let preferredURL = shouldUseSavedPreferredChapter ? progress?.chapterURL : currentChapter.url
+            let preferredTitle = shouldUseSavedPreferredChapter ? progress?.chapterTitle : currentChapter.title
 
             if chapters.count <= 1, !didBootstrapProgress, restoreSavedProgressOnInitialLoad,
                let progress, let savedChapter = openingChapter(from: progress) {
