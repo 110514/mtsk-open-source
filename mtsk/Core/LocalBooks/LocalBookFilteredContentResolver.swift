@@ -19,6 +19,10 @@ enum LocalBookFilteredContentResolver {
         return cache
     }()
 
+    static func clearCache() {
+        resultCache.removeAllObjects()
+    }
+
     static func resolveCached(
         cacheKey: String,
         text: String,

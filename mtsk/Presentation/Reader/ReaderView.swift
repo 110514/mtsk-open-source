@@ -257,6 +257,7 @@ private struct ReaderScreen: View {
     /// 最近一次请求开始听书的时间，只用来记录“点击到第一句朗读”的耗时。
     @State private var readAloudStartRequestedAt: Date?
     @State private var contentFilterRevisionAtOpen = 0
+    @State private var pendingInPlaceAnchor: (chapterID: String, oldText: String, oldOffset: Int)?
     @State private var filteredCatalog: (key: CatalogFilterKey, snapshot: ChapterCatalogSnapshot)?
     private struct CatalogFilterKey: Equatable {
         let generation: UUID
@@ -858,8 +859,13 @@ private struct ReaderScreen: View {
                     config.rules.insert(rule, at: 0)
                 }
                 if saved {
+                    captureInPlaceAnchorForCurrentChapter()
+                    let previousKey = readerTextUpdateKey
                     Task {
-                        _ = await viewModel.applyContentFilterChange()
+                        let applied = await viewModel.applyContentFilterChange()
+                        if !applied || readerTextUpdateKey == previousKey {
+                            pendingInPlaceAnchor = nil
+                        }
                         await showToast("已添加净化规则")
                     }
                 } else {
@@ -1080,6 +1086,7 @@ private struct ReaderScreen: View {
             catalogSession.invalidate()
             isCatalogInteractiveDismissing = false
             textNavigation.cancel()
+            pendingInPlaceAnchor = nil
             pendingBookmarkJump = nil
             pendingBookmarkShouldMaterialize = true
             pendingEdgeRecenter = nil
@@ -1110,6 +1117,7 @@ private struct ReaderScreen: View {
         .readerOnChange(of: viewModel.bookID) { newBookID in
             scrollEdgeLoad?.task.cancel()
             scrollEdgeLoad = nil
+            pendingInPlaceAnchor = nil
             clearChapterCacheBatch()
             let oldBookID = readAloudTrackedBookID ?? ""
             readerPreferences.inheritDialogueHighlight(from: oldBookID, to: newBookID)
@@ -1134,6 +1142,7 @@ private struct ReaderScreen: View {
                 pendingBookmarkShouldMaterialize = true
             }
             resetReaderPageStateForChapter()
+            pendingInPlaceAnchor = nil
             progressCommitGate.resetForChapterSwitch()
             currentPageLocation = .initial
             visibleChapterContext = nil
@@ -1146,6 +1155,9 @@ private struct ReaderScreen: View {
             }
             syncBookmarkState()
             showTutorialNudge = false
+        }
+        .readerOnChange(of: effectiveFanjianMode) { _ in
+            captureInPlaceAnchorForCurrentChapter()
         }
         // 书签按「页首内容偏移」定位：章节、页码或页内容区间一变，右上角图标就重新判断「添加 / 取消」。
         .readerOnChange(of: ReaderBookmarkAnchor(
@@ -2940,7 +2952,95 @@ private struct ReaderScreen: View {
 
     private func reloadContentAfterFilterEdit() {
         guard ReaderContentFilterSnapshot.shared.currentRevision != contentFilterRevisionAtOpen else { return }
-        Task { _ = await viewModel.applyContentFilterChange() }
+        captureInPlaceAnchorForCurrentChapter()
+        let previousKey = readerTextUpdateKey
+        Task {
+            let applied = await viewModel.applyContentFilterChange()
+            if !applied || readerTextUpdateKey == previousKey {
+                pendingInPlaceAnchor = nil
+            }
+        }
+    }
+
+    private func currentInPlaceAnchorOffset(for chapterID: String) -> Int? {
+        guard currentPageLocationChapterID == chapterID else { return nil }
+        return max(0, currentPageLocation.textOffset)
+    }
+
+    private func captureInPlaceAnchorForCurrentChapter() {
+        let chapterID = viewModel.currentChapter.id
+        // 繁简切换回调触发时 readerTextUpdateKey 已切到新模式，按同章已渲染前缀取旧显示文本。
+        guard readerDisplayKey.hasPrefix("\(chapterID)|"),
+              !readerDisplayText.isEmpty,
+              let offset = currentInPlaceAnchorOffset(for: chapterID) else {
+            return
+        }
+        pendingInPlaceAnchor = (chapterID: chapterID, oldText: readerDisplayText, oldOffset: offset)
+    }
+
+    private static func mappedTextAnchorOffset(
+        from oldOffset: Int,
+        oldText: String,
+        to newText: String
+    ) -> Int {
+        let oldLength = oldText.utf16.count
+        let newLength = newText.utf16.count
+        guard newLength > 0 else { return 0 }
+        let clampedOld = min(max(oldOffset, 0), max(oldLength, 0))
+        guard clampedOld > 0 else { return 0 }
+        if oldText == newText || oldLength == newLength {
+            return clampedOld
+        }
+        let ratio = Double(clampedOld) / Double(max(oldLength, 1))
+        let estimated = min(max(Int((ratio * Double(newLength)).rounded()), 0), max(newLength - 1, 0))
+        let nsOld = oldText as NSString
+        let sampleLen = min(16, max(0, oldLength - clampedOld))
+        if sampleLen >= 4 {
+            let sample = nsOld.substring(with: NSRange(location: clampedOld, length: sampleLen))
+            let nsNew = newText as NSString
+            // 先在局部 ±256 窗口内查找，未命中时再扫描全文选择最接近比例估计位置的命中。
+            let searchStart = max(0, min(clampedOld, newLength) - 256)
+            let searchEnd = min(newLength, max(clampedOld, 0) + 256)
+            if searchEnd > searchStart {
+                let localHit = nsNew.range(of: sample, options: [], range: NSRange(location: searchStart, length: searchEnd - searchStart))
+                if localHit.location != NSNotFound {
+                    return localHit.location
+                }
+            }
+            var bestLocation: Int?
+            var bestDistance = Int.max
+            var cursor = 0
+            while cursor < newLength {
+                let hit = nsNew.range(of: sample, options: [], range: NSRange(location: cursor, length: newLength - cursor))
+                if hit.location == NSNotFound { break }
+                let distance = abs(hit.location - estimated)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestLocation = hit.location
+                }
+                cursor = hit.location + max(hit.length, 1)
+            }
+            if let bestLocation {
+                return bestLocation
+            }
+        }
+        return estimated
+    }
+
+    private func applyPendingInPlaceAnchor(for newDisplayText: String) {
+        guard let pending = pendingInPlaceAnchor else { return }
+        pendingInPlaceAnchor = nil
+        guard pending.chapterID == viewModel.currentChapter.id, !newDisplayText.isEmpty else { return }
+        let mappedOffset = Self.mappedTextAnchorOffset(
+            from: pending.oldOffset,
+            oldText: pending.oldText,
+            to: newDisplayText
+        )
+        textNavigation.begin(
+            chapterID: pending.chapterID,
+            offset: mappedOffset,
+            allowsBoundaryConfirmation: true
+        )
     }
 
     private func jumpToAnnotation(_ entry: BookAnnotationEntry) {
@@ -5844,6 +5944,7 @@ private struct ReaderScreen: View {
             readerDisplayKey = key
             readerDisplayText = rawText
             readerDisplayAttributedText = cachedAttributed
+            applyPendingInPlaceAnchor(for: rawText)
             return
         }
 
@@ -5860,6 +5961,7 @@ private struct ReaderScreen: View {
         readerDisplayKey = key
         readerDisplayText = converted.0
         readerDisplayAttributedText = converted.1
+        applyPendingInPlaceAnchor(for: converted.0)
     }
 
     private func refreshBatteryInfo() {

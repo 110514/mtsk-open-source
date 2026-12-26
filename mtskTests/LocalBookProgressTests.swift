@@ -323,4 +323,102 @@ struct LocalBookProgressTests {
         #expect(persisted.textOffset == 80)
         #expect(persisted.lastReadAt == t3.addingTimeInterval(10))
     }
+
+    /// 显式指定 initialChapter 打开本地书时，在目标页真正确认前禁止保存覆盖原书进度；确认后允许写入新位置。
+    @MainActor
+    @Test func explicitInitialChapterGuardsOriginalProgressUntilConfirmed() async throws {
+        #expect(LocalCatalogJumpDecision.awaitsInitialTargetConfirmation(hasInitialChapter: true, isEPUB: false, hasInitialChapterPath: false))
+        #expect(LocalCatalogJumpDecision.awaitsInitialTargetConfirmation(hasInitialChapter: false, isEPUB: true, hasInitialChapterPath: true))
+        #expect(!LocalCatalogJumpDecision.awaitsInitialTargetConfirmation(hasInitialChapter: false, isEPUB: false, hasInitialChapterPath: false))
+        #expect(!LocalCatalogJumpDecision.canPersistProgress(awaitsInitialTargetConfirmation: true, catalogWasRebuilt: false, hasActiveCatalogJump: false, hasBlockingError: false))
+        #expect(!LocalCatalogJumpDecision.canPersistProgress(awaitsInitialTargetConfirmation: false, catalogWasRebuilt: false, hasActiveCatalogJump: true, hasBlockingError: false))
+        #expect(!LocalCatalogJumpDecision.canPersistProgress(awaitsInitialTargetConfirmation: false, catalogWasRebuilt: false, hasActiveCatalogJump: false, hasBlockingError: true))
+        #expect(LocalCatalogJumpDecision.canPersistProgress(awaitsInitialTargetConfirmation: false, catalogWasRebuilt: false, hasActiveCatalogJump: false, hasBlockingError: false))
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-progress-initial-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let fileA = root.appendingPathComponent("book-a.txt")
+        let chaptersText = (1...6).map { "第\($0)章\n第\($0)章正文内容足够长以供定位。" }.joined(separator: "\n")
+        try Data(chaptersText.utf8).write(to: fileA)
+
+        let libURL = root.appendingPathComponent("Library", isDirectory: true)
+        let library = LocalBookLibrary(rootURL: libURL)
+        await library.load()
+        try await library.importFile(fileA)
+        let bookA = try #require(library.books.first { $0.title == "book-a" })
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let savedOriginal = await library.saveProgress(
+            id: bookA.id,
+            chapter: 1,
+            progression: 0.3,
+            resourcePath: nil,
+            textOffset: 120,
+            refreshShelf: true,
+            eventTime: t1,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedOriginal)
+
+        let awaitsBeforeConfirm = LocalCatalogJumpDecision.awaitsInitialTargetConfirmation(
+            hasInitialChapter: true,
+            isEPUB: false,
+            hasInitialChapterPath: false
+        )
+        if LocalCatalogJumpDecision.canPersistProgress(
+            awaitsInitialTargetConfirmation: awaitsBeforeConfirm,
+            catalogWasRebuilt: false,
+            hasActiveCatalogJump: false,
+            hasBlockingError: false
+        ) {
+            await library.saveProgress(
+                id: bookA.id,
+                chapter: 4,
+                progression: 0.0,
+                resourcePath: nil,
+                textOffset: 0,
+                refreshShelf: true,
+                eventTime: t1.addingTimeInterval(10),
+                readingUpdateSource: .actualReading
+            )
+        }
+
+        let beforeConfirm = LocalBookLibrary(rootURL: libURL)
+        await beforeConfirm.load()
+        let preserved = try #require(beforeConfirm.books.first { $0.id == bookA.id })
+        #expect(preserved.chapterIndex == 1)
+        #expect(preserved.textOffset == 120)
+
+        if LocalCatalogJumpDecision.canPersistProgress(
+            awaitsInitialTargetConfirmation: false,
+            catalogWasRebuilt: false,
+            hasActiveCatalogJump: false,
+            hasBlockingError: false
+        ) {
+            let savedConfirmed = await library.saveProgress(
+                id: bookA.id,
+                chapter: 4,
+                progression: 0.25,
+                resourcePath: nil,
+                textOffset: 48,
+                refreshShelf: true,
+                eventTime: t1.addingTimeInterval(20),
+                readingUpdateSource: .actualReading
+            )
+            #expect(savedConfirmed)
+        }
+
+        let afterConfirm = LocalBookLibrary(rootURL: libURL)
+        await afterConfirm.load()
+        let updated = try #require(afterConfirm.books.first { $0.id == bookA.id })
+        #expect(updated.chapterIndex == 4)
+        #expect(updated.textOffset == 48)
+    }
 }

@@ -479,4 +479,63 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         XCTAssertEqual(pureSplit.displayRange(forSourceRange: pureSplitBodyRange), NSRange(location: 0, length: pureSplitBodyRange.length))
         XCTAssertEqual(pureSplit.sourceRange(forDisplayRange: NSRange(location: 0, length: pureSplitBodyRange.length)), pureSplitBodyRange)
     }
+
+    func testClearCacheAndSameFileFragmentAcceptanceGate() {
+        let noFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: []))
+        let resolvedA = LocalBookFilteredContentResolver.resolveCached(
+            cacheKey: "book-scope-a|fj1|ch0",
+            text: "原文甲。",
+            anchors: [:],
+            filter: noFilter,
+            allowsFilter: true
+        )
+        XCTAssertEqual(resolvedA.text, "原文甲。")
+        LocalBookFilteredContentResolver.clearCache()
+        let resolvedB = LocalBookFilteredContentResolver.resolveCached(
+            cacheKey: "book-scope-a|fj1|ch0",
+            text: "原文乙。",
+            anchors: [:],
+            filter: noFilter,
+            allowsFilter: true
+        )
+        XCTAssertEqual(resolvedB.text, "原文乙。")
+
+        // 同文件多目录项：#part1 页与旧 navigationRevision 均不得提前放行 #part2。
+        XCTAssertFalse(
+            LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+                expectedChapterIndex: 0,
+                usesOriginalEPUB: false,
+                selectionChapterIndex: 0,
+                expectedAnchorOffset: 1200,
+                selectionVisibleStartOffset: 0,
+                selectionVisibleLength: 400,
+                currentNavigationRevision: 2,
+                expectedNavigationRevision: 2
+            )
+        )
+        XCTAssertFalse(
+            LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+                expectedChapterIndex: 0,
+                usesOriginalEPUB: false,
+                selectionChapterIndex: 0,
+                expectedAnchorOffset: 1200,
+                selectionVisibleStartOffset: 1100,
+                selectionVisibleLength: 400,
+                currentNavigationRevision: 1,
+                expectedNavigationRevision: 2
+            )
+        )
+        XCTAssertTrue(
+            LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+                expectedChapterIndex: 0,
+                usesOriginalEPUB: false,
+                selectionChapterIndex: 0,
+                expectedAnchorOffset: 1200,
+                selectionVisibleStartOffset: 1100,
+                selectionVisibleLength: 400,
+                currentNavigationRevision: 2,
+                expectedNavigationRevision: 2
+            )
+        )
+    }
 }
