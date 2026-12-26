@@ -269,16 +269,18 @@ final class DataAccessPerformanceRegressionTests: XCTestCase {
         try await cacheRepo.save(e3)
 
         // 1. 读命中在 lastAccessTouchInterval 内不写库，超过间隔后才刷新 last_access_at
-        let initialRow = try XCTUnwrap(try await database.query(
+        let initialRows = try await database.query(
             "SELECT last_access_at, file_path FROM chapter_cache WHERE id = ?;",
             bindings: [.text(e1.id)]
-        ).first)
+        )
+        let initialRow = try XCTUnwrap(initialRows.first)
         let initialAccess = initialRow.double("last_access_at")
         _ = try await cacheRepo.fetch(sourceID: "s1", chapterURL: e1.chapterURL, bookURL: e1.bookURL)
-        let afterQuickRead = try XCTUnwrap(try await database.query(
+        let afterQuickReadRows = try await database.query(
             "SELECT last_access_at FROM chapter_cache WHERE id = ?;",
             bindings: [.text(e1.id)]
-        ).first).double("last_access_at")
+        )
+        let afterQuickRead = try XCTUnwrap(afterQuickReadRows.first).double("last_access_at")
         XCTAssertEqual(afterQuickRead, initialAccess, accuracy: 0.0001)
 
         let staleAccess = Date().timeIntervalSince1970 - SQLiteCacheRepository.lastAccessTouchInterval - 60
@@ -287,10 +289,11 @@ final class DataAccessPerformanceRegressionTests: XCTestCase {
             bindings: [.double(staleAccess), .text(e1.id)]
         )
         _ = try await cacheRepo.fetch(sourceID: "s1", chapterURL: e1.chapterURL, bookURL: e1.bookURL)
-        let afterStaleRead = try XCTUnwrap(try await database.query(
+        let afterStaleReadRows = try await database.query(
             "SELECT last_access_at FROM chapter_cache WHERE id = ?;",
             bindings: [.text(e1.id)]
-        ).first).double("last_access_at")
+        )
+        let afterStaleRead = try XCTUnwrap(afterStaleReadRows.first).double("last_access_at")
         XCTAssertGreaterThan(afterStaleRead, staleAccess + 30)
 
         // 2. 目录角标扫描不解码正文文件；文件缺失时二次核验并清理陈旧行
@@ -300,10 +303,11 @@ final class DataAccessPerformanceRegressionTests: XCTestCase {
         let allCached = try await cacheRepo.cachedChapterIDs(sourceID: "s1", chapters: chapters, fallbackBookURL: "https://s1.example/b1")
         XCTAssertEqual(allCached, Set(chapters.map(\.id)))
 
-        let e2Row = try XCTUnwrap(try await database.query(
+        let e2Rows = try await database.query(
             "SELECT file_path FROM chapter_cache WHERE id = ?;",
             bindings: [.text(e2.id)]
-        ).first)
+        )
+        let e2Row = try XCTUnwrap(e2Rows.first)
         try fileStore.remove(filePath: e2Row.string("file_path"))
 
         let afterMissingFile = try await cacheRepo.cachedChapterIDs(sourceID: "s1", chapters: chapters, fallbackBookURL: "https://s1.example/b1")
