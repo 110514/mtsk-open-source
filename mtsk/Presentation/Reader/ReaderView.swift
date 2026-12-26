@@ -257,7 +257,7 @@ private struct ReaderScreen: View {
     /// 最近一次请求开始听书的时间，只用来记录“点击到第一句朗读”的耗时。
     @State private var readAloudStartRequestedAt: Date?
     @State private var contentFilterRevisionAtOpen = 0
-    @State private var pendingInPlaceAnchor: (chapterID: String, oldText: String, oldOffset: Int)?
+    @State private var pendingInPlaceAnchor: (chapterID: String, anchor: BookmarkContentAnchor, oldUTF16Length: Int)?
     @State private var filteredCatalog: (key: CatalogFilterKey, snapshot: ChapterCatalogSnapshot)?
     private struct CatalogFilterKey: Equatable {
         let generation: UUID
@@ -859,13 +859,8 @@ private struct ReaderScreen: View {
                     config.rules.insert(rule, at: 0)
                 }
                 if saved {
-                    captureInPlaceAnchorForCurrentChapter()
-                    let previousKey = readerTextUpdateKey
                     Task {
-                        let applied = await viewModel.applyContentFilterChange()
-                        if !applied || readerTextUpdateKey == previousKey {
-                            pendingInPlaceAnchor = nil
-                        }
+                        _ = await applyContentFilterPreservingAnchor()
                         await showToast("已添加净化规则")
                     }
                 } else {
@@ -2950,21 +2945,19 @@ private struct ReaderScreen: View {
         )
     }
 
-    private func reloadContentAfterFilterEdit() {
-        guard ReaderContentFilterSnapshot.shared.currentRevision != contentFilterRevisionAtOpen else { return }
+    private func applyContentFilterPreservingAnchor() async -> Bool {
         captureInPlaceAnchorForCurrentChapter()
         let previousKey = readerTextUpdateKey
-        Task {
-            let applied = await viewModel.applyContentFilterChange()
-            if !applied || readerTextUpdateKey == previousKey {
-                pendingInPlaceAnchor = nil
-            }
+        let applied = await viewModel.applyContentFilterChange()
+        if !applied || readerTextUpdateKey == previousKey {
+            pendingInPlaceAnchor = nil
         }
+        return applied
     }
 
-    private func currentInPlaceAnchorOffset(for chapterID: String) -> Int? {
-        guard currentPageLocationChapterID == chapterID else { return nil }
-        return max(0, currentPageLocation.textOffset)
+    private func reloadContentAfterFilterEdit() {
+        guard ReaderContentFilterSnapshot.shared.currentRevision != contentFilterRevisionAtOpen else { return }
+        Task { _ = await applyContentFilterPreservingAnchor() }
     }
 
     private func captureInPlaceAnchorForCurrentChapter() {
@@ -2972,70 +2965,34 @@ private struct ReaderScreen: View {
         // 繁简切换回调触发时 readerTextUpdateKey 已切到新模式，按同章已渲染前缀取旧显示文本。
         guard readerDisplayKey.hasPrefix("\(chapterID)|"),
               !readerDisplayText.isEmpty,
-              let offset = currentInPlaceAnchorOffset(for: chapterID) else {
+              currentPageLocationChapterID == chapterID else {
             return
         }
-        pendingInPlaceAnchor = (chapterID: chapterID, oldText: readerDisplayText, oldOffset: offset)
-    }
-
-    private static func mappedTextAnchorOffset(
-        from oldOffset: Int,
-        oldText: String,
-        to newText: String
-    ) -> Int {
-        let oldLength = oldText.utf16.count
-        let newLength = newText.utf16.count
-        guard newLength > 0 else { return 0 }
-        let clampedOld = min(max(oldOffset, 0), max(oldLength, 0))
-        guard clampedOld > 0 else { return 0 }
-        if oldText == newText || oldLength == newLength {
-            return clampedOld
-        }
-        let ratio = Double(clampedOld) / Double(max(oldLength, 1))
-        let estimated = min(max(Int((ratio * Double(newLength)).rounded()), 0), max(newLength - 1, 0))
-        let nsOld = oldText as NSString
-        let sampleLen = min(16, max(0, oldLength - clampedOld))
-        if sampleLen >= 4 {
-            let sample = nsOld.substring(with: NSRange(location: clampedOld, length: sampleLen))
-            let nsNew = newText as NSString
-            // 先在局部 ±256 窗口内查找，未命中时再扫描全文选择最接近比例估计位置的命中。
-            let searchStart = max(0, min(clampedOld, newLength) - 256)
-            let searchEnd = min(newLength, max(clampedOld, 0) + 256)
-            if searchEnd > searchStart {
-                let localHit = nsNew.range(of: sample, options: [], range: NSRange(location: searchStart, length: searchEnd - searchStart))
-                if localHit.location != NSNotFound {
-                    return localHit.location
-                }
-            }
-            var bestLocation: Int?
-            var bestDistance = Int.max
-            var cursor = 0
-            while cursor < newLength {
-                let hit = nsNew.range(of: sample, options: [], range: NSRange(location: cursor, length: newLength - cursor))
-                if hit.location == NSNotFound { break }
-                let distance = abs(hit.location - estimated)
-                if distance < bestDistance {
-                    bestDistance = distance
-                    bestLocation = hit.location
-                }
-                cursor = hit.location + max(hit.length, 1)
-            }
-            if let bestLocation {
-                return bestLocation
-            }
-        }
-        return estimated
+        let offset = max(0, currentPageLocation.textOffset)
+        pendingInPlaceAnchor = (
+            chapterID: chapterID,
+            anchor: BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: offset),
+            oldUTF16Length: readerDisplayText.utf16.count
+        )
     }
 
     private func applyPendingInPlaceAnchor(for newDisplayText: String) {
         guard let pending = pendingInPlaceAnchor else { return }
         pendingInPlaceAnchor = nil
         guard pending.chapterID == viewModel.currentChapter.id, !newDisplayText.isEmpty else { return }
-        let mappedOffset = Self.mappedTextAnchorOffset(
-            from: pending.oldOffset,
-            oldText: pending.oldText,
-            to: newDisplayText
-        )
+        let newLength = newDisplayText.utf16.count
+        let clampedOld = min(max(pending.anchor.utf16Offset, 0), max(pending.oldUTF16Length, 0))
+        let mappedOffset: Int
+        if clampedOld == 0 {
+            mappedOffset = 0
+        } else if let matched = BookmarkAnchorResolver.resolve(pending.anchor, in: newDisplayText) {
+            mappedOffset = min(matched, max(newLength - 1, 0))
+        } else if newLength == pending.oldUTF16Length {
+            mappedOffset = min(clampedOld, max(newLength - 1, 0))
+        } else {
+            let ratio = Double(clampedOld) / Double(max(pending.oldUTF16Length, 1))
+            mappedOffset = min(max(Int((ratio * Double(newLength)).rounded()), 0), max(newLength - 1, 0))
+        }
         textNavigation.begin(
             chapterID: pending.chapterID,
             offset: mappedOffset,

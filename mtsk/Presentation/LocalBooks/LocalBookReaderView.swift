@@ -2288,7 +2288,6 @@ struct LocalBookReaderView: View {
         chapter = selection.chapterIndex
         let baseChapterPath = book.chapters[safeLocal: chapter]?.path
         let pendingTargetBeforeClear = targetPath
-        var didClearTarget = false
         if let pendingTargetBeforeClear,
            let fragment = try? LocalBookFiles.resource(pendingTargetBeforeClear, in: root).fragment,
            let projection {
@@ -2299,15 +2298,12 @@ struct LocalBookReaderView: View {
                    visiblePageUTF16Length: max(1, displayRange.length)
                ) || LocalBookFilteredContentResolver.anchorOffset(forFragment: fragment, in: projection) == nil {
                 self.targetPath = nil
-                didClearTarget = true
             }
-        }
-        if !didClearTarget,
-           let pendingTargetBeforeClear,
-           let baseChapterPath,
-           let targetDocPath = try? LocalBookFiles.relativeURL(pendingTargetBeforeClear, in: root).standardizedFileURL.path,
-           let baseDocPath = try? LocalBookFiles.relativeURL(baseChapterPath, in: root).standardizedFileURL.path,
-           targetDocPath != baseDocPath {
+        } else if let pendingTargetBeforeClear,
+                  let baseChapterPath,
+                  let targetDocPath = try? LocalBookFiles.relativeURL(pendingTargetBeforeClear, in: root).standardizedFileURL.path,
+                  let baseDocPath = try? LocalBookFiles.relativeURL(baseChapterPath, in: root).standardizedFileURL.path,
+                  targetDocPath != baseDocPath {
             self.targetPath = nil
         }
         resourcePath = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
@@ -3644,16 +3640,19 @@ struct LocalBookReaderView: View {
         return "\(chapter)|\(textOffset ?? -1)|\(progression)|\(resourcePath ?? "")|\(pdf != nil)|\(sublineKey)"
     }
 
-    /// 进度延时合并写：800ms 内有新位置就重新计时，只有停稳后才写一次（与在线节奏一致）。
-    /// 目录跳转尚未真正落页或处于章末截断恢复保护期间挂起写入，避免失败、取消或临时位置污染书架进度。
-    private func scheduleProgressSave() {
-        guard LocalCatalogJumpDecision.canPersistProgress(
+    private var canPersistCurrentLocalProgress: Bool {
+        LocalCatalogJumpDecision.canPersistProgress(
             awaitsInitialTargetConfirmation: awaitsInitialTargetConfirmation,
             catalogWasRebuilt: catalogWasRebuilt,
             hasActiveCatalogJump: activeLocalCatalogJump != nil,
             hasBlockingError: loadingError != nil || paging.error != nil || webError != nil
-        ), !isRestoringClampedScrollPosition else { return }
-        guard book.format != .pdf || pdf != nil else { return }
+        ) && !isRestoringClampedScrollPosition && (book.format != .pdf || pdf != nil)
+    }
+
+    /// 进度延时合并写：800ms 内有新位置就重新计时，只有停稳后才写一次（与在线节奏一致）。
+    /// 目录跳转尚未真正落页或处于章末截断恢复保护期间挂起写入，避免失败、取消或临时位置污染书架进度。
+    private func scheduleProgressSave() {
+        guard canPersistCurrentLocalProgress else { return }
         let key = progressSaveKey
         guard key != lastScheduledProgressKey else { return }
         lastScheduledProgressKey = key
@@ -3705,18 +3704,13 @@ struct LocalBookReaderView: View {
     private func makeImmediateProgressSavePayload(
         readingUpdateSource: LastActualReadingUpdateSource?
     ) -> ImmediateProgressSavePayload? {
-        guard !catalogWasRebuilt, !awaitsInitialTargetConfirmation else { return nil }
-        guard book.format != .pdf || pdf != nil else { return nil }
         let rollback = activeLocalCatalogJump?.rollbackPosition
-        if rollback == nil {
-            guard LocalCatalogJumpDecision.canPersistProgress(
-                awaitsInitialTargetConfirmation: awaitsInitialTargetConfirmation,
-                catalogWasRebuilt: catalogWasRebuilt,
-                hasActiveCatalogJump: activeLocalCatalogJump != nil,
-                hasBlockingError: loadingError != nil || paging.error != nil || webError != nil
-            ), !isRestoringClampedScrollPosition else {
+        if rollback != nil {
+            guard !catalogWasRebuilt, !awaitsInitialTargetConfirmation, (book.format != .pdf || pdf != nil) else {
                 return nil
             }
+        } else {
+            guard canPersistCurrentLocalProgress else { return nil }
         }
         progressSaveTask?.cancel()
         progressSaveTask = nil
@@ -4009,10 +4003,8 @@ struct LocalBookReaderView: View {
         for content: LocalBookPublicationChapter,
         chapterIndex: Int
     ) -> ReaderContentFilter.FilteredTextResult {
-        let snapshotRevision = ReaderContentFilterSnapshot.shared.currentRevision
         let leadingTitle = deduplicatingLeadingTitle(for: chapterIndex)
-        let scopeFingerprint = "\(book.id)|\(book.title)|\(book.author ?? "")"
-        let key = "\(localChapterContentRevision(content))|s\(snapshotRevision)|\(scopeFingerprint)|\(chapterIndex)|\(leadingTitle ?? "")"
+        let key = "\(localChapterContentRevision(content))|\(book.title)|\(book.author)|\(chapterIndex)|\(leadingTitle ?? "")"
         return LocalBookFilteredContentResolver.resolveCached(
             cacheKey: key,
             text: content.text,

@@ -215,7 +215,8 @@ enum LocalBookFilteredContentResolver {
         guard let baseChapterPath else { return currentResourcePath }
         let baseDoc = LocalBookFiles.documentPath(baseChapterPath)
         let visStart = max(0, visiblePageOffset)
-        let visEnd = visStart + max(1, visiblePageUTF16Length)
+        let safeSpan = max(1, visiblePageUTF16Length)
+        let visEnd = visStart + safeSpan
 
         func sameDocumentFragment(_ path: String?) -> String? {
             guard let path,
@@ -227,13 +228,11 @@ enum LocalBookFilteredContentResolver {
 
         if let resolved {
             if let fragment = sameDocumentFragment(pendingTargetPath),
-               let offset = anchorOffset(forFragment: fragment, in: resolved),
-               visStart <= offset && offset < visEnd {
+               shouldClearTargetPath(fragment: fragment, in: resolved, visiblePageOffset: visStart, visiblePageUTF16Length: safeSpan) {
                 return pendingTargetPath
             }
             if let fragment = sameDocumentFragment(currentResourcePath),
-               let offset = anchorOffset(forFragment: fragment, in: resolved),
-               visStart <= offset && offset < visEnd {
+               shouldClearTargetPath(fragment: fragment, in: resolved, visiblePageOffset: visStart, visiblePageUTF16Length: safeSpan) {
                 return currentResourcePath
             }
             let anchoredCatalog: [(path: String, offset: Int)] = catalogPaths.compactMap { path in
@@ -248,10 +247,6 @@ enum LocalBookFilteredContentResolver {
             }
             if let firstVisible = anchoredCatalog.first(where: { visStart <= $0.offset && $0.offset < visEnd }) {
                 return firstVisible.path
-            }
-            if let fragment = sameDocumentFragment(pendingTargetPath),
-               anchorOffset(forFragment: fragment, in: resolved) != nil {
-                return pendingTargetPath
             }
         } else if sameDocumentFragment(currentResourcePath) != nil {
             return currentResourcePath

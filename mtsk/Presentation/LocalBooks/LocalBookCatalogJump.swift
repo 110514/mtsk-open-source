@@ -127,30 +127,6 @@ struct LocalCatalogJumpTarget: Equatable {
     var requiresAnchorConfirmation: Bool {
         expectedFragment != nil || expectedAnchorOffset != nil
     }
-
-    init(
-        generation: Int,
-        title: String,
-        expectedChapterIndex: Int,
-        expectedNavigationRevision: Int,
-        expectedOriginalDocumentPath: String?,
-        expectedFragment: String? = nil,
-        expectedAnchorOffset: Int? = nil,
-        usesOriginalEPUB: Bool,
-        retryAction: RetryAction,
-        rollbackPosition: LocalReadingPositionSnapshot?
-    ) {
-        self.generation = generation
-        self.title = title
-        self.expectedChapterIndex = expectedChapterIndex
-        self.expectedNavigationRevision = expectedNavigationRevision
-        self.expectedOriginalDocumentPath = expectedOriginalDocumentPath
-        self.expectedFragment = expectedFragment
-        self.expectedAnchorOffset = expectedAnchorOffset
-        self.usesOriginalEPUB = usesOriginalEPUB
-        self.retryAction = retryAction
-        self.rollbackPosition = rollbackPosition
-    }
 }
 
 enum LocalCatalogJumpOverlayPhase: Equatable {

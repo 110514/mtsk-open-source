@@ -110,22 +110,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         // Page 0 (first heading) must NOT prematurely clear `targetPath` when target is #part2 on a later page,
         // and paging to `mappedPart2` MUST land on the page containing "第二部分标题" and clear `targetPath`.
         let delegate = LocalEPUBFilterSpyHostDelegate()
-        let host = MTSKReaderEngineHostViewController()
-        host.delegate = delegate
-        host.requiresAttachedWindow = false
-        host.isViewportReady = true
-        host.turnPageType = 0
-        host.fontSize = 20
-        host.lineSpacing = 10
-        host.paragraphSpacing = 14
-        host.horizontalPadding = 20
-        host.topMargin = 40
-        host.bottomMargin = 40
-        host.pageTurnAnimationEnabled = false
-        host.loadViewIfNeeded()
-        host.view.frame = CGRect(x: 0, y: 0, width: 390, height: 640)
-        host.view.layoutIfNeeded()
-
+        let host = makeAnchorTestHost(delegate: delegate)
         host.updateContent(
             text: resolved.text,
             contentRevision: "filtered-epub-anchor-test",
@@ -639,6 +624,29 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         return host
     }
 
+    private func renderTwoPartChapter(
+        fixture: TwoPartEPUBFixture,
+        on host: MTSKReaderEngineHostViewController,
+        offset: Int,
+        revision: String
+    ) async throws -> NSRange {
+        host.updateContent(
+            text: fixture.resolved.text,
+            contentRevision: revision,
+            chapterTitle: "合集章",
+            chapterIndex: 0,
+            chapterID: "ch1",
+            chapterURL: fixture.chapter.path,
+            sourceID: "local",
+            initialPageIndex: 0,
+            initialTextOffset: offset,
+            totalChapterCount: 1,
+            adjacentCandidates: []
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        return try XCTUnwrap(host.currentVisibleSourceUTF16Range)
+    }
+
     func testSameFileFragmentTimeoutPreservesPart1RollbackUntilRetryConfirmsPart2() async throws {
         let fixture = try await makeTwoPartEPUBFixture()
         defer {
@@ -725,7 +733,33 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
             )
         )
 
-        // 超时失败阶段退出：保存链仍写回 #part1 回滚快照，不污染为 #part2。
+        // 对照 A：未确认会话退场时（生产门禁返回 .inactiveSessionFlush），worker 拒绝写入且旧 #part1 位置不变。
+        var unconfirmedGate = ActualReadingSessionGate()
+        let unconfirmedSource = unconfirmedGate.invalidateCapturingProgressSaveSource()
+        XCTAssertEqual(unconfirmedSource, .inactiveSessionFlush)
+        let unconfirmedSaved = await library.saveProgress(
+            id: fixture.book.id,
+            chapter: 0,
+            progression: 0.5,
+            resourcePath: "ch1.xhtml#part2",
+            textOffset: fixture.part2Offset,
+            refreshShelf: true,
+            eventTime: t1.addingTimeInterval(3),
+            readingUpdateSource: unconfirmedSource
+        )
+        XCTAssertFalse(unconfirmedSaved)
+        let afterUnconfirmedExit = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await afterUnconfirmedExit.load()
+        let preservedAfterUnconfirmed = try XCTUnwrap(afterUnconfirmedExit.books.first { $0.id == fixture.book.id })
+        XCTAssertEqual(preservedAfterUnconfirmed.lastResourcePath, "ch1.xhtml#part1")
+        XCTAssertEqual(preservedAfterUnconfirmed.textOffset, fixture.part1Offset)
+
+        // 对照 B：已确认 #part1 后跳转 #part2 超时失败退场（生产门禁捕获 .actualReading），
+        // 保存真实回滚快照成功且重开仍停留在 #part1。
+        var confirmedGate = ActualReadingSessionGate()
+        XCTAssertNotNil(confirmedGate.confirmActualReading(eventTime: t1))
+        let confirmedExitSource = confirmedGate.invalidateCapturingProgressSaveSource()
+        XCTAssertEqual(confirmedExitSource, .actualReading)
         let flushedRollback = await library.saveProgress(
             id: fixture.book.id,
             chapter: rollback.chapter,
@@ -734,7 +768,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
             textOffset: rollback.textOffset,
             refreshShelf: true,
             eventTime: t1.addingTimeInterval(6),
-            readingUpdateSource: .inactiveSessionFlush
+            readingUpdateSource: confirmedExitSource
         )
         XCTAssertTrue(flushedRollback)
         let afterTimeoutExit = LocalBookLibrary(rootURL: fixture.libraryURL)
@@ -743,7 +777,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         XCTAssertEqual(preserved.lastResourcePath, "ch1.xhtml#part1")
         XCTAssertEqual(preserved.textOffset, fixture.part1Offset)
 
-        // 重试成功渲染到 #part2 页后才放行并落盘 #part2。
+        // 对照 C：重试成功渲染到 #part2 页后才放行并落盘 #part2。
         let retryTarget = LocalCatalogJumpTarget(
             generation: 2,
             title: "第二部分",
@@ -758,22 +792,12 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         )
         let delegate = LocalEPUBFilterSpyHostDelegate()
         let host = makeAnchorTestHost(delegate: delegate)
-        host.updateContent(
-            text: fixture.resolved.text,
-            contentRevision: "epub-fragment-timeout-retry",
-            chapterTitle: "合集章",
-            chapterIndex: 0,
-            chapterID: "ch1",
-            chapterURL: fixture.chapter.path,
-            sourceID: "local",
-            initialPageIndex: 0,
-            initialTextOffset: fixture.part2Offset,
-            totalChapterCount: 1,
-            adjacentCandidates: []
+        let visibleRange = try await renderTwoPartChapter(
+            fixture: fixture,
+            on: host,
+            offset: fixture.part2Offset,
+            revision: "epub-fragment-timeout-retry"
         )
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        let visibleRange = try XCTUnwrap(host.currentVisibleSourceUTF16Range)
         XCTAssertTrue(
             LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
                 expectedChapterIndex: retryTarget.expectedChapterIndex,
@@ -834,22 +858,12 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
 
         let delegate = LocalEPUBFilterSpyHostDelegate()
         let host = makeAnchorTestHost(delegate: delegate)
-        host.updateContent(
-            text: fixture.resolved.text,
-            contentRevision: "epub-fragment-repeat-callback",
-            chapterTitle: "合集章",
-            chapterIndex: 0,
-            chapterID: "ch1",
-            chapterURL: fixture.chapter.path,
-            sourceID: "local",
-            initialPageIndex: 0,
-            initialTextOffset: fixture.part2Offset,
-            totalChapterCount: 1,
-            adjacentCandidates: []
+        let visibleRange = try await renderTwoPartChapter(
+            fixture: fixture,
+            on: host,
+            offset: fixture.part2Offset,
+            revision: "epub-fragment-repeat-callback"
         )
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        let visibleRange = try XCTUnwrap(host.currentVisibleSourceUTF16Range)
         let catalogPaths = fixture.book.catalogEntries.map(\.path)
         let firstResolved = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
             baseChapterPath: "ch1.xhtml",
