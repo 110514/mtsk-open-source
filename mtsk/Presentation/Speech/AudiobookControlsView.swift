@@ -303,7 +303,7 @@ struct ListeningToolbarItem: View {
         }
         .foregroundStyle(active ? AudiobookTheme.accent : AudiobookTheme.secondaryControlForeground)
         .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
+        .appControlTarget()
     }
 }
 
@@ -457,7 +457,7 @@ struct AudiobookChapterDirectorySheet: View {
                             }
                         }
                         .listStyle(.plain)
-                        .inkScrollBackground()
+                        .appSettingsSurface()
                         .onAppear {
                             scrollToCurrentChapter(using: proxy)
                         }

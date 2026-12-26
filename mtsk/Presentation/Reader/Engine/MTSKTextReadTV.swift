@@ -27,6 +27,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var selectedRange: NSRange? {
         didSet {
+            guard oldValue != selectedRange else { return }
             updateSelectionRects()
             setNeedsDisplay()
         }
@@ -34,6 +35,7 @@ public final class MTSKTextReadTV: UIView {
 
     public var speakingRange: NSRange? {
         didSet {
+            guard oldValue != speakingRange else { return }
             updateSpeakingRects()
             setNeedsDisplay()
         }
@@ -64,8 +66,60 @@ public final class MTSKTextReadTV: UIView {
     var onInlineAction: ((String) -> Void)?
     var inlineMediaViewFactory: ((ReaderInlineMediaAttachment, CGRect) -> UIView?)?
     var inlineMediaColor: UIColor = .secondaryLabel {
-        didSet { guard oldValue != inlineMediaColor else { return }; mediaButtons.compactMap { $0 as? ReaderInlineMediaButton }.forEach { $0.commentColor = inlineMediaColor } }
+        didSet {
+            guard oldValue != inlineMediaColor else { return }
+            mediaButtons.compactMap { $0 as? ReaderInlineMediaButton }.forEach { $0.commentColor = inlineMediaColor }
+            paragraphButtons.forEach { $0.tintColor = inlineMediaColor }
+        }
     }
+    private var paragraphLayer: ReaderParagraphLayer?
+    private var paragraphRange = NSRange()
+    private var paragraphButtons: [UIButton] = []
+
+    func setParagraphLayer(_ layer: ReaderParagraphLayer?, chapterID: String, sourceID: String, range: NSRange) {
+        let active = layer?.chapterID == chapterID && layer?.sourceID == sourceID ? layer : nil
+        guard active !== paragraphLayer || (active != nil && range != paragraphRange) else { return }
+        paragraphLayer = active
+        paragraphRange = range
+        layoutParagraphButtons()
+    }
+
+    private func layoutParagraphButtons() {
+        guard paragraphLayer != nil || !paragraphButtons.isEmpty else { return }
+        paragraphButtons.forEach { $0.removeFromSuperview() }
+        paragraphButtons.removeAll(keepingCapacity: true)
+        defer { updateAccessibilityElements() }
+        guard let layer = paragraphLayer, let frameRef, let attributedString else { return }
+        for mark in layer.visible(in: paragraphRange) {
+            let offset = mark.end - paragraphRange.location
+            guard offset > 0, offset <= attributedString.length else { continue }
+            let glyph = (attributedString.string as NSString).rangeOfComposedCharacterSequence(at: offset - 1)
+            guard let rect = MTSKCoreTextUtil.shared.rects(for: glyph, in: frameRef, viewHeight: bounds.height,
+                                                          layout: laidOutLines).last else { continue }
+            let button = UIButton(type: .system)
+            button.accessibilityIdentifier = "reader.paragraph.\(mark.index)"
+            button.accessibilityLabel = String(localized: "查看第 \(mark.index + 1) 段评论")
+            button.tintColor = inlineMediaColor
+            let size = min(17, max(12, rect.height * 0.68))
+            // 宽裕时紧跟末字，满行时借用页边距，不挤动已分页的文字。
+            let edge = min(bounds.maxX + 17, (superview?.bounds.maxX ?? frame.maxX) - frame.minX)
+            let center = CGPoint(x: min(edge - size / 2, rect.maxX + 4 + size / 2), y: rect.midY)
+            let symbol = UIImage.SymbolConfiguration(pointSize: size, weight: .medium)
+            button.setImage(UIImage(systemName: "ellipsis.bubble", withConfiguration: symbol), for: .normal)
+            button.frame = CGRect(x: center.x - 19, y: center.y - 15, width: 38, height: 30)
+            button.addAction(UIAction { [weak self, weak layer] _ in
+                guard let self, let layer, layer === self.paragraphLayer else { return }
+                layer.open(mark)
+            }, for: .touchUpInside)
+            addSubview(button)
+            paragraphButtons.append(button)
+        }
+    }
+
+    public override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event) || paragraphButtons.contains { $0.frame.contains(point) }
+    }
+
     private var mediaButtons: [UIView] = []
     private var mediaViewsByKey: [String: UIView] = [:]
     private var lastMediaString: NSAttributedString?
@@ -77,7 +131,6 @@ public final class MTSKTextReadTV: UIView {
     /// 命中、选区与朗读高亮必须统一读这里。
     private(set) var laidOutLines: MTSKLaidOutLines?
     private var drawsLinesIndividually = false
-    private var framesetterRef: CTFramesetter?
     private var lastFrameString: NSAttributedString?
     private var lastFrameBounds = CGRect.null
     private var selectedRects: [CGRect] = []
@@ -100,67 +153,51 @@ public final class MTSKTextReadTV: UIView {
         backgroundColor = .clear
         isOpaque = false
         contentMode = .redraw
+        layer.drawsAsynchronously = true
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        updateFrameRef()
-        updateAnnotationRects()
-        updateSelectionRects()
-        updateSpeakingRects()
-        setNeedsDisplay()
+        if updateFrameRef() {
+            updateAnnotationRects()
+            updateSelectionRects()
+            updateSpeakingRects()
+            setNeedsDisplay()
+        }
     }
 
-    public func updateFrameRef() {
+    @discardableResult
+    public func updateFrameRef() -> Bool {
         guard bounds.width > 1, bounds.height > 1,
               let attributedString, attributedString.length > 0 else {
+            let hadFrame = (frameRef != nil || lastFrameString != nil)
             lastFrameString = nil
             lastFrameBounds = .null
             frameRef = nil
-            framesetterRef = nil
             laidOutLines = nil
             drawsLinesIndividually = false
             stopInlineMedia()
             mediaButtons.forEach { $0.removeFromSuperview() }; mediaButtons.removeAll()
             mediaViewsByKey.removeAll()
             lastMediaString = nil
+            layoutParagraphButtons()
             updateAccessibilityElements()
-            return
+            return hadFrame
         }
 
-        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return }
+        guard lastFrameString !== attributedString || lastFrameBounds != bounds else { return false }
         lastFrameString = attributedString
         lastFrameBounds = bounds
         let id = ReaderPerformance.begin("TextFrameBuild")
         defer { ReaderPerformance.end("TextFrameBuild", id: id) }
-        let layout = MTSKHyphenatedLayout(attributedString)
-        let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
-        self.framesetterRef = framesetter
 
-        let path = CGPath(rect: bounds, transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, layout.text.length), path, nil)
-        self.frameRef = frame
-        updateLaidOutLines(in: frame, attributedString: layout.text, offsets: layout.offsets)
-        updateInlineMedia(in: frame, attributedString: attributedString)
-    }
-
-    private func updateLaidOutLines(in frame: CTFrame, attributedString: NSAttributedString, offsets: MTSKHyphenationOffsets) {
-        var lines = CTFrameGetLines(frame) as! [CTLine]
-        var origins = [CGPoint](repeating: .zero, count: lines.count)
-        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
-        drawsLinesIndividually = false
-        if let justified = MTSKCJKTypesetter.justifiedContinuationLine(
-            lines: lines, origins: origins, attributedString: attributedString, frameWidth: bounds.width, offsets: offsets) {
-            lines[lines.count - 1] = justified
-            drawsLinesIndividually = true
-        }
-        if attributedString.attribute(MTSKCJKTypesetter.verticalJustifyAttribute, at: 0, effectiveRange: nil) != nil {
-            let adjusted = MTSKCJKTypesetter.verticallyJustifiedOrigins(
-                lines: lines, origins: origins, string: attributedString.string as NSString, frameMinY: 0, offsets: offsets)
-            if adjusted != origins { drawsLinesIndividually = true }
-            origins = adjusted
-        }
-        laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: offsets)
+        let resolved = MTSKReaderTextFrameCache.frame(for: attributedString, size: bounds.size)
+        self.frameRef = resolved.frame
+        self.laidOutLines = resolved.laidOutLines
+        self.drawsLinesIndividually = resolved.drawsLinesIndividually
+        updateInlineMedia(in: resolved.frame, attributedString: attributedString)
+        layoutParagraphButtons()
+        return true
     }
 
     /// A line anchor survives width/font changes without estimating character
@@ -272,13 +309,17 @@ public final class MTSKTextReadTV: UIView {
 
     private func updateAccessibilityElements() {
         // A single accessible UIView hides its descendants from VoiceOver, including note and table buttons.
-        isAccessibilityElement = mediaButtons.isEmpty
-        guard !mediaButtons.isEmpty else { accessibilityElements = nil; return }
+        isAccessibilityElement = mediaButtons.isEmpty && paragraphButtons.isEmpty
+        // 带按钮时画布只作容器，正文只通过 accessibleText 暴露一次。
+        accessibilityTraits = isAccessibilityElement ? .staticText : []
+        guard !isAccessibilityElement else { accessibilityElements = nil; return }
         accessibleText.accessibilityTraits = .staticText
         accessibleText.accessibilityIdentifier = accessibilityIdentifier
         accessibleText.accessibilityLabel = accessibilityLabel
         accessibleText.accessibilityFrameInContainerSpace = bounds
-        accessibilityElements = [accessibleText] + mediaButtons
+        accessibleText.accessibilityValue = accessibilityValue
+        // 正文覆盖整页，优先命中段尾按钮，避免点击被正文元素拦截。
+        accessibilityElements = paragraphButtons + [accessibleText] + mediaButtons
     }
 
     private func updateSelectionRects() {

@@ -236,7 +236,7 @@ struct SourceImportPreviewSheet: View {
                         }
                 )
             }
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("导入预览")
             .navigationBarTitleDisplayMode(.inline)
             .tint(XiangseStyle.accent)

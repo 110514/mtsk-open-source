@@ -77,42 +77,30 @@ struct BookshelfCoverGridLayout: Equatable {
             ? min(max(booksPerRow, BookshelfRowCustomizationConfiguration.booksPerRowRange.lowerBound),
                   BookshelfRowCustomizationConfiguration.booksPerRowRange.upperBound)
             : nil
-        if appearance.usesFullColorCoverGrid {
-            let inset = appearance.fullColorGridPadding
-            let available = max(viewportWidth - inset * 2, 1)
-            let spacing: CGFloat = 14
-            let count = chosenCount
-                ?? (appearance.reducesColumnsAtAccessibilitySizes && isAccessibilitySize
-                    ? 2 : max(3, Int((available + spacing) / 124)))
-            let width = max(1, floor((available - CGFloat(count - 1) * spacing) / CGFloat(count)))
-            let height = max(1, (width / 0.71).rounded())
-            return BookshelfCoverGridLayout(
-                horizontalInset: inset,
-                columnSpacing: spacing,
-                rowSpacing: appearance.fullColorGridRowSpacing,
-                columnCount: count,
-                itemWidth: width,
-                itemHeight: height,
-                cornerRadius: 7
-            )
-        } else {
-            let inset = AppSpacing.standard
-            let available = max(viewportWidth - inset * 2, 1)
-            let spacing = appearance.standardGridColumnSpacing
-            let count = chosenCount ?? (isAccessibilitySize ? 2 : max(3, Int((available + spacing) / 124)))
-            let width = max(1, floor((available - CGFloat(count - 1) * spacing) / CGFloat(count)))
-            let aspectRatio = AppBookCoverPreset.shelfGrid.height / AppBookCoverPreset.shelfGrid.width
-            let height = max(1, (width * aspectRatio).rounded())
-            return BookshelfCoverGridLayout(
-                horizontalInset: inset,
-                columnSpacing: spacing,
-                rowSpacing: appearance.standardGridRowSpacing,
-                columnCount: count,
-                itemWidth: width,
-                itemHeight: height,
-                cornerRadius: AppBookCoverPreset.shelfGrid.cornerRadius
-            )
-        }
+        let fullColor = appearance.usesFullColorCoverGrid
+        let inset = fullColor ? appearance.fullColorGridPadding : AppSpacing.standard
+        let available = max(viewportWidth - inset * 2, 1)
+        let preferredGap: CGFloat = fullColor ? 14 : AppSpacing.standard
+        let automatic = isAccessibilitySize
+            ? max(2, Int((available + preferredGap) / 184))
+            : max(3, Int((available + preferredGap) / 124))
+        // 保留每行数量偏好。小屏上先缩小间距，单格连最小触控尺寸都放不下时才临时减列。
+        let minimum = AppControlMetrics.minimumTouchTarget
+        let count = min(chosenCount ?? automatic, max(1, Int(available / minimum)))
+        let gapBudget = max(0, available - CGFloat(count) * minimum)
+        let spacing = count > 1 ? min(preferredGap, gapBudget / CGFloat(count - 1)) : 0
+        let width = max(1, floor((available - CGFloat(count - 1) * spacing) / CGFloat(count)))
+        let preset = AppBookCoverPreset.shelfGrid
+        let aspectRatio = fullColor ? 1 / 0.71 : preset.height / preset.width
+        return BookshelfCoverGridLayout(
+            horizontalInset: inset,
+            columnSpacing: spacing,
+            rowSpacing: fullColor ? appearance.fullColorGridRowSpacing : AppSpacing.standard,
+            columnCount: count,
+            itemWidth: width,
+            itemHeight: max(1, (width * aspectRatio).rounded()),
+            cornerRadius: fullColor ? 7 : preset.cornerRadius
+        )
     }
 }
 

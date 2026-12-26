@@ -166,8 +166,7 @@ struct SourceReplayWorkflowView: View {
                     }
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("四步回放验收")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

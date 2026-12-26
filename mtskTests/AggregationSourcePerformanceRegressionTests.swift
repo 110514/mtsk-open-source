@@ -13,11 +13,14 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
         let chapters = makeChapters(count: 5)
         let buildCount = LockedCounter()
 
-        let prefixTask = Task {
-            try await store.value(
-                for: "agg::book1",
-                target: .init(chapterURL: chapters[0].url, chapterIndex: 0, followingCount: 1)
-            ) { channel in
+        // 让完整目录请求先持有会话，等前缀订阅实际加入后才发布。
+        // 两个并发 Task 的创建顺序不能保证它们进入 actor 的顺序。
+        let started = AsyncTestGate()
+        let fullTask = Task {
+            try await store.value(for: "agg::book1", target: nil) { channel in
+                await started.releaseAll()
+                let joined = await self.waitUntil { channel.needsPrefix }
+                guard joined else { throw ReaderError.storageFailure("前缀请求未加入会话") }
                 await channel.publishIfNeeded(chapterCount: 3) {
                     buildCount.increment()
                     return Array(chapters.prefix(3))
@@ -31,15 +34,20 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
                 return (chapters, Self.stubReport(actionID: "chapterList"))
             }
         }
-        let fullTask = Task {
-            try await store.value(for: "agg::book1", target: nil) { _ in
-                XCTFail("full waiter should coalesce onto active catalog session")
+        try await started.enterAndWait()
+        let prefixTask = Task {
+            try await store.value(
+                for: "agg::book1",
+                target: .init(chapterURL: chapters[0].url, chapterIndex: 0, followingCount: 1)
+            ) { _ in
+                XCTFail("prefix waiter should coalesce onto active catalog session")
                 return ([], Self.stubReport(actionID: "chapterList"))
             }
         }
 
         let prefixOutput = try await prefixTask.value
         XCTAssertEqual(prefixOutput.0.count, 3)
+        await firstGate.waitUntilEntered(count: 1)
         XCTAssertEqual(buildCount.value, 1)
 
         // 完整目录等待者取消后，即使此前已 deliveredPrefix 也必须终止后台解析并移除会话
@@ -221,7 +229,16 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
                 book: [:], chapter: [:], filters: [:], source: source
             )
             let url = try XCTUnwrap(analyzer.evaluateLegadoJS(script: chapterURLScript, result: "\(index)", params: params) as? String)
-            XCTAssertTrue(url.contains("\"ChapterSeqNo\":[\(index)]"))
+            // 请求 body 本身是 JSON 字符串。分层解析，验证实际提交的章节参数。
+            let parts = url.split(separator: ",", maxSplits: 1)
+            XCTAssertEqual(parts.first, "https://novel.example/ads-read")
+            let options = try XCTUnwrap(parts.dropFirst().first)
+            let request = try JSONDecoder().decode([String: String].self, from: Data(options.utf8))
+            XCTAssertEqual(request["method"], "POST")
+            let body = try XCTUnwrap(request["body"])
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+            XCTAssertEqual(payload["BookID"] as? String, "1140314678")
+            XCTAssertEqual(payload["ChapterSeqNo"] as? [Int], [index])
         }
         XCTAssertEqual(runtime.reusableContextMissCount, 1)
         XCTAssertEqual(runtime.reusableContextPoolCount, 1)
@@ -231,6 +248,14 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
             key: nil, page: 1, baseURL: "https://novel.example/all-chapter?bookId=99",
             book: [:], chapter: [:], filters: [:], source: source
         )
+        for title in ["第一本", "第二本"] {
+            let parsed = try analyzer.evaluateLegadoJS(
+                script: "org.jsoup.Jsoup.parse(result).select('h1').text();",
+                result: "<h1>\(title)</h1>",
+                params: dirtyParams
+            )
+            XCTAssertEqual(parsed as? String, title)
+        }
         _ = try analyzer.evaluateLegadoJS(
             script: "this.leakedMarker = 'dirty'; this.java = { custom: true }; 'ok';",
             result: "1",
@@ -316,6 +341,7 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    @MainActor
     private func makeTempContainer(prefix: String) throws -> (DependencyContainer, () -> Void) {
         let filename = "\(prefix)-\(UUID().uuidString).sqlite"
         let directory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)

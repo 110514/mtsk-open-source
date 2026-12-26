@@ -576,9 +576,33 @@ struct SearchView<Detail: View>: View {
         }
     }
 
+    /// 详情和选择书源是同级操作，避免详情按钮吞掉来源手势和 VoiceOver 焦点。
+    private func originsButton(for item: SearchBookItem) -> some View {
+        Button {
+            selectedOriginsBook = item
+        } label: {
+            HStack(spacing: AppSpacing.small) {
+                Image(systemName: "square.stack")
+                Text("来自 \(item.originCount) 个源")
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward")
+                    .imageScale(.small)
+            }
+            .appFont(size: 13, weight: .medium)
+            .foregroundStyle(InkPaper.accent)
+            .appControlTarget()
+        }
+        .buttonStyle(AppRowHighlightButtonStyle())
+        .padding(.leading, AppBookFeedRow.dividerLeadingInset)
+        .padding(.trailing, AppSpacing.standard)
+        .accessibilityLabel(Text("来自 \(item.originCount) 个书源"))
+        .accessibilityHint("查看全部来源")
+        .accessibilityIdentifier("search.origins.\(item.bookName)")
+    }
+
     private var resultsList: some View {
         LazyVStack(spacing: 0) {
-            LazyVGrid(columns: AppWideLayout.bookRowColumns, spacing: 0) {
+            AppBookFeedGrid {
                 ForEach(viewModel.results, id: \.searchResultID) { item in
                     VStack(spacing: 0) {
                         Button {
@@ -588,15 +612,16 @@ struct SearchView<Detail: View>: View {
                                 item: item,
                                 showsSourceName: !viewModel.isScopedToSource,
                                 isInBookshelf: viewModel.isInBookshelf(item),
-                                showsDescription: true,
-                                onSelectOrigins: { originItem in
-                                    selectedOriginsBook = originItem
-                                }
+                                showsOriginCount: false
                             )
                             .appZoomSource(id: item.searchResultID, in: detailZoomNamespace)
                         }
                         .buttonStyle(AppRowHighlightButtonStyle())
                         .accessibilityIdentifier("search.result.\(item.bookName)")
+
+                        if item.originCount > 1 {
+                            originsButton(for: item)
+                        }
 
                         if item.id != viewModel.results.last?.id {
                             Divider()

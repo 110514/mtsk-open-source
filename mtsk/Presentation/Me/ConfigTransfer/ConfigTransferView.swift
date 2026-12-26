@@ -169,8 +169,7 @@ struct ConfigTransferView: View {
             settingsResetSection.inkListRowSurface()
             resetSection.inkListRowSurface()
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle(mode == .resetOnly ? String(localized: "重置设置与数据") : String(localized: "配置管理"))
         .navigationBarTitleDisplayMode(.inline)

@@ -8,7 +8,7 @@ import SwiftUI
 /// 落到 NavigationStack 与隐藏 `NavigationLink(isActive:)` 混用的路径上）。使用点仍保留
 /// 编译期 `#available(iOS 16.0, *)` 来引用 NavigationStack API，那只是 API 可用性门槛，不是版本策略。
 enum RootNavigationMechanism {
-    /// iOS 17+：根栈是 `NavigationStack`（不绑 path）+ `navigationDestination(isPresented:)`。
+    /// iOS 17+：根栈是 `NavigationStack`（不绑 path）+ `navigationDestination(item:)`。
     case presentedDestination
     /// iOS 16.x（含 16.4–16.7）：`NavigationStack(path:)` + `navigationDestination(for:)` 值注册。
     case pathDrivenStack
@@ -58,7 +58,7 @@ final class RootNavigationCoordinator<Route: Hashable & Codable>: ObservableObje
     func present(_ route: Route) {
         resetRevision &+= 1
         guard RootNavigationMechanism.usesPathDrivenStack else {
-            // iOS 17+ 的 isPresented 兼容包装 / iOS 15 的隐藏 NavigationLink：置位即可。
+            // iOS 17+ 原生 item 绑定和 iOS 15 的隐藏 NavigationLink 都监听 route。
             self.path = [route]
             self.route = route
             return

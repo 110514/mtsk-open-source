@@ -97,8 +97,7 @@ struct RSSSubscriptionsPage: View {
                 }
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("RSS 订阅")
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -322,8 +321,7 @@ struct RSSSubscriptionsPage: View {
                     }
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("添加订阅")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -670,7 +668,6 @@ private struct LegadoRSSLoginSheet: View {
                     onAuthenticated()
                     dismiss()
                 })
-                .inkScrollBackground()
                 .navigationTitle(source.sourceName)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -726,8 +723,7 @@ private struct LegadoRSSLoginSheet: View {
                 }
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle(source.sourceName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

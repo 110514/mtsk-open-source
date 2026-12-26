@@ -119,6 +119,7 @@ struct ReaderBookAppearanceEditor: View {
                         }
                     }
                 }
+                .appSettingsSurface()
                 .disabled(saveTask != nil)
                 .onChangeCompat(of: scopeTab) { newTab in
                     let profile = newTab == .book ? draft.bookProfile : draft.globalProfile

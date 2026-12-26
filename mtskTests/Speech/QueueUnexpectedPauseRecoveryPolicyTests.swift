@@ -105,3 +105,21 @@ struct QueueRecoveryConfirmationPolicyTests {
         #expect(outcome(isSameQueueItem: false) == .stale)
     }
 }
+
+@Suite("Now Playing rate policy")
+struct NowPlayingRatePolicyTests {
+
+    @Test func actuallyPlayingNeverPublishesPausedRate() {
+        // 中断恢复竞态：意图标志还没翻回 true，但播放器已经出声，
+        // 控制中心不能继续显示暂停（否则点播放会被当成无操作）。
+        #expect(NowPlayingRatePolicy.rate(wantsPlayback: false, isActuallyPlaying: true, currentRate: 1.25) == 1.25)
+    }
+
+    @Test func bufferingWithPlaybackIntentKeepsRate() {
+        #expect(NowPlayingRatePolicy.rate(wantsPlayback: true, isActuallyPlaying: false, currentRate: 1.5) == 1.5)
+    }
+
+    @Test func pausedPublishesZeroRate() {
+        #expect(NowPlayingRatePolicy.rate(wantsPlayback: false, isActuallyPlaying: false, currentRate: 1.5) == 0)
+    }
+}

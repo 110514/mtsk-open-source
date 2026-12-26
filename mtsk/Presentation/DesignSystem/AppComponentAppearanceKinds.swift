@@ -311,16 +311,10 @@ enum ShelfCoverAppearanceKind: Equatable {
     var fullColorGridPadding: CGFloat { (self == .yelan) ? 20 : 24 }
     var fullColorGridRowSpacing: CGFloat { (self == .yelan) ? 18 : 22 }
 
-    var reducesColumnsAtAccessibilitySizes: Bool { self == .yelan }
-
     var showsPlainProgressText: Bool { self == .yelan }
 
     /// 「有更新」角标的文字色。
     var updateBadgeTextColor: Color { .white }
-
-    /// 经典 / 纸墨自适应网格的行距、列距（灯下的值只在彩色网格关闭时才会用到，原样保留）。
-    var standardGridRowSpacing: CGFloat { self == .dengxia ? 26 : 16 }
-    var standardGridColumnSpacing: CGFloat { self == .dengxia ? 20 : 16 }
 
     /// 「有更新」用纸墨的朱砂柔光点；经典用香色红点。
     var usesInkUpdateDot: Bool { self != .classic }

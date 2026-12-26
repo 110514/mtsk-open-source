@@ -40,7 +40,7 @@ struct ReaderPanelShell<Content: View>: View {
                 containerHeight: proxy.size.height,
                 safeBottom: safeBottomInset,
                 toolbarHeight: toolbarHeight,
-                chromeReserve: 44
+                chromeReserve: AppControlMetrics.minimumTouchTarget
             )
             movingPanel(height: allocation.outerHeight) {
                 VStack(spacing: 0) {
@@ -51,11 +51,12 @@ struct ReaderPanelShell<Content: View>: View {
                         trailingAccessory: trailingAccessory,
                         onClose: onClose
                     )
+                    .appReadableWidth()
                     .contentShape(Rectangle())
                     .simultaneousGesture(panelDismissGesture)
                     ScrollView(.vertical, showsIndicators: true) {
                         content()
-                            .frame(maxWidth: .infinity, alignment: .top)
+                            .appReadableWidth()
                             .background(
                                 GeometryReader { contentProxy in
                                     Color.clear.preference(
@@ -88,7 +89,7 @@ struct ReaderPanelShell<Content: View>: View {
         .onChangeCompat(of: isVisible) { visible in
             if visible { dragOffset = 0 }
         }
-        .transition(reduceMotion ? .opacity : .offset(y: idealContentHeight + 44 + bottomOffset + safeBottomInset + 32))
+        .transition(reduceMotion ? .opacity : .offset(y: idealContentHeight + AppControlMetrics.minimumTouchTarget + bottomOffset + safeBottomInset + 32))
     }
 
     private var panelDismissGesture: some Gesture {

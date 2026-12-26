@@ -67,8 +67,7 @@ struct WebDAVBackupDetailView: View {
                 managementSection
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("WebDAV 备份")
         .navigationBarTitleDisplayMode(.inline)
@@ -561,8 +560,7 @@ private struct WebDAVServerEditorSheet: View {
                     .disabled(isVerifying || !draft.isUsable)
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .tint(XiangseStyle.accent)
             .navigationTitle("服务器设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -681,8 +679,7 @@ private struct WebDAVRestorePreviewSheet: View {
                     Text("策略仅对存在冲突的记录生效。点击右上角「恢复」前不会修改任何本机数据。")
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .tint(XiangseStyle.accent)
             .navigationTitle("恢复预览")
             .navigationBarTitleDisplayMode(.inline)
@@ -763,8 +760,7 @@ private struct WebDAVConflictListView: View {
                 }
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("查看冲突")
         .navigationBarTitleDisplayMode(.inline)
@@ -843,8 +839,7 @@ private struct WebDAVActivityHistoryView: View {
                 Text("操作记录")
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("操作记录")
         .navigationBarTitleDisplayMode(.inline)

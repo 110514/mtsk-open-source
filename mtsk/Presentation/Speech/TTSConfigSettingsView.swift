@@ -124,7 +124,7 @@ struct TTSConfigSettingsView: View {
             cacheSection.inkListRowSurface()
             cloudPrivacySection.inkListRowSurface()
         }
-        .inkScrollBackground()
+        .appSettingsSurface()
         .onChangeCompat(of: store.activeProfileID) { _ in
             if store.activeProfile.isImportedVoicePack {
                 draftOfficial = false

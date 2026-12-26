@@ -588,8 +588,7 @@ struct ReaderInteractionSettingsPage: View {
             .padding(.top, 14)
             .padding(.bottom, 28)
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("阅读交互")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -626,7 +625,7 @@ struct ReaderInteractionSettingsPage: View {
                     )
                     .padding(16)
                 }
-                .inkScrollBackground()
+                .appSettingsSurface()
                 .navigationTitle("阅读手势说明")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

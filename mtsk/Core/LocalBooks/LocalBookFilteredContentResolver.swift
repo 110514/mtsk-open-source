@@ -6,6 +6,42 @@ enum LocalBookFilteredContentResolver {
         let text: String
     }
 
+    private final class CachedResult: NSObject {
+        let value: ReaderContentFilter.FilteredTextResult
+        init(_ value: ReaderContentFilter.FilteredTextResult) {
+            self.value = value
+        }
+    }
+
+    private static let resultCache: NSCache<NSString, CachedResult> = {
+        let cache = NSCache<NSString, CachedResult>()
+        cache.countLimit = 12
+        return cache
+    }()
+
+    static func resolveCached(
+        cacheKey: String,
+        text: String,
+        anchors: [String: Int],
+        filter: ReaderContentFilter,
+        allowsFilter: Bool,
+        deduplicatingLeadingTitle: String? = nil
+    ) -> ReaderContentFilter.FilteredTextResult {
+        let key = cacheKey as NSString
+        if let cached = resultCache.object(forKey: key) {
+            return cached.value
+        }
+        let resolved = resolve(
+            text: text,
+            anchors: anchors,
+            filter: filter,
+            allowsFilter: allowsFilter,
+            deduplicatingLeadingTitle: deduplicatingLeadingTitle
+        )
+        resultCache.setObject(CachedResult(resolved), forKey: key)
+        return resolved
+    }
+
     static func resolve(
         text: String,
         anchors: [String: Int],

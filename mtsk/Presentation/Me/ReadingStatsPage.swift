@@ -8,11 +8,6 @@
 
 import SwiftUI
 
-enum ReadingStatsHomePreference {
-    static let key = "home.showReadingStatsTab"
-    static let defaultValue = true
-}
-
 struct ReadingStatsPage: View {
     @StateObject var viewModel: ReadingStatsViewModel
     var embedsInHome: Bool = false
@@ -22,6 +17,7 @@ struct ReadingStatsPage: View {
     /// 沉浸式标题栏：放在滚动内容最上方，随内容一起滚走（玻璃开启时由根视图传入）。
     var scrollHeader: AnyView? = nil
 
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var selectedDayID: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -150,6 +146,7 @@ struct ReadingStatsPage: View {
                         Capsule(style: .continuous)
                             .fill(InkPaper.accent.opacity(0.12))
                     )
+                    .appControlTarget()
             }
             .buttonStyle(.plain)
             .disabled(viewModel.isLoading)
@@ -161,8 +158,7 @@ struct ReadingStatsPage: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(InkPaper.inkTertiary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                    .appControlTarget()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭提示")
@@ -187,11 +183,11 @@ struct ReadingStatsPage: View {
     private var heroOverviewSection: some View {
         let parts = ReadingStatsViewModel.heroDurationParts(viewModel.periodTotalSeconds)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
+            AppAdaptivePair {
                 Text(viewModel.displayedPeriod.cumulativeLabel)
                     .appFont(size: 13)
                     .foregroundStyle(InkPaper.inkSecondary)
-                Spacer(minLength: 8)
+            } second: {
                 if !viewModel.dateRangeText.isEmpty {
                     Text(viewModel.dateRangeText)
                         .appFont(size: 12)
@@ -204,7 +200,10 @@ struct ReadingStatsPage: View {
                 .padding(.top, 4)
                 .accessibilityIdentifier("readingStats.heroTotal")
 
-            HStack(spacing: 0) {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 0, alignment: .topLeading), count: typeSize >= .xxLarge ? 1 : 3),
+                spacing: AppSpacing.small
+            ) {
                 auxiliaryMetric(
                     label: String(localized: "今日阅读"),
                     value: ReadingStatsViewModel.formattedCompactDuration(viewModel.todaySeconds),
@@ -264,11 +263,11 @@ struct ReadingStatsPage: View {
 
     private func auxiliaryMetric(label: String, value: String, showsLeadingDivider: Bool) -> some View {
         HStack(spacing: 0) {
-            if showsLeadingDivider {
+            if showsLeadingDivider, typeSize < .xxLarge {
                 Rectangle()
                     .fill(InkPaper.hairline)
                     .frame(width: 1, height: 34)
-                    .padding(.trailing, 14)
+                    .padding(.trailing, AppSpacing.small)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(label)
@@ -278,13 +277,12 @@ struct ReadingStatsPage: View {
                     .appFont(size: 15, weight: .semibold)
                     .monospacedDigit()
                     .foregroundStyle(InkPaper.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: false, vertical: true)
                     .modifier(NumericTextTransitionModifier())
             }
-            Spacer(minLength: 4)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 2. Interactive Daily Trend Chart Card
@@ -388,32 +386,34 @@ struct ReadingStatsPage: View {
                                 .fill(ReadingStatsPalette.color(at: slice.colorIndex))
                                 .frame(width: 9, height: 9)
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(slice.title)
-                                    .appFont(size: 14, weight: .regular)
-                                    .foregroundStyle(InkPaper.ink)
-                                    .lineLimit(1)
-                                if let subtitle = slice.subtitle, !subtitle.isEmpty {
-                                    Text(subtitle)
-                                        .appFont(size: 11)
-                                        .foregroundStyle(InkPaper.inkTertiary)
-                                        .lineLimit(1)
+                            AppAdaptivePair {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(slice.title)
+                                        .appFont(size: 14)
+                                        .foregroundStyle(InkPaper.ink)
+                                        .lineLimit(2)
+                                    if let subtitle = slice.subtitle, !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .appFont(size: 11)
+                                            .foregroundStyle(InkPaper.inkTertiary)
+                                            .lineLimit(2)
+                                    }
                                 }
+                            } second: {
+                                HStack(spacing: AppSpacing.small) {
+                                    Text(ReadingStatsViewModel.formattedCompactDuration(slice.seconds))
+                                        .appFont(size: 13, weight: .medium)
+                                        .foregroundStyle(InkPaper.ink)
+                                    Text("\(slice.percentage)%")
+                                        .appFont(size: 12)
+                                        .foregroundStyle(InkPaper.inkSecondary)
+                                        .frame(minWidth: 38, alignment: .trailing)
+                                }
+                                .monospacedDigit()
                             }
-
-                            Spacer(minLength: 8)
-
-                            Text(ReadingStatsViewModel.formattedCompactDuration(slice.seconds))
-                                .appFont(size: 13, weight: .medium)
-                                .monospacedDigit()
-                                .foregroundStyle(InkPaper.ink)
-
-                            Text("\(slice.percentage)%")
-                                .appFont(size: 12)
-                                .monospacedDigit()
-                                .foregroundStyle(InkPaper.inkSecondary)
-                                .frame(width: 38, alignment: .trailing)
                         }
+                        .padding(.vertical, AppSpacing.xSmall)
+                        .accessibilityElement(children: .combine)
                         .frame(minHeight: 36)
 
                         if index + 1 < slices.count {
@@ -450,13 +450,10 @@ private struct ReadingStatsSurfaceModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if transparent {
-            content
-                .frame(maxWidth: AppWideLayout.listWidth)
-                .frame(maxWidth: .infinity)
+            content.appReadableWidth(AppWideLayout.listWidth)
         } else {
             content
-                .appReadableListWidth()
-                .inkScrollBackground()
+                .appSettingsSurface()
         }
     }
 }

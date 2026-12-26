@@ -48,8 +48,7 @@ struct ICloudBackupDetailView: View {
             optionsSection
             recordsSection
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("iCloud 备份")
         .navigationBarTitleDisplayMode(.inline)
@@ -497,8 +496,7 @@ private struct ICloudBackupRecordPreviewSheet: View {
                     Text("恢复时的变化")
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .tint(XiangseStyle.accent)
             .navigationTitle("恢复预览")
             .navigationBarTitleDisplayMode(.inline)

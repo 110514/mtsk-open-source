@@ -6,7 +6,6 @@ struct HomeDockSettingsView: View {
     @AppStorage(HomeDockConfiguration.dockConfigStorageKey) private var storedJSON = ""
     @AppStorage(HomeDockSettings.showsTextKey) private var showsText = true
     @AppStorage(HomeDockSettings.searchIndependentKey) private var searchIndependent = true
-    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
     @State private var configuration: HomeDockConfiguration = .standard
     /// 预览里的选中页：可点按/滑动试手感，不影响主页。
     @State private var previewMode: HomeMode = .bookshelf
@@ -34,9 +33,6 @@ struct HomeDockSettingsView: View {
                 Text(HomeDockItemCategory.navigation.title)
             } footer: {
                 Text("最多显示 \(HomeDockConfiguration.maxVisible) 项，「书架」「发现」始终显示。")
-                if !showHomeReadingStats && configuration.isEnabled(.stats) {
-                    Text("「首页显示统计」已关闭，首页和预览均隐藏统计。")
-                }
             }
 
             Section {
@@ -80,7 +76,7 @@ struct HomeDockSettingsView: View {
 
     @ViewBuilder
     private var preview: some View {
-        let items = configuration.visibleItems(showsStats: showHomeReadingStats)
+        let items = configuration.visibleItems
         if #available(iOS 26.0, *) {
             HomeDockView(
                 mode: $previewMode,

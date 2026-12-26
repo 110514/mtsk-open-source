@@ -67,7 +67,7 @@ struct VoicePackImportPreviewSheet: View {
 
                 bottomActionBar
             }
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("导入语音包预览")
             .navigationBarTitleDisplayMode(.inline)
             .tint(XiangseStyle.accent)

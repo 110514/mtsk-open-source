@@ -94,7 +94,6 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
 
     var isAlwaysShown: Bool { self == .shelf || self == .discover }
     var isPinnedLast: Bool { self == .search }
-    var requiresStatsEnabled: Bool { self == .stats }
     /// 工具候选：默认不占用导航栏位置，需要时在设置里开启。
     var category: HomeDockItemCategory {
         self == .importBooks ? .tools : .navigation
@@ -121,8 +120,8 @@ struct HomeDockConfiguration: Equatable {
     var visibleCount: Int { entries.filter(\.isEnabled).count }
     func isEnabled(_ id: HomeDockItemID) -> Bool { entries.first { $0.id == id }?.isEnabled ?? false }
 
-    func visibleItems(showsStats: Bool) -> [HomeDockItemID] {
-        entries.filter { $0.isEnabled && !($0.id.requiresStatsEnabled && !showsStats) }.map(\.id)
+    var visibleItems: [HomeDockItemID] {
+        entries.filter(\.isEnabled).map(\.id)
     }
 
     /// 固定项不可关闭；超过 `maxVisible` 时不可再开启。
@@ -324,14 +323,14 @@ enum HomeDockLegacyPreferences {
             return nil
         }
         let decoded = HomeDockConfiguration(entries: rawEntries)
-        if decoded.visibleItems(showsStats: true) == legacyDefaultVisibleItems,
+        if decoded.visibleItems == legacyDefaultVisibleItems,
            !decoded.isEnabled(.importBooks),
            !decoded.isEnabled(.settings) {
             return .standard
         }
         let omittedSettings = !rawEntries.contains { $0.id == .settings }
         if omittedSettings,
-           decoded.visibleItems(showsStats: true) == HomeDockConfiguration.standard.visibleItems(showsStats: true),
+           decoded.visibleItems == HomeDockConfiguration.standard.visibleItems,
            !decoded.isEnabled(.importBooks),
            decoded != .standard {
             return .standard
@@ -631,10 +630,11 @@ struct HomeDockHeader<Trailing: View>: View {
             HStack(alignment: .center, spacing: 8) {
                 titleText
                     .foregroundStyle(InkPaper.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                trailing()
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.9)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: AppSpacing.xSmall)
+                trailing().layoutPriority(1)
             }
             .frame(minHeight: homeDockHeaderRowHeight)
 

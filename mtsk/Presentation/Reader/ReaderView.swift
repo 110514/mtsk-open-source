@@ -267,6 +267,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
+    @State private var scrollEdgeLoad: (id: UUID, targetIndex: Int, task: Task<Void, Never>)?
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
@@ -279,6 +280,9 @@ private struct ReaderScreen: View {
     @State private var sourceToastScope: UUID?
     @State private var sourceToastScopeKey: String?
     @State private var bookReviewContext: XBSCommunityContext?
+    @State private var paragraphSource: ReaderParagraphSource?
+    @State private var paragraphLayer: ReaderParagraphLayer?
+    @State private var paragraphSelection: ReaderParagraphSelection?
     @State private var legadoContentSource: LegadoBookSource?
     @State private var isOpeningSourceReviews = false
     @State private var showsBookReviews = false
@@ -633,7 +637,7 @@ private struct ReaderScreen: View {
             AnyView(readerBody)
                 .zIndex(0)
                 .overlay(alignment: .top) {
-                    if catalogJumpTitle == nil && viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                    if catalogJumpTitle == nil && (viewModel.isLoading || scrollEdgeLoad != nil) && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
                         readerInlineLoadingOverlay
                     }
                 }
@@ -905,6 +909,10 @@ private struct ReaderScreen: View {
                 .id(viewModel.currentChapter.id)
                 .preferredColorScheme(readerPreferredColorScheme)
         }
+        .sheet(item: $paragraphSelection) { selection in
+            ReaderParagraphReviewSheet(selection: selection)
+                .preferredColorScheme(readerPreferredColorScheme)
+        }
         .sheet(isPresented: $showsBookReviews) {
             if let bookReviewContext {
                 XBSBookReviewSheet(context: bookReviewContext, detailURL: viewModel.readerActionBookURL,
@@ -994,6 +1002,9 @@ private struct ReaderScreen: View {
         .task(id: readerTextUpdateKey) {
             await runReaderLifecycleTask()
         }
+        .task(id: paragraphRequestID) {
+            await loadParagraphReviews()
+        }
         .task(id: pageWindowConversionKey) {
             await updateConvertedPageWindowCandidates()
         }
@@ -1017,6 +1028,8 @@ private struct ReaderScreen: View {
             readingSession.end()
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             toastTask?.cancel()
             toastTask = nil
             cancelCatalogJump()
@@ -1053,6 +1066,8 @@ private struct ReaderScreen: View {
             isSuspended: typographyEditorSession != nil
         )
         .readerOnChange(of: viewModel.bookID) { newBookID in
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             clearChapterCacheBatch()
             let oldBookID = readAloudTrackedBookID ?? ""
             readerPreferences.inheritDialogueHighlight(from: oldBookID, to: newBookID)
@@ -1080,6 +1095,8 @@ private struct ReaderScreen: View {
             currentPageLocation = .initial
             visibleChapterContext = nil
             pendingEdgeRecenter = nil
+            scrollEdgeLoad?.task.cancel()
+            scrollEdgeLoad = nil
             lastVisiblePageSelectionKey = ""
             if currentBookmarkPageRangeSnapshot.chapterURL != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
                 currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
@@ -1435,6 +1452,7 @@ private struct ReaderScreen: View {
                         mediaHTML: content.cleanContent,
                         contentTitle: ChineseConverter.convert(content.title ?? "", mode: effectiveFanjianMode),
                         onInlineAction: handleReaderInlineAction,
+                        paragraphLayer: paragraphLayer,
                         backgroundTheme: readerTheme,
                         viewportInsets: activeWindowSafeAreaInsets,
                         isViewportReady: hasMeasuredViewport,
@@ -2028,6 +2046,7 @@ private struct ReaderScreen: View {
             || showsSelectionMenuEditor
             || showsBookFanjianDialog
             || showsBookReviews
+            || paragraphSelection != nil
             || showsReviewSources
             || pendingPaymentPayload != nil
             || recapState != nil
@@ -4400,7 +4419,10 @@ private struct ReaderScreen: View {
     }
 
     private func maybeAcceleratePrefetch(for pageIndex: Int) {
-        if totalPages > 1, pageIndex >= max(totalPages - 2, 0) {
+        if readerPreferences.turnPageType == 3, pageIndex <= 1 {
+            viewModel.ensurePreviousChapterVisible(before: visibleChapterIndex)
+        }
+        if (totalPages > 1 || readerPreferences.turnPageType == 3), pageIndex >= max(totalPages - 2, 0) {
             viewModel.ensureNextChapterVisible(after: visibleChapterIndex)
         }
         if totalPages > 1, pageIndex >= max(totalPages - 3, 0) {
@@ -4851,6 +4873,7 @@ private struct ReaderScreen: View {
     /// （对标 Android toastOnUi）；后台搜索、书源检测仍只写日志。换源后跟随新书源。
     private func refreshReaderSourceContext() async {
         bookReviewContext = nil
+        paragraphSource = nil
         legadoContentSource = nil
         let stored = try? await currentStoredSource()
         guard !Task.isCancelled else { return }
@@ -4866,6 +4889,38 @@ private struct ReaderScreen: View {
         let context = await XBSCommunityContext.load(stored: stored, container: container)
         guard !Task.isCancelled else { return }
         bookReviewContext = context?.source.supportsBookReviews == true ? context : nil
+        if let context, context.source.paragraphRules != nil {
+            paragraphSource = ReaderParagraphSource(sourceID: viewModel.currentChapter.sourceID, context: context)
+        }
+    }
+
+    private var paragraphRequestID: String? {
+        guard paragraphSource?.sourceID == viewModel.currentChapter.sourceID,
+              readerDisplayKey == readerTextUpdateKey, !readerDisplayText.isEmpty else { return nil }
+        return readerDisplayKey
+    }
+
+    private func loadParagraphReviews() async {
+        paragraphLayer = nil
+        paragraphSelection = nil
+        guard let key = paragraphRequestID, let source = paragraphSource else { return }
+        let entry = viewModel.currentChapter
+        let context = source.context
+        let chapter = XBSParagraphChapter(
+            url: entry.url, title: entry.title, index: viewModel.chapterIndex,
+            book: viewModel.readerBookReviewMetadata, variables: entry.ruleVariables
+        )
+        let text = readerDisplayText
+        // 计数失败不阻塞正文，过期结果不能覆盖新章节或新书源。
+        guard let indexes = try? await context.kernel.paragraphIndexes(
+            source: context.source, normalized: context.normalized, chapter: chapter
+        ), !Task.isCancelled, key == paragraphRequestID, !indexes.isEmpty else { return }
+        let marks = await ReaderParagraphMark.resolve(in: text, indexes: indexes)
+        guard !Task.isCancelled, key == paragraphRequestID, !marks.isEmpty else { return }
+        let selected = $paragraphSelection
+        paragraphLayer = ReaderParagraphLayer(chapterID: entry.id, sourceID: entry.sourceID, marks: marks) { mark in
+            selected.wrappedValue = ReaderParagraphSelection(context: context, chapter: chapter, mark: mark)
+        }
     }
 
     private func openSourceChapterReviews() {
@@ -6045,6 +6100,29 @@ private struct ReaderScreen: View {
         guard let target = previous ? readableChapterIndex(before: source) : readableChapterIndex(after: source) else {
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
+            return
+        }
+        if readerPreferences.turnPageType == 3, request == nil, abs(target - source) == 1 {
+            if viewModel.hasWindowContent(at: target) {
+                Task {
+                    _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+                }
+                return
+            }
+            if scrollEdgeLoad?.targetIndex == target {
+                return
+            }
+            scrollEdgeLoad?.task.cancel()
+            let loadID = UUID()
+            let task = Task { @MainActor in
+                defer {
+                    if scrollEdgeLoad?.id == loadID {
+                        scrollEdgeLoad = nil
+                    }
+                }
+                _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+            }
+            scrollEdgeLoad = (id: loadID, targetIndex: target, task: task)
             return
         }
         request?.target = target

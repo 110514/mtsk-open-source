@@ -744,6 +744,51 @@ enum MTSKReaderTypesettingPipeline {
         )
     }
 
+    struct ScrollChapterSliceResult: @unchecked Sendable {
+        let slices: [MTSKTextSlice]
+        let heights: [CGFloat]
+        let displayTitle: String
+    }
+
+    /// 连续滚动相邻章节的非主执行域切片入口：供后台 `Task.detached` 调用，支持中途取消。
+    static func sliceScrollChapter(
+        text: String,
+        mediaHTML: String = "",
+        contentTitle: String = "",
+        chapterTitle: String,
+        columnSize: CGSize,
+        config: MTSKReaderTypesettingConfig,
+        shouldCancel: () -> Bool = { false }
+    ) -> ScrollChapterSliceResult? {
+        guard !shouldCancel(), !text.isEmpty, columnSize.width >= 1, columnSize.height >= 1 else {
+            return nil
+        }
+        let attrString = makeAttributedString(
+            from: text,
+            html: mediaHTML,
+            columnSize: columnSize,
+            config: config
+        )
+        guard !shouldCancel(),
+              let sliced = slicePagesInternal(
+                  attrString,
+                  in: columnSize,
+                  firstPageReserved: 0,
+                  firstPageColumnCount: 1,
+                  config: config,
+                  stopCondition: .allPages,
+                  shouldCancel: shouldCancel
+              ),
+              !sliced.slices.isEmpty else {
+            return nil
+        }
+        return ScrollChapterSliceResult(
+            slices: sliced.slices,
+            heights: sliced.heights,
+            displayTitle: ReaderInlineMedia.displayTitle(contentTitle: contentTitle, chapterTitle: chapterTitle)
+        )
+    }
+
     /// 预览专用、支持取消与按需早停的排版入口。
     /// - 当 `prioritizeChapterStart == true`（如标题/页眉分区）时，仅切出首屏（单栏 1 页 / 双栏 2 栏）即立刻返回。
     /// - 当 `prioritizeChapterStart == false`（如正文/页脚分区）时，切到覆盖 `targetUTF16Offset` 所在页（含双栏右栏）即停。
@@ -1015,5 +1060,100 @@ enum MTSKReaderTypesettingPipeline {
 
     private static func isParagraphBreak(_ char: unichar) -> Bool {
         char == 0x0A || char == 0x0D || char == 0x2029 || char == 0x2028
+    }
+}
+
+struct MTSKRenderedTextFrame: @unchecked Sendable {
+    let frame: CTFrame
+    let laidOutLines: MTSKLaidOutLines
+    let drawsLinesIndividually: Bool
+}
+
+struct MTSKTextFramePrewarmItem: @unchecked Sendable {
+    let attributedString: NSAttributedString
+    let size: CGSize
+}
+
+/// 非主执行域的 CoreText 帧构建与线程安全缓存：供滚动预热队列与主线程画布共用，
+/// 避免将后台构帧入口定义在 `@MainActor` 隔离的 `UIView` 子类内。
+enum MTSKReaderTextFrameCache {
+    private final class Entry: NSObject {
+        weak var source: NSAttributedString?
+        let rendered: MTSKRenderedTextFrame
+
+        init(source: NSAttributedString, rendered: MTSKRenderedTextFrame) {
+            self.source = source
+            self.rendered = rendered
+        }
+    }
+
+    private static let cache: NSCache<NSString, Entry> = {
+        let cache = NSCache<NSString, Entry>()
+        cache.countLimit = 24
+        return cache
+    }()
+
+    private static func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
+        "\(Int(bitPattern: Unmanaged.passUnretained(attributedString).toOpaque()))|\(Int((size.width * 2).rounded()))|\(Int((size.height * 2).rounded()))" as NSString
+    }
+
+    static func isCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+        let key = cacheKey(for: attributedString, size: size)
+        return cache.object(forKey: key)?.source === attributedString
+    }
+
+    static func frame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+        let key = cacheKey(for: attributedString, size: size)
+        if let cached = cache.object(forKey: key), cached.source === attributedString {
+            return cached.rendered
+        }
+        let built = buildFrame(for: attributedString, size: size)
+        cache.setObject(Entry(source: attributedString, rendered: built), forKey: key)
+        return built
+    }
+
+    @discardableResult
+    static func prewarm(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+        guard size.width > 1, size.height > 1, attributedString.length > 0 else { return false }
+        let key = cacheKey(for: attributedString, size: size)
+        if let cached = cache.object(forKey: key), cached.source === attributedString {
+            return false
+        }
+        let built = buildFrame(for: attributedString, size: size)
+        cache.setObject(Entry(source: attributedString, rendered: built), forKey: key)
+        return true
+    }
+
+    static func removeAll() {
+        cache.removeAllObjects()
+    }
+
+    private static func buildFrame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+        let layout = MTSKHyphenatedLayout(attributedString)
+        let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
+        let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, layout.text.length), path, nil)
+
+        var lines = CTFrameGetLines(frame) as! [CTLine]
+        var origins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
+        var drawsLinesIndividually = false
+        if let justified = MTSKCJKTypesetter.justifiedContinuationLine(
+            lines: lines, origins: origins, attributedString: layout.text, frameWidth: size.width, offsets: layout.offsets) {
+            lines[lines.count - 1] = justified
+            drawsLinesIndividually = true
+        }
+        if layout.text.attribute(MTSKCJKTypesetter.verticalJustifyAttribute, at: 0, effectiveRange: nil) != nil {
+            let adjusted = MTSKCJKTypesetter.verticallyJustifiedOrigins(
+                lines: lines, origins: origins, string: layout.text.string as NSString, frameMinY: 0, offsets: layout.offsets)
+            if adjusted != origins { drawsLinesIndividually = true }
+            origins = adjusted
+        }
+        let laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: layout.offsets)
+        return MTSKRenderedTextFrame(
+            frame: frame,
+            laidOutLines: laidOutLines,
+            drawsLinesIndividually: drawsLinesIndividually
+        )
     }
 }

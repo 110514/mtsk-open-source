@@ -3,9 +3,9 @@ import SwiftUI
 /// Unified search input field used across Search, Site Manager, Catalog, and Debuggers.
 struct AppSearchBar: View {
     enum Style {
-        /// Standard 40pt capsule search bar for primary page headers.
+        /// Standard capsule search bar for primary page headers.
         case capsule
-        /// Compact 36pt rounded-rectangle search field for inline panels and drawers.
+        /// Compact rounded-rectangle search field for inline panels and drawers.
         case compact
     }
 
@@ -19,12 +19,7 @@ struct AppSearchBar: View {
     var onSubmit: (() -> Void)? = nil
     var onClear: (() -> Void)? = nil
 
-    private var height: CGFloat {
-        switch style {
-        case .capsule: return 40
-        case .compact: return 36
-        }
-    }
+    private var inset: CGFloat { style == .capsule ? AppSpacing.topBarHorizontal : AppSpacing.compact }
 
     private var fontSize: CGFloat {
         switch style {
@@ -50,7 +45,8 @@ struct AppSearchBar: View {
                 .accessibilityHidden(true)
 
             TextField(placeholder, text: $text)
-                .appChromeFont(size: fontSize)
+                .appFont(size: fontSize)
+                .padding(.vertical, AppSpacing.small)
                 .foregroundStyle(.primary)
                 .textInputAutocapitalization(.never)
                 .disableAutocorrection(true)
@@ -71,16 +67,16 @@ struct AppSearchBar: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: iconSize + 1))
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+                        .appControlTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(clearAccessibilityLabel)
                 .optionalAccessibilityIdentifier(clearAccessibilityIdentifier)
             }
         }
-        .padding(.horizontal, style == .capsule ? 14 : AppSpacing.compact)
-        .frame(height: height)
+        .padding(.leading, inset)
+        .padding(.trailing, text.isEmpty ? inset : 0)
+        .frame(minHeight: AppControlMetrics.minimumTouchTarget)
         .background {
             if AppSkinLayout.active.searchBar.isInk {
                 inkFieldBackground

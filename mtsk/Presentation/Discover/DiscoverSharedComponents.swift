@@ -229,7 +229,7 @@ struct DiscoverBookFeedSection: View {
                 )
             } else {
                 VStack(spacing: 0) {
-                    LazyVGrid(columns: AppWideLayout.bookRowColumns, spacing: 0) {
+                    AppBookFeedGrid {
                         ForEach(items) { item in
                             VStack(spacing: 0) {
                                 bookLink(for: item)

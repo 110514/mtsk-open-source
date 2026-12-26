@@ -219,7 +219,6 @@ enum AppSettingRegistry {
         .init("bs_shelfCoverCustomization", .string, owner: .bookshelfAndHomeSettings),
         .init("bs_updateType", .string, owner: .bookshelfAndHomeSettings),
         .init("bs_showUpdateBadge", .bool, owner: .bookshelfAndHomeSettings),
-        .init("home.showReadingStatsTab", .bool, owner: .bookshelfAndHomeSettings),
         .init("bs_notifyOnUpdate", .bool, owner: .bookshelfAndHomeSettings),
         .init("bookshelf.display.mode", .string, owner: .bookshelfAndHomeSettings),
         .init("bookshelf.resumeCardMode", .string, owner: .bookshelfAndHomeSettings, rule: .allowedStrings(resumeCardModes)),

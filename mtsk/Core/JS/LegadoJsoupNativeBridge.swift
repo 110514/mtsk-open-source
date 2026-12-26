@@ -394,7 +394,9 @@ enum LegadoJsoupNativeBridge {
       Object.defineProperty(global, "__mtskLiveJsoupInstalled", {
         value: true,
         enumerable: false,
-        configurable: false,
+        // The bridge belongs to this evaluation's package bindings. Pool cleanup
+        // must remove its marker along with those bindings before the next rule.
+        configurable: true,
         writable: false
       });
 

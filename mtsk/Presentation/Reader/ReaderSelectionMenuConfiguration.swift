@@ -365,8 +365,7 @@ struct ReaderSelectionMenuEditorView: View {
             }
         }
         .environment(\.editMode, .constant(.active))
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("选字工具")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

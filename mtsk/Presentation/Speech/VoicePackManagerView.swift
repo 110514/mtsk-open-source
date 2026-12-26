@@ -115,6 +115,7 @@ struct VoicePackManagerView: View {
                 importedPacksSection
             }
         }
+        .appSettingsSurface()
         .navigationTitle("朗读语音包")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

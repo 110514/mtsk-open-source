@@ -105,7 +105,7 @@ enum C15ReadingFlowFixture {
             guard let data = try? JSONSerialization.data(withJSONObject: [fixture]) else { return "[]" }
             return String(decoding: data, as: UTF8.self)
         }
-        let source: [String: Any] = [
+        var source: [String: Any] = [
             "sourceName": sourceName,
             "sourceUrl": sourceURL,
             "sourceType": "text",
@@ -144,6 +144,21 @@ enum C15ReadingFlowFixture {
             )
         ]
 
+        if ProcessInfo.processInfo.arguments.contains("-ui-test-paragraph-fixture"),
+           var content = source["chapterContent"] as? [String: Any] {
+            content["段评·计数请求"] = "@js: return {response:{indices:'0,2'}};"
+            content["段评·计数解析"] = "$.indices"
+            content["段评·请求信息"] = """
+            @js: return {response:{reviews:[{body:'读到这里，刚好下起了雨。',name:'纸上春天',likes:12,replies:2,time:1735603200}]}};
+            """
+            content["段评·列表"] = "$.reviews"
+            content["段评·正文"] = "$.body"
+            content["段评·昵称"] = "$.name"
+            content["段评·时间"] = "$.time"
+            content["段评·点赞数"] = "$.likes"
+            content["段评·回复数"] = "$.replies"
+            source["chapterContent"] = content
+        }
         var sources = [alias: source]
         if ProcessInfo.processInfo.arguments.contains("-ui-test-reading-source-candidate") {
             var candidate = source

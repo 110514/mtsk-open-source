@@ -225,8 +225,7 @@ struct SourceDebuggerSettingsPage: View {
                 }
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("书源调试器")
         .task {
             await sourceViewModel.loadSources()
@@ -466,8 +465,7 @@ private struct SourceRuleInspectorView: View {
                     }
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("规则清单")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

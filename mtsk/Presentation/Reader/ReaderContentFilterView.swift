@@ -501,6 +501,7 @@ private struct ReaderFilterURLImportView: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .navigationTitle("从网络链接导入")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -644,6 +645,7 @@ struct ReaderFilterRuleEditorSheet: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .navigationTitle(initialRule == nil ? "新建规则" : "编辑规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

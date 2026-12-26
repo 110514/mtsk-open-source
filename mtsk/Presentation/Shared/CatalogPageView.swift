@@ -62,7 +62,7 @@ struct CatalogPageView: View {
     /// Per-entry annotation single export callback (reader fullscreen B2.6).
     var onExportAnnotation: ((BookAnnotationEntry) -> Void)? = nil
 
-    private static let quickBarHeight: CGFloat = 42
+    private static let quickBarHeight = AppControlMetrics.minimumTouchTarget
 
     private var isReaderFullscreen: Bool {
         presentationContext == .readerFullscreen
@@ -122,6 +122,7 @@ struct CatalogPageView: View {
             resolvedCurrentID: resolvedCurrentID,
             numbering: numbering
         )
+        .appReadableWidth()
         .allowsHitTesting(!transitionGuard.isExiting)
         Group {
             if isReaderFullscreen {
@@ -259,8 +260,7 @@ struct CatalogPageView: View {
                 Image(systemName: closeButtonSystemImage ?? "chevron.left")
                     .font(.system(size: 17, weight: appearance == .dengxia ? .regular : .semibold))
                     .foregroundStyle(iconTint)
-                    .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
-                    .contentShape(Rectangle())
+                    .appControlTarget()
             }
             .buttonStyle(AppPressableButtonStyle())
             .accessibilityLabel(isReaderFullscreen ? "关闭目录，返回正文" : "返回")
@@ -299,8 +299,7 @@ struct CatalogPageView: View {
                 Image(systemName: searchExpanded ? "xmark" : "magnifyingglass")
                     .font(.system(size: 16, weight: appearance == .dengxia ? .light : .medium))
                     .foregroundStyle(iconTint)
-                    .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
-                    .contentShape(Rectangle())
+                    .appControlTarget()
             }
             .buttonStyle(AppPressableButtonStyle())
             .accessibilityLabel(searchExpanded ? "关闭搜索" : "搜索章节")
@@ -455,7 +454,7 @@ struct CatalogPageView: View {
                 .appChromeFont(size: 13)
                 .monospacedDigit()
                 .foregroundStyle(countForeground)
-                .lineLimit(1)
+                .lineLimit(2)
                 .minimumScaleFactor(0.82)
 
             Spacer(minLength: 8)
@@ -835,7 +834,7 @@ struct CatalogPageView: View {
                 }
                 .padding(.leading, AppSpacing.standard)
                 .padding(.trailing, AppSpacing.small)
-                .frame(height: 40)
+                .frame(minHeight: Self.quickBarHeight)
                 .background(rowBackground)
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(dividerColor).frame(height: 0.5)

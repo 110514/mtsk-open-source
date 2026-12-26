@@ -219,7 +219,7 @@ private struct ShelfLayoutEditorView: View {
             }
             .font(.subheadline)
             .foregroundStyle(ShelfCustomizationTheme.accent)
-            .frame(minHeight: 36)
+            .appControlTarget()
         }
         .accessibilityIdentifier("bookshelf.customization.sample")
     }

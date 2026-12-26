@@ -12,3 +12,4 @@ Copyright © 2026 mantou and 红笺墨语 contributors.
 - 中文转换数据和 Legado 相关条目见 [NOTICE-ChineseTransfer.txt](mtsk/Resources/NOTICE-ChineseTransfer.txt)。
 - LibArchiveKit 所用组件见 [libarchive 许可证](Vendor/LibArchiveKit/LICENSE.libarchive)和 [xz 许可证](Vendor/LibArchiveKit/LICENSE.xz)。
 - Swift Package 依赖适用各自随源码附带的许可证。
+- GitHub 图标来自 [Primer Octicons](https://github.com/primer/octicons)，见 [MIT 许可](mtsk/Resources/LICENSE-Octicons.txt)。
