@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 REPO = "cloudmantou/mtsk-open-source"
 TZ = timezone(timedelta(hours=8))
@@ -31,9 +32,19 @@ def run(*cmd):
 
 
 def pages(endpoint, fields):
-    text = run("gh", "api", "--paginate", f"repos/{REPO}/{endpoint}&per_page=100",
-               "--jq", f".[] | [{fields}] | @json")
-    return [json.loads(row) for row in text.splitlines()]
+    cmd = ["gh", "api", "--paginate", f"repos/{REPO}/{endpoint}&per_page=100",
+           "--jq", f".[] | [{fields}] | @json"]
+    # A broken response can contain complete earlier pages. Discard that partial
+    # result and retry the read once. Permission and API errors must surface.
+    for attempt in range(2):
+        try:
+            output = subprocess.check_output(cmd, stderr=subprocess.PIPE)
+            return [json.loads(row) for row in output.splitlines()]
+        except subprocess.CalledProcessError as exc:
+            message = (exc.stderr or b"").decode("utf-8", "replace").strip()
+            if attempt or "unexpected eof" not in message.lower():
+                raise RuntimeError(f"GitHub pagination failed: {message}") from exc
+            time.sleep(2)
 
 
 def avatar(uid):

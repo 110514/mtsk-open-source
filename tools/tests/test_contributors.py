@@ -1,11 +1,12 @@
 import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from generate_contributors import encode, history, snapshot, swift_changes
-from unittest.mock import patch
+from generate_contributors import encode, history, pages, snapshot, swift_changes
 
 
 class ContributorGeneratorTests(unittest.TestCase):
@@ -43,6 +44,17 @@ class ContributorGeneratorTests(unittest.TestCase):
         self.assertEqual(len(data["daily"]), 14)
         self.assertEqual(sum(d["count"] for d in data["daily"]), 1)
         self.assertEqual(data["daily"][-1]["count"], 1)
+
+    def test_truncated_page_retries_without_appending_partial_results(self):
+        failed = subprocess.CalledProcessError(1, "gh", output=b"[1]\n", stderr=b"unexpected EOF")
+        with patch("generate_contributors.time.sleep"), patch(
+                "generate_contributors.subprocess.check_output", side_effect=[failed, b"[1]\n[2]\n"]):
+            self.assertEqual(pages("pulls?state=closed", ".number"), [[1], [2]])
+        denied = subprocess.CalledProcessError(1, "gh", stderr=b"HTTP 403")
+        with patch("generate_contributors.subprocess.check_output", side_effect=denied) as fetch:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                pages("pulls?state=closed", ".number")
+            fetch.assert_called_once()
 
     def test_paginated_pulls_are_unique_and_ordered_by_merge_time(self):
         head = [["sha", 1, "user", "User"]]
