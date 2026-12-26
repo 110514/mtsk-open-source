@@ -43,6 +43,8 @@
 
 ### 普通页面
 
+根页面通过 `RootNavigationCoordinator` 推入目的地。iOS 17 起直接把可选的 `AppRoute` 绑定到 `navigationDestination(item:)`，避免在视图更新时重新构造布尔绑定。iOS 16 保留路径驱动的栈，iOS 15 保留兼容链接。调整根路由时，检查滚动设置后进入「关于我们」、打开搜索后返回原标签、连续切换发现和书架，以及详情页返回后再次进入。
+
 使用 [AppMotion](../mtsk/App/AppMotion.swift) 的 `navigation`、`interactiveNavigation`、`panel`、`overlay`、`drawer` 等语义入口。优先让系统负责导航、菜单、键盘和弹窗动画。明确每次转场唯一的状态驱动方，避免给同一状态叠加隐式动画和多次 `withAnimation`。页面重排本身不应被当作新一次用户操作。
 
 使用 `AppHaptics` 检查应用反馈设置，临界点已反馈的手势在松手时避免重复触发。语音公告、对比度和触控范围复用 [AppAccessibility](../mtsk/Presentation/DesignSystem/AppAccessibility.swift)。交互区以至少 44 × 44 pt 为设计目标，小图标可外扩热区，检查相邻热区不会互相抢占。
