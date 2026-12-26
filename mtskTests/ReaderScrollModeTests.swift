@@ -558,5 +558,193 @@ final class ReaderScrollModeTests: XCTestCase {
         XCTAssertEqual(container.chapters.map(\.chapterIndex), [1, 2])
         XCTAssertEqual(container.tableView.contentOffset.y, beforeY, accuracy: 0.5)
     }
+
+    func testOnlineProgressCommitGateProtectsClampedEndOfChapterUntilNextChapterOrDrag() async {
+        let container = MTSKReadScrollContainer()
+        container.loadViewIfNeeded()
+        container.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        container.view.layoutIfNeeded()
+
+        let ch1 = makeChapter(index: 1, title: "第一章 章末持久化保护", heights: [500, 500, 500])
+        let ch2 = makeChapter(index: 2, title: "第二章 后续章节", heights: [500, 500])
+        let targetSlice = ch1.slices[2]
+        let savedOffset = targetSlice.sourceUTF16Range.location + targetSlice.sourceUTF16Range.length / 2
+        var persistedOffsets: [Int] = []
+        var persistedStore = savedOffset
+        var gate = ReaderOnlineProgressCommitGate()
+
+        func makeSelection(
+            chapter: MTSKReadScrollContainer.ChapterSlice,
+            pageIndex: Int,
+            textOffset: Int,
+            isClamped: Bool,
+            isScrolling: Bool = false
+        ) -> ReaderVisiblePageSelection {
+            let total = chapter.slices.count
+            let location = ReaderPageLocation(
+                pageIndex: pageIndex,
+                totalPages: total,
+                paragraphIndex: 0,
+                textOffset: textOffset,
+                progressPercent: ReaderProgressUpdate.progressPercent(pageIndex: pageIndex, totalPages: total),
+                screenSize: ReaderScreenSize(width: 390, height: 844),
+                pageText: "示例"
+            )
+            return ReaderVisiblePageSelection(
+                id: ReaderPageID(chapterID: chapter.chapterID, pageIndex: pageIndex),
+                bookID: "book-1",
+                chapterID: chapter.chapterID,
+                chapterURL: chapter.chapterURL,
+                chapterTitle: chapter.chapterTitle,
+                chapterIndex: chapter.chapterIndex,
+                sourceID: chapter.sourceID,
+                pageIndex: pageIndex,
+                totalPages: total,
+                location: location,
+                isRestoringClampedPosition: isClamped,
+                isActivelyScrolling: isScrolling
+            )
+        }
+
+        // 1. Reopen near end of ch1 without ch2 -> clamped restore suppresses writes even past debounce and flush.
+        container.setChapters([ch1], scrollToChapter: 1, initialPage: 2, initialTextOffset: savedOffset)
+        XCTAssertTrue(container.isRestoringClampedPosition)
+        let clampedSelection = makeSelection(
+            chapter: ch1,
+            pageIndex: 1,
+            textOffset: container.visibleTextOffset ?? 0,
+            isClamped: container.isRestoringClampedPosition
+        )
+        XCTAssertEqual(gate.receive(clampedSelection), .suppress)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        if let flushSelection = gate.selectionForFlush() {
+            persistedStore = flushSelection.location.textOffset
+            persistedOffsets.append(flushSelection.location.textOffset)
+        }
+        XCTAssertEqual(persistedStore, savedOffset)
+        XCTAssertTrue(persistedOffsets.isEmpty)
+
+        // 2. Next chapter arrives -> container unclamps and gate commits the true settled offset.
+        container.syncChapters([ch1, ch2], anchorChapterIndex: 1)
+        XCTAssertFalse(container.isRestoringClampedPosition)
+        let settledOffset = container.visibleTextOffset ?? savedOffset
+        let settledSelection = makeSelection(
+            chapter: ch1,
+            pageIndex: 2,
+            textOffset: settledOffset,
+            isClamped: container.isRestoringClampedPosition
+        )
+        if case .commit(let confirmed) = gate.receive(settledSelection) {
+            persistedStore = confirmed.location.textOffset
+            persistedOffsets.append(confirmed.location.textOffset)
+        } else {
+            XCTFail("Expected .commit after unclamping")
+        }
+        XCTAssertEqual(persistedStore, settledOffset)
+        XCTAssertEqual(persistedOffsets.count, 1)
+
+        // 3. Re-enter clamped restore and simulate user drag -> protection clears and writes resume.
+        gate.resetForChapterSwitch()
+        container.setChapters([ch1], scrollToChapter: 1, initialPage: 2, initialTextOffset: savedOffset)
+        XCTAssertTrue(container.isRestoringClampedPosition)
+        container.scrollViewWillBeginDragging(container.tableView)
+        XCTAssertFalse(container.isRestoringClampedPosition)
+        let afterDragSelection = makeSelection(
+            chapter: ch1,
+            pageIndex: 1,
+            textOffset: 40,
+            isClamped: container.isRestoringClampedPosition
+        )
+        if case .commit(let confirmed) = gate.receive(afterDragSelection) {
+            persistedStore = confirmed.location.textOffset
+            persistedOffsets.append(confirmed.location.textOffset)
+        } else {
+            XCTFail("Expected .commit after user drag clears clamped restore")
+        }
+        XCTAssertEqual(persistedStore, 40)
+        XCTAssertEqual(persistedOffsets.count, 2)
+    }
+
+    func testOnlineProgressCommitGateFlushPreservesPreviousConfirmedSnapshotDuringClampedRestore() {
+        var gate = ReaderOnlineProgressCommitGate()
+
+        let ch1Confirmed = ReaderVisiblePageSelection(
+            id: ReaderPageID(chapterID: "ch-1", pageIndex: 2),
+            bookID: "book-1",
+            chapterID: "ch-1",
+            chapterURL: "ch-1",
+            chapterTitle: "第一章",
+            chapterIndex: 1,
+            sourceID: "src-1",
+            pageIndex: 2,
+            totalPages: 5,
+            location: ReaderPageLocation(
+                pageIndex: 2,
+                totalPages: 5,
+                paragraphIndex: 0,
+                textOffset: 420,
+                progressPercent: 0.5,
+                screenSize: ReaderScreenSize(width: 390, height: 844),
+                pageText: "第一章已确认位置"
+            )
+        )
+        XCTAssertEqual(gate.receive(ch1Confirmed), .commit(ch1Confirmed))
+
+        let ch2Clamped = ReaderVisiblePageSelection(
+            id: ReaderPageID(chapterID: "ch-2", pageIndex: 0),
+            bookID: "book-1",
+            chapterID: "ch-2",
+            chapterURL: "ch-2",
+            chapterTitle: "第二章",
+            chapterIndex: 2,
+            sourceID: "src-1",
+            pageIndex: 0,
+            totalPages: 4,
+            location: ReaderPageLocation(
+                pageIndex: 0,
+                totalPages: 4,
+                paragraphIndex: 0,
+                textOffset: 10,
+                progressPercent: 0,
+                screenSize: ReaderScreenSize(width: 390, height: 844),
+                pageText: "第二章临时截断"
+            ),
+            isRestoringClampedPosition: true
+        )
+        XCTAssertEqual(gate.receive(ch2Clamped), .suppress)
+        XCTAssertTrue(gate.isRestoringClampedPosition)
+
+        // Flush during clamped restore must keep ch1's complete confirmed snapshot intact.
+        let flushed = gate.selectionForFlush()
+        XCTAssertEqual(flushed, ch1Confirmed)
+        XCTAssertEqual(flushed?.chapterID, "ch-1")
+        XCTAssertEqual(flushed?.location.textOffset, 420)
+
+        // Active scroll defers immediate debounced commit while updating flush snapshot to live reading state.
+        let ch2Scrolling = ReaderVisiblePageSelection(
+            id: ReaderPageID(chapterID: "ch-2", pageIndex: 1),
+            bookID: "book-1",
+            chapterID: "ch-2",
+            chapterURL: "ch-2",
+            chapterTitle: "第二章",
+            chapterIndex: 2,
+            sourceID: "src-1",
+            pageIndex: 1,
+            totalPages: 4,
+            location: ReaderPageLocation(
+                pageIndex: 1,
+                totalPages: 4,
+                paragraphIndex: 0,
+                textOffset: 120,
+                progressPercent: 1.0 / 3.0,
+                screenSize: ReaderScreenSize(width: 390, height: 844),
+                pageText: "第二章滚动中"
+            ),
+            isRestoringClampedPosition: false,
+            isActivelyScrolling: true
+        )
+        XCTAssertEqual(gate.receive(ch2Scrolling), .deferWhileScrolling(ch2Scrolling))
+        XCTAssertEqual(gate.selectionForFlush(), ch2Scrolling)
+    }
 }
 #endif

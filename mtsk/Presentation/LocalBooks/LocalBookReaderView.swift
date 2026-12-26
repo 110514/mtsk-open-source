@@ -2129,25 +2129,13 @@ struct LocalBookReaderView: View {
         }
     }
 
-    private func localSublineLayoutSignature(contentRevision: String, screenWidth: Double) -> String {
-        ReaderScrollSublinePosition.makeLayoutSignature(
-            fontName: preferences.fontName,
-            fontSize: Double(preferences.fontSize),
-            lineSpacing: Double(preferences.lineSpacing),
-            paragraphSpacing: Double(preferences.paragraphSpacing),
-            wordSpacing: Double(preferences.wordSpacing),
-            fontWeight: preferences.fontWeight,
-            headIndentCharacters: Double(preferences.headIndentCharacters),
-            alignmentRaw: preferences.alignmentRaw,
-            horizontalPadding: Double(preferences.horizontalPadding),
-            titleFontSizeOffset: preferences.titleFontSizeOffset,
-            titleFontWeight: preferences.titleFontWeight,
-            titleLineSpacing: preferences.titleLineSpacing,
-            titleTopSpacing: preferences.titleTopSpacing,
-            titleBottomSpacing: preferences.titleBottomSpacing,
-            screenWidth: screenWidth,
-            contentRevision: contentRevision
-        )
+    private func currentLocalSublineLayoutSignature(forChapter chapterIndex: Int) -> String? {
+        paging.chapters[chapterIndex].map {
+            preferences.scrollSublineLayoutSignature(
+                screenWidth: currentSublineScreenWidth > 0 ? currentSublineScreenWidth : Double(windowMetrics.size.width),
+                contentRevision: localChapterContentRevision($0)
+            )
+        }
     }
 
     private func resolvedInitialLocalSublineRestore(
@@ -2172,7 +2160,12 @@ struct LocalBookReaderView: View {
             chapterHeaderOffset: saved.chapterHeaderOffset,
             layoutSignature: saved.layoutSignature
         )
-        return position.resolved(matching: localSublineLayoutSignature(contentRevision: contentRevision, screenWidth: screenWidth))
+        return position.resolved(
+            matching: preferences.scrollSublineLayoutSignature(
+                screenWidth: screenWidth,
+                contentRevision: contentRevision
+            )
+        )
     }
 
     private func persistLocalSublineSnapshot(
@@ -3461,12 +3454,7 @@ struct LocalBookReaderView: View {
         let savedChapter = chapter, savedProgress = progression, savedPath = resourcePath, savedOffset = textOffset
         let savedLineFraction = preferences.turnPageType == 3 ? currentLineOffsetFraction : nil
         let savedHeaderOffset = preferences.turnPageType == 3 ? currentChapterHeaderOffset : nil
-        let savedSignature = paging.chapters[savedChapter].map {
-            localSublineLayoutSignature(
-                contentRevision: localChapterContentRevision($0),
-                screenWidth: currentSublineScreenWidth > 0 ? currentSublineScreenWidth : Double(windowMetrics.size.width)
-            )
-        }
+        let savedSignature = currentLocalSublineLayoutSignature(forChapter: savedChapter)
         progressSaveTask?.cancel()
         progressSaveTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -3503,12 +3491,7 @@ struct LocalBookReaderView: View {
         let shouldPersistSubline = rollback == nil
         let savedLineFraction = (shouldPersistSubline && preferences.turnPageType == 3) ? currentLineOffsetFraction : nil
         let savedHeaderOffset = (shouldPersistSubline && preferences.turnPageType == 3) ? currentChapterHeaderOffset : nil
-        let savedSignature = shouldPersistSubline ? paging.chapters[savedChapter].map {
-            localSublineLayoutSignature(
-                contentRevision: localChapterContentRevision($0),
-                screenWidth: currentSublineScreenWidth > 0 ? currentSublineScreenWidth : Double(windowMetrics.size.width)
-            )
-        } : nil
+        let savedSignature = shouldPersistSubline ? currentLocalSublineLayoutSignature(forChapter: savedChapter) : nil
         if rollback == nil {
             lastScheduledProgressKey = progressSaveKey
         }

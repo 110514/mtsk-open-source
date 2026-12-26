@@ -186,3 +186,30 @@ struct ReaderRendererHost: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+extension ReaderPreferencesStore {
+    func scrollSublineLayoutSignature(
+        fontName: String? = nil,
+        screenWidth: Double,
+        contentRevision: String
+    ) -> String {
+        ReaderScrollSublinePosition.makeLayoutSignature(
+            fontName: fontName ?? self.fontName,
+            fontSize: Double(fontSize),
+            lineSpacing: Double(lineSpacing),
+            paragraphSpacing: Double(paragraphSpacing),
+            wordSpacing: Double(wordSpacing),
+            fontWeight: fontWeight,
+            headIndentCharacters: Double(headIndentCharacters),
+            alignmentRaw: alignmentRaw,
+            horizontalPadding: Double(horizontalPadding),
+            titleFontSizeOffset: titleFontSizeOffset,
+            titleFontWeight: titleFontWeight,
+            titleLineSpacing: titleLineSpacing,
+            titleTopSpacing: titleTopSpacing,
+            titleBottomSpacing: titleBottomSpacing,
+            screenWidth: screenWidth,
+            contentRevision: contentRevision
+        )
+    }
+}

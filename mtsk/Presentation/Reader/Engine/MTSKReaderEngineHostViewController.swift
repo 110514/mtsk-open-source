@@ -1499,6 +1499,19 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         )
     }
 
+    private func resolveClampedRestoreAtEndOfBookIfNeeded() {
+        guard let scrollContainer,
+              scrollContainer.isRestoringClampedPosition,
+              currentChapterIndex >= max(totalChapterCount - 1, 0),
+              scrollContainer.resolvePendingClampedRestoreAtEndOfBookIfVisible() else { return }
+        reportScrollProgress(
+            from: scrollContainer,
+            chapterIndex: currentChapterIndex,
+            pageIndex: currentPageIndex,
+            force: true
+        )
+    }
+
     private func syncScrollContainerNeighbors() {
         guard let scrollContainer,
               let activeSlice = scrollContainer.chapters.first(where: { $0.chapterIndex == currentChapterIndex }) else { return }
@@ -1652,17 +1665,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
                             self.adjacentChapterRevisions.removeValue(forKey: chapterIndex)
                         }
                         self.syncScrollContainerNeighbors()
-                        if let scrollContainer = self.scrollContainer,
-                           scrollContainer.isRestoringClampedPosition,
-                           self.currentChapterIndex >= max(self.totalChapterCount - 1, 0),
-                           scrollContainer.resolvePendingClampedRestoreAtEndOfBookIfVisible() {
-                            self.reportScrollProgress(
-                                from: scrollContainer,
-                                chapterIndex: self.currentChapterIndex,
-                                pageIndex: self.currentPageIndex,
-                                force: true
-                            )
-                        }
+                        self.resolveClampedRestoreAtEndOfBookIfNeeded()
                     }
                 }
                 scrollAdjacentSliceTasks[chapterIndex] = InFlightScrollSliceTask(
@@ -1674,17 +1677,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             self.adjacentChapterSlices = slicesByChapter
             adjacentChapterRevisions = adjacentChapterRevisions.filter { slicesByChapter[$0.key] != nil }
             syncScrollContainerNeighbors()
-            if let scrollContainer,
-               scrollContainer.isRestoringClampedPosition,
-               currentChapterIndex >= max(totalChapterCount - 1, 0),
-               scrollContainer.resolvePendingClampedRestoreAtEndOfBookIfVisible() {
-                reportScrollProgress(
-                    from: scrollContainer,
-                    chapterIndex: currentChapterIndex,
-                    pageIndex: currentPageIndex,
-                    force: true
-                )
-            }
+            resolveClampedRestoreAtEndOfBookIfNeeded()
             return
         }
         cancelScrollAdjacentSlicing()

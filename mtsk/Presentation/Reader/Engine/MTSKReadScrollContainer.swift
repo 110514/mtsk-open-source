@@ -975,8 +975,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             let clampedOffset = min(max(range.location + max(0, lineAnchor.sourceOffset), range.location), maxValidOffset)
             return (textOffset: clampedOffset, lineOffsetFraction: lineAnchor.lineOffsetFraction)
         }
-        let fallbackOffset = range.location + (cell.textView.textOffset(atVerticalPosition: y) ?? 0)
-        return (textOffset: fallbackOffset, lineOffsetFraction: nil)
+        return (textOffset: range.location, lineOffsetFraction: nil)
     }
 
     /// Approximate the top visible character within a slice rather than saving
