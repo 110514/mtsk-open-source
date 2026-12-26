@@ -43,13 +43,24 @@ struct VideoPlayerView: View {
                 isLandscapeContainer: landscape,
                 isPortraitFullscreen: isPortraitFullscreen
             )
+            // 顶部只避让窗口安全区（刘海/灵动岛/状态栏），不读页面安全区：
+            // 页面安全区在 iOS 26 带「保留但透明」的导航栏高度，补偿首帧未生效时偏大，
+            // 被 max 记忆锁住后顶部多空一段；GeometryReader 忽略安全区后页面上报还可能变 0。
+            // 窗口口径不受导航栏占位与旋转残留影响，阅读页已这么用。
+            let windowTop = VideoFullscreenPolicy.windowTopInset()
             let topInset = VideoFullscreenPolicy.topSafeInset(
                 mode: mode,
-                reported: proxy.safeAreaInsets.top,
+                reported: windowTop,
                 rememberedPortrait: portraitTopSafeInset
             )
             // 一个布局里换尺寸，不分两个分支：播放画面（AVPlayerLayer 与画中画）旋转时不重建。
             // 竖屏非全屏画面落在安全区内（刘海、灵动岛之下），上方用黑色补满；全屏（横屏或竖屏全屏）铺满整屏。
+            ZStack(alignment: .top) {
+                // 顶部留白区涂黑与画面连成一片，padding 区不再露出页面背景白边。
+                Color.black
+                    .frame(height: topInset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
             VStack(spacing: 0) {
                 playerArea(mode: mode, containerWidth: proxy.size.width)
                     .frame(maxWidth: .infinity, maxHeight: mode.isFullscreen ? .infinity : nil)
@@ -64,12 +75,13 @@ struct VideoPlayerView: View {
             // 只扣一次：内容高度扣掉顶部留白，padding 再补回，总高仍为容器高，底部边界不变。
             .frame(height: VideoFullscreenPolicy.contentHeight(containerHeight: proxy.size.height, topInset: topInset), alignment: .top)
             .padding(.top, topInset)
+            }
             .onAppear {
                 if !landscape {
-                    portraitTopSafeInset = max(portraitTopSafeInset, proxy.safeAreaInsets.top)
+                    portraitTopSafeInset = max(portraitTopSafeInset, windowTop)
                 }
             }
-            .onChange(of: proxy.safeAreaInsets.top) { inset in
+            .onChange(of: windowTop) { inset in
                 if !landscape {
                     portraitTopSafeInset = max(portraitTopSafeInset, inset)
                 }
@@ -840,6 +852,12 @@ enum VideoPlayerLayoutMode: Equatable {
 }
 
 enum VideoFullscreenPolicy {
+    /// 窗口顶部安全区（刘海/灵动岛/状态栏）。横屏系统给 0，竖屏恒定；
+    /// 不受透明导航栏占位与旋转残留影响，复用阅读页的窗口口径。
+    static func windowTopInset() -> CGFloat {
+        ReaderViewportLayout.currentWindowSafeAreaInsets().top
+    }
+
     static func prefersPortraitFullscreen(videoSize: CGSize) -> Bool {
         videoSize.width > 0 && videoSize.height > videoSize.width
     }

@@ -24,6 +24,13 @@ struct VideoPlayerTopInsetPolicyTests {
         #expect(VideoFullscreenPolicy.contentHeight(containerHeight: 800, topInset: 0) == 800)
     }
 
+    @Test func windowInsetIgnoresPollutedPageInset() {
+        // 页面安全区被透明导航栏撑大时不参与计算：只按窗口安全区 47 留白，
+        // 记忆值也只记窗口值，不会被页面上报的 107 锁住。
+        #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 47, rememberedPortrait: 47) == 47)
+        #expect(VideoFullscreenPolicy.contentHeight(containerHeight: 810, topInset: 47) == 763)
+    }
+
     @Test func portraitFullscreenKeepsTopInset() {
         #expect(VideoFullscreenPolicy.topSafeInset(mode: .portraitFullscreen, reported: 0, rememberedPortrait: 59) == 59)
     }
