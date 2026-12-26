@@ -157,7 +157,7 @@ final class ReaderScrollModeTests: XCTestCase {
     }
 
     func testBackgroundFramePrewarmAndFontLayoutInvalidation() async {
-        MTSKReaderTextFrameCache.removeAll()
+        let frameCache = MTSKReaderTextFrameCache()
 
         let attr20 = NSAttributedString(
             string: "这是一段用于测试非主执行域 CoreText 帧缓存预热、异步光栅化与字体布局失效的正文内容。",
@@ -173,15 +173,15 @@ final class ReaderScrollModeTests: XCTestCase {
         let queue = DispatchQueue(label: "com.mantou.mtsk.tests.framePrewarm")
         let prewarmResult: (offMain: Bool, didBuild: Bool) = await withCheckedContinuation { continuation in
             queue.async {
-                let didBuild = MTSKReaderTextFrameCache.prewarm(for: attr20, size: sizeA)
+                let didBuild = frameCache.prewarm(for: attr20, size: sizeA)
                 continuation.resume(returning: (!Thread.isMainThread, didBuild))
             }
         }
         XCTAssertTrue(prewarmResult.offMain)
         XCTAssertTrue(prewarmResult.didBuild)
-        XCTAssertTrue(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeA))
+        XCTAssertTrue(frameCache.isCached(for: attr20, size: sizeA))
 
-        let cached = MTSKReaderTextFrameCache.frame(for: attr20, size: sizeA)
+        let cached = frameCache.frame(for: attr20, size: sizeA)
         let textView = MTSKTextReadTV(frame: CGRect(origin: .zero, size: sizeA))
         XCTAssertTrue(textView.layer.drawsAsynchronously)
         textView.attributedString = attr20
@@ -191,16 +191,19 @@ final class ReaderScrollModeTests: XCTestCase {
         XCTAssertFalse(textView.updateFrameRef())
 
         // Layout width change must miss cache and build a distinct CTFrame.
-        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeB))
-        XCTAssertFalse(MTSKReaderTextFrameCache.frame(for: attr20, size: sizeB).frame === cached.frame)
+        XCTAssertFalse(frameCache.isCached(for: attr20, size: sizeB))
+        XCTAssertFalse(frameCache.frame(for: attr20, size: sizeB).frame === cached.frame)
 
         // Font change must miss cache and build a distinct CTFrame.
-        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr24, size: sizeA))
-        XCTAssertFalse(MTSKReaderTextFrameCache.frame(for: attr24, size: sizeA).frame === cached.frame)
+        XCTAssertFalse(frameCache.isCached(for: attr24, size: sizeA))
+        XCTAssertFalse(frameCache.frame(for: attr24, size: sizeA).frame === cached.frame)
 
         // Explicit invalidation on typography/layout reset clears cached entries.
-        MTSKReaderTextFrameCache.removeAll()
-        XCTAssertFalse(MTSKReaderTextFrameCache.isCached(for: attr20, size: sizeA))
+        let otherReader = MTSKReaderTextFrameCache()
+        otherReader.prewarm(for: attr20, size: sizeA)
+        frameCache.removeAll()
+        XCTAssertTrue(otherReader.isCached(for: attr20, size: sizeA))
+        XCTAssertFalse(frameCache.isCached(for: attr20, size: sizeA))
     }
 
     func testBackgroundScrollChapterSlicingRunsOffMainThreadAndRespectsCancellation() async throws {
@@ -342,7 +345,7 @@ final class ReaderScrollModeTests: XCTestCase {
     }
 
     func testChapterTitleBlockStoredAttributedTextAndSlicePrewarm() throws {
-        MTSKReaderTextFrameCache.removeAll()
+        let frameCache = MTSKReaderTextFrameCache()
 
         let block = try XCTUnwrap(
             MTSKChapterTitleBlock.make(
@@ -370,6 +373,7 @@ final class ReaderScrollModeTests: XCTestCase {
                 columnSize: columnSize,
                 config: config,
                 prewarmBoundary: .leading,
+                frameCache: frameCache,
                 displayScale: 2
             )
         )
@@ -377,13 +381,13 @@ final class ReaderScrollModeTests: XCTestCase {
         XCTAssertEqual(leading.titleWidth, columnSize.width, accuracy: 0.01)
         let firstHeight = (max(0, leading.heights[0]) * 2).rounded() / 2
         XCTAssertTrue(
-            MTSKReaderTextFrameCache.isCached(
+            frameCache.isCached(
                 for: leading.slices[0].attributedString,
                 size: CGSize(width: 350, height: firstHeight)
             )
         )
 
-        MTSKReaderTextFrameCache.removeAll()
+        frameCache.removeAll()
         let trailing = try XCTUnwrap(
             MTSKReaderTypesettingPipeline.sliceScrollChapter(
                 text: body,
@@ -391,13 +395,14 @@ final class ReaderScrollModeTests: XCTestCase {
                 columnSize: columnSize,
                 config: config,
                 prewarmBoundary: .trailing,
+                frameCache: frameCache,
                 displayScale: 2
             )
         )
         let lastIndex = trailing.slices.count - 1
         let lastHeight = (max(0, trailing.heights[lastIndex]) * 2).rounded() / 2
         XCTAssertTrue(
-            MTSKReaderTextFrameCache.isCached(
+            frameCache.isCached(
                 for: trailing.slices[lastIndex].attributedString,
                 size: CGSize(width: 350, height: lastHeight)
             )
@@ -492,7 +497,7 @@ final class ReaderScrollModeTests: XCTestCase {
         XCTAssertGreaterThan(headerHeight, 20)
         let targetHeader = min(headerHeight - 2, 18)
         container.setChapters([chapter], scrollToChapter: 0, initialPage: 0, initialTextOffset: 0, initialHeaderOffset: targetHeader)
-        let restoredHeader = try XCTUnwrap(container.visibleChapterHeaderOffset)
+        let restoredHeader = try XCTUnwrap(container.viewportSample?.headerOffset)
         XCTAssertEqual(restoredHeader, targetHeader, accuracy: 1.5)
 
         // 2. Line-0 half-line restore with textOffset == 0 must not snap back to 0.
@@ -504,8 +509,8 @@ final class ReaderScrollModeTests: XCTestCase {
             initialHeaderOffset: nil,
             initialLineOffsetFraction: 0.45
         )
-        XCTAssertNil(container.visibleChapterHeaderOffset)
-        let lineAnchor = try XCTUnwrap(container.visibleLineAnchor)
+        XCTAssertNil(container.viewportSample?.headerOffset)
+        let lineAnchor = try XCTUnwrap(container.viewportSample)
         XCTAssertEqual(lineAnchor.textOffset, 0)
         XCTAssertEqual(lineAnchor.lineOffsetFraction ?? -1, 0.45, accuracy: 0.12)
     }
@@ -571,7 +576,7 @@ final class ReaderScrollModeTests: XCTestCase {
         let savedOffset = targetSlice.sourceUTF16Range.location + targetSlice.sourceUTF16Range.length / 2
         var persistedOffsets: [Int] = []
         var persistedStore = savedOffset
-        var gate = ReaderOnlineProgressCommitGate()
+        var gate = ReaderProgressCommitStateMachine()
 
         func makeSelection(
             chapter: MTSKReadScrollContainer.ChapterSlice,
@@ -612,7 +617,7 @@ final class ReaderScrollModeTests: XCTestCase {
         let clampedSelection = makeSelection(
             chapter: ch1,
             pageIndex: 1,
-            textOffset: container.visibleTextOffset ?? 0,
+            textOffset: container.viewportSample?.textOffset ?? 0,
             isClamped: container.isRestoringClampedPosition
         )
         XCTAssertEqual(gate.receive(clampedSelection), .suppress)
@@ -627,7 +632,7 @@ final class ReaderScrollModeTests: XCTestCase {
         // 2. Next chapter arrives -> container unclamps and gate commits the true settled offset.
         container.syncChapters([ch1, ch2], anchorChapterIndex: 1)
         XCTAssertFalse(container.isRestoringClampedPosition)
-        let settledOffset = container.visibleTextOffset ?? savedOffset
+        let settledOffset = container.viewportSample?.textOffset ?? savedOffset
         let settledSelection = makeSelection(
             chapter: ch1,
             pageIndex: 2,
@@ -666,7 +671,7 @@ final class ReaderScrollModeTests: XCTestCase {
     }
 
     func testOnlineProgressCommitGateFlushPreservesPreviousConfirmedSnapshotDuringClampedRestore() {
-        var gate = ReaderOnlineProgressCommitGate()
+        var gate = ReaderProgressCommitStateMachine()
 
         let ch1Confirmed = ReaderVisiblePageSelection(
             id: ReaderPageID(chapterID: "ch-1", pageIndex: 2),
@@ -688,6 +693,14 @@ final class ReaderScrollModeTests: XCTestCase {
                 pageText: "第一章已确认位置"
             )
         )
+        XCTAssertEqual(gate.receive(ch1Confirmed), .commit(ch1Confirmed))
+        XCTAssertEqual(gate.receive(ch1Confirmed), .suppress)
+        let sameCoordinates = ReaderVisiblePageSelection(
+            id: ReaderPageID(chapterID: "ch-2", pageIndex: 2), bookID: "book-1",
+            chapterID: "ch-2", chapterURL: "ch-2", chapterTitle: "第二章", chapterIndex: 2,
+            sourceID: ch1Confirmed.sourceID, pageIndex: 2, totalPages: 5, location: ch1Confirmed.location
+        )
+        XCTAssertEqual(gate.receive(sameCoordinates), .commit(sameCoordinates))
         XCTAssertEqual(gate.receive(ch1Confirmed), .commit(ch1Confirmed))
 
         let ch2Clamped = ReaderVisiblePageSelection(

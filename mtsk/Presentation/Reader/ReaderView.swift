@@ -85,9 +85,11 @@ struct ReaderVisiblePageSelection: Equatable {
     let location: ReaderPageLocation
     var isRestoringClampedPosition: Bool = false
     var isActivelyScrolling: Bool = false
+    var displayedRevision: String = ""
+    var viewportIdentity: ReaderViewportIdentity? = nil
 }
 
-struct ReaderOnlineProgressCommitGate: Equatable {
+struct ReaderProgressCommitStateMachine: Equatable {
     enum Decision: Equatable {
         case suppress
         case deferWhileScrolling(ReaderVisiblePageSelection)
@@ -99,7 +101,7 @@ struct ReaderOnlineProgressCommitGate: Equatable {
 
     mutating func receive(_ selection: ReaderVisiblePageSelection) -> Decision {
         isRestoringClampedPosition = selection.isRestoringClampedPosition
-        if selection.isRestoringClampedPosition {
+        if selection.isRestoringClampedPosition || confirmedSelection == selection {
             return .suppress
         }
         confirmedSelection = selection
@@ -233,6 +235,7 @@ private struct ReaderScreen: View {
     @StateObject private var uiStore = ReaderUIStore()
     @StateObject private var brightnessController = ReaderBrightnessController()
     @StateObject private var readerPreferences = ReaderPreferencesStore()
+    @State private var viewportReader = ReaderViewportReader()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @State private var allowsDialogueHighlight = PremiumGate.current?.allows(.dialogueHighlight) ?? true
@@ -336,7 +339,7 @@ private struct ReaderScreen: View {
         case executePayAction(ReaderPaymentActionPayload)
         case openExternalURL(URL)
     }
-    @State private var progressCommitGate = ReaderOnlineProgressCommitGate()
+    @State private var progressCommitGate = ReaderProgressCommitStateMachine()
     @State private var readerExportDocument: ReaderExportDocument?
     @State private var isReaderExporterPresented = false
     @State private var isPreparingReaderExport = false
@@ -1543,6 +1546,7 @@ private struct ReaderScreen: View {
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
                         onSelectionAction: handleReaderSelectionAction,
+                        viewportReader: viewportReader,
                         autoReadNavigation: ReaderAutoReadNavigation.online(
                             session: autoReadSession,
                             catalog: { viewModel.catalogSnapshot },
@@ -4557,6 +4561,7 @@ private struct ReaderScreen: View {
     }
 
     private func handleVisiblePageSelection(_ selection: ReaderVisiblePageSelection) {
+        guard selection.bookID == viewModel.bookID else { return }
         lastVisiblePageSelection = selection
         if currentPage != selection.pageIndex {
             currentPage = selection.pageIndex
@@ -4577,26 +4582,26 @@ private struct ReaderScreen: View {
         if !isDuplicateSelection {
             logReaderEvent("pageChanged chapterIndex=\(selection.chapterIndex) page=\(selection.pageIndex + 1)/\(max(selection.totalPages, 1)) title=\(selection.chapterTitle)")
         }
+        if let target = activeCatalogJump, !isCatalogJumpTargetVisible(target, selection: selection) { return }
+        if pendingBookmarkJump != nil || textNavigation.pending != nil { return }
         switch progressCommitGate.receive(selection) {
         case .suppress:
             break
-        case .deferWhileScrolling(let confirmed):
+        case .deferWhileScrolling(let confirmed), .commit(let confirmed):
             viewModel.confirmActualReadingIfVisible(bookID: selection.bookID, sourceID: selection.sourceID)
             currentVisiblePageText = confirmed.location.pageText
             currentPageLocation = confirmed.location
             currentPageLocationChapterID = confirmed.chapterID
-        case .commit(let confirmed):
-            viewModel.confirmActualReadingIfVisible(bookID: selection.bookID, sourceID: selection.sourceID)
-            currentVisiblePageText = confirmed.location.pageText
-            currentPageLocation = confirmed.location
-            currentPageLocationChapterID = confirmed.chapterID
-            viewModel.scheduleProgressSave(
+            let update = progressUpdate(for: confirmed)
+            viewportReader.confirm(confirmed.viewportIdentity, layoutSignature: update.layoutSignature)
+            viewModel.acceptConfirmedProgress(
                 chapterID: confirmed.chapterID,
                 chapterURL: confirmed.chapterURL,
                 chapterTitle: confirmed.chapterTitle,
                 chapterIndex: confirmed.chapterIndex,
                 sourceID: confirmed.sourceID,
-                update: progressUpdate(for: confirmed)
+                update: update,
+                deferWrite: confirmed.isActivelyScrolling
             )
         }
         if !isDuplicateSelection {
@@ -4638,7 +4643,9 @@ private struct ReaderScreen: View {
         flushVisibleProgressInBackground(reason: "persistCurrent")
     }
 
-    private func progressUpdate(for selection: ReaderVisiblePageSelection) -> ReaderProgressUpdate {
+    private func progressUpdate(
+        for selection: ReaderVisiblePageSelection, sample: MTSKReadScrollContainer.ViewportSample? = nil
+    ) -> ReaderProgressUpdate {
         let resolvedLocation = selection.location
         let resolvedPage = selection.pageIndex
         let resolvedTotal = max(selection.totalPages, 1)
@@ -4648,7 +4655,9 @@ private struct ReaderScreen: View {
         let mode: ReaderReadingMode = readerPreferences.turnPageType == 3 ? .verticalScroll : .paged
         let layoutSignature: String?
         if mode == .verticalScroll, screenSize.width > 0 {
-            let revision = ReaderScreenRevision.displayed(viewModel.contentRevision, mode: effectiveFanjianMode)
+            let revision = selection.displayedRevision.isEmpty
+                ? ReaderScreenRevision.displayed(viewModel.contentRevision, mode: effectiveFanjianMode)
+                : selection.displayedRevision
             layoutSignature = readerPreferences.scrollSublineLayoutSignature(
                 fontName: readerFontName,
                 screenWidth: screenSize.width,
@@ -4661,15 +4670,15 @@ private struct ReaderScreen: View {
             pageIndex: resolvedPage,
             totalPages: resolvedTotal,
             paragraphIndex: resolvedLocation.paragraphIndex,
-            textOffset: resolvedLocation.textOffset,
+            textOffset: sample?.textOffset ?? resolvedLocation.textOffset,
             scrollOffset: Double(max(resolvedPage, 0)),
             progressPercent: ReaderProgressUpdate.progressPercent(pageIndex: resolvedPage, totalPages: resolvedTotal),
             fontSize: fontSize,
             lineHeight: fontSize + lineSpacing,
             screenSize: screenSize,
             readingMode: mode,
-            lineOffsetFraction: mode == .verticalScroll ? resolvedLocation.lineOffsetFraction : nil,
-            chapterHeaderOffset: mode == .verticalScroll ? resolvedLocation.chapterHeaderOffset : nil,
+            lineOffsetFraction: mode == .verticalScroll ? (sample.map { $0.lineOffsetFraction.map(Double.init) } ?? resolvedLocation.lineOffsetFraction) : nil,
+            chapterHeaderOffset: mode == .verticalScroll ? (sample.map { $0.headerOffset.map(Double.init) } ?? resolvedLocation.chapterHeaderOffset) : nil,
             layoutSignature: layoutSignature
         )
     }
@@ -4701,19 +4710,24 @@ private struct ReaderScreen: View {
         notifyBookshelf: Bool = false,
         protectInBackground: Bool = false
     ) {
-        guard let confirmed = progressCommitGate.selectionForFlush() else {
+        guard let confirmed = progressCommitGate.selectionForFlush(), confirmed.bookID == viewModel.bookID else {
             return
         }
         logReaderEvent("\(reason) flushVisibleProgress chapterIndex=\(confirmed.chapterIndex) page=\(confirmed.pageIndex + 1)/\(max(confirmed.totalPages, 1))")
-        let saveTask = viewModel.flushProgressSaveInBackground(
-            chapterID: confirmed.chapterID,
-            chapterURL: confirmed.chapterURL,
-            chapterTitle: confirmed.chapterTitle,
-            chapterIndex: confirmed.chapterIndex,
-            sourceID: confirmed.sourceID,
-            update: progressUpdate(for: confirmed),
+        if readerPreferences.turnPageType == 3, !progressCommitGate.isRestoringClampedPosition,
+           activeCatalogJump == nil, pendingBookmarkJump == nil, textNavigation.pending == nil,
+           confirmed.viewportIdentity == viewportReader.confirmed,
+           let sample = viewportReader.sample(chapterID: confirmed.chapterID, pageIndex: confirmed.pageIndex,
+                                              signature: progressUpdate(for: confirmed).layoutSignature) {
+            viewModel.acceptConfirmedProgress(
+                chapterID: confirmed.chapterID, chapterURL: confirmed.chapterURL, chapterTitle: confirmed.chapterTitle,
+                chapterIndex: confirmed.chapterIndex, sourceID: confirmed.sourceID,
+                update: progressUpdate(for: confirmed, sample: sample), deferWrite: true
+            )
+        }
+        guard let saveTask = viewModel.flushConfirmedProgressInBackground(
             notifyBookshelfWhenSaved: notifyBookshelf
-        )
+        ) else { return }
         #if canImport(UIKit)
         if protectInBackground {
             AppBackgroundTaskLease.run(name: "mtsk.reader.flush") {
@@ -6267,7 +6281,7 @@ private struct ReaderScreen: View {
         location: ReaderPageLocation,
         locationChapterID: String?,
         visiblePageText: String,
-        commitGate: ReaderOnlineProgressCommitGate
+        commitGate: ReaderProgressCommitStateMachine
     ) {
         var transaction = Transaction()
         transaction.animation = nil

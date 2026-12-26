@@ -203,6 +203,19 @@ enum LocalBookFilteredContentResolver {
         return visiblePageOffset <= anchor && anchor < visiblePageOffset + span
     }
 
+    /// 退出时用视口顶行重新确定锚点，避免把上一帧路径配给新的源偏移。
+    static func immediatePosition(
+        baseChapterPath: String?, catalogPaths: [String],
+        in resolved: ReaderContentFilter.FilteredTextResult, displayOffset: Int
+    ) -> (resourcePath: String?, sourceOffset: Int) {
+        let path = resolveVisibleResourcePath(
+            baseChapterPath: baseChapterPath, catalogPaths: catalogPaths, in: resolved,
+            visiblePageOffset: displayOffset, visiblePageUTF16Length: 1,
+            pendingTargetPath: nil, currentResourcePath: nil
+        )
+        return (path, resolved.sourceOffset(forDisplayOffset: displayOffset))
+    }
+
     static func resolveVisibleResourcePath(
         baseChapterPath: String?,
         catalogPaths: [String],

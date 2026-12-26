@@ -15,6 +15,53 @@ enum ReaderSpeechFollowMode: Equatable {
     case browsing
 }
 
+/// 同一页码在正文替换、重排或引擎重建后可能代表完全不同的文字。
+struct ReaderViewportIdentity: Equatable {
+    let engineID: ObjectIdentifier
+    let bookID: String
+    let chapterID: String
+    let chapterIndex: Int
+    let pageIndex: Int
+    let totalPages: Int
+    let contentRevision: String
+    let layoutRevision: UInt64
+    let size: CGSize
+}
+
+@MainActor
+final class ReaderViewportReader {
+    weak var host: MTSKReaderEngineHostViewController?
+    var bookID = ""
+    private(set) var confirmed: ReaderViewportIdentity?
+    private(set) var layoutSignature: String?
+
+    func confirm(_ identity: ReaderViewportIdentity?, layoutSignature: String?) {
+        confirmed = identity
+        self.layoutSignature = layoutSignature
+    }
+
+    static func identity(for host: MTSKReaderEngineHostViewController, bookID: String,
+                         sample: MTSKReadScrollContainer.ViewportSample) -> ReaderViewportIdentity {
+        ReaderViewportIdentity(engineID: ObjectIdentifier(host), bookID: bookID,
+            chapterID: sample.chapterID, chapterIndex: sample.chapterIndex,
+            pageIndex: sample.pageIndex, totalPages: sample.totalPages,
+            contentRevision: sample.contentRevision, layoutRevision: host.layoutRevision,
+            size: host.view.bounds.size)
+    }
+
+    func accepts(_ identity: ReaderViewportIdentity, signature: String?) -> Bool {
+        confirmed == identity && signature != nil && layoutSignature == signature
+    }
+
+    func sample(chapterID: String, pageIndex: Int, signature: String?) -> MTSKReadScrollContainer.ViewportSample? {
+        guard let host, !host.isRestoringClampedPosition,
+              let sample = host.scrollViewportSample,
+              sample.chapterID == chapterID, sample.pageIndex == pageIndex,
+              accepts(Self.identity(for: host, bookID: bookID, sample: sample), signature: signature) else { return nil }
+        return sample
+    }
+}
+
 struct ReaderRendererHost: View {
     let bookID: String
     let chapterID: String
@@ -95,6 +142,7 @@ struct ReaderRendererHost: View {
     var onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil
     var annotations: [BookAnnotationEntry] = []
     var onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil
+    var viewportReader: ReaderViewportReader? = nil
     var autoReadNavigation: ReaderAutoReadNavigation? = nil
 
     var body: some View {
@@ -181,6 +229,7 @@ struct ReaderRendererHost: View {
             onReadFromSelection: onReadFromSelection,
             annotations: annotations,
             onSelectionAction: onSelectionAction,
+            viewportReader: viewportReader,
             autoReadNavigation: autoReadNavigation
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -86,6 +86,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     var onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil
     var annotations: [BookAnnotationEntry] = []
     var onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil
+    var viewportReader: ReaderViewportReader? = nil
     var autoReadNavigation: ReaderAutoReadNavigation? = nil
 
     init(
@@ -164,6 +165,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil,
         annotations: [BookAnnotationEntry] = [],
         onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil,
+        viewportReader: ReaderViewportReader? = nil,
         autoReadNavigation: ReaderAutoReadNavigation? = nil
     ) {
         self.bookID = bookID
@@ -241,6 +243,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.onReadFromSelection = onReadFromSelection
         self.annotations = annotations
         self.onSelectionAction = onSelectionAction
+        self.viewportReader = viewportReader
         self.autoReadNavigation = autoReadNavigation
     }
 
@@ -257,6 +260,8 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> MTSKReaderEngineHostViewController {
         let host = MTSKReaderEngineHostViewController()
         host.slideLoad = slideLoad
+        viewportReader?.host = host
+        viewportReader?.bookID = bookID
         host.delegate = context.coordinator
         context.coordinator.awaitingInitialPageReport = true
         configureHost(host)
@@ -300,6 +305,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ host: MTSKReaderEngineHostViewController, context: Context) {
         host.slideLoad = slideLoad
+        viewportReader?.bookID = bookID
         let pageRequestChanged = context.coordinator.requestedPage != currentPage
         context.coordinator.requestedPage = currentPage
         context.coordinator.parent = self
@@ -601,14 +607,24 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         ) {
             let generation = presentationGeneration
             let layoutRevision = host.layoutRevision
-            let reportedTextOffset = host.currentVisibleSourceUTF16Range?.location ?? 0
-            let reportedLineOffsetFraction = host.currentVisibleLineOffsetFraction
-            let reportedHeaderOffset = host.currentVisibleChapterHeaderOffset
+            let reportedBookID = parent.bookID
+            let bounds = host.view.bounds
+            let sample = host.scrollViewportSample
+            let displayedRevision = sample?.contentRevision ?? host.currentContentRevision
+            let identity = sample.map { ReaderViewportReader.identity(for: host, bookID: reportedBookID, sample: $0) }
+            if let sample {
+                guard sample.chapterIndex == chapterIndex, sample.pageIndex == pageIndex, sample.totalPages == totalPages,
+                      sample.chapterID.isEmpty || chapterID.isEmpty || sample.chapterID == chapterID else { return }
+            }
+            let reportedTextOffset = sample?.textOffset ?? host.currentVisibleSourceUTF16Range?.location ?? 0
             let isRestoringClampedPosition = host.isRestoringClampedPosition
+            let reportedLineOffsetFraction = isRestoringClampedPosition ? nil : sample?.lineOffsetFraction.map(Double.init)
+            let reportedHeaderOffset = isRestoringClampedPosition ? nil : sample?.headerOffset.map(Double.init)
             let isActivelyScrolling = host.isUserScrolling
             pendingReportedPage = pageIndex
             DispatchQueue.main.async {
-                guard self.presentationGeneration == generation, host.layoutRevision == layoutRevision else { return }
+                guard self.presentationGeneration == generation, host.layoutRevision == layoutRevision,
+                      self.parent.bookID == reportedBookID else { return }
                 self.reportedLayoutRevision = layoutRevision
                 self.awaitingInitialPageReport = false
                 self.pendingReportedPage = nil
@@ -625,7 +641,6 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                     self.parent.totalPages = totalPages
                 }
 
-                let bounds = host.view.bounds
                 let location = ReaderPageLocation(
                     pageIndex: pageIndex,
                     totalPages: max(totalPages, 1),
@@ -654,7 +669,8 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                     totalPages: max(totalPages, 1),
                     location: location,
                     isRestoringClampedPosition: isRestoringClampedPosition,
-                    isActivelyScrolling: isActivelyScrolling
+                    isActivelyScrolling: isActivelyScrolling,
+                    displayedRevision: displayedRevision, viewportIdentity: identity
                 )
                 if !isActivelyScrolling {
                     self.reportRanges(host)

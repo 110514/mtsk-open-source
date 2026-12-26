@@ -313,7 +313,8 @@ private final class ReaderProgressSaveGate: @unchecked Sendable {
     }
 }
 
-private struct ReaderProgressSaveSnapshot: Sendable {    let bookID: String
+private struct ReaderProgressSaveSnapshot: Sendable {
+    let bookID: String
     let bookTitle: String
     let bookAuthor: String?
     let bookCoverURL: String?
@@ -451,6 +452,11 @@ final class ReaderStore: ObservableObject {
     private var actualReadingGate = ActualReadingSessionGate()
     private var lastSavedOffset: Double = 0
     private var lastProgressUpdate: ReaderProgressUpdate?
+    private var confirmedSnapshot: ReaderProgressSaveSnapshot?
+    private var currentConfirmedSnapshot: ReaderProgressSaveSnapshot? {
+        guard let snapshot = confirmedSnapshot, snapshot.bookID == bookID else { return nil }
+        return snapshot
+    }
     private var lastFailedRecord: FailedOperationRecord?
     /// 导航代次：每次非重试的章节切换与书籍切换递增。失败记录快照当时的
     /// 代次；自动恢复（登录后）要求代次仍一致，显式用户重试可 bypass。
@@ -1583,7 +1589,7 @@ final class ReaderStore: ObservableObject {
         try await progressSaveGate.waitUntilDrained()
         try Task.checkCancellation()
         guard bookID == expectedBookID else { throw CancellationError() }
-        let snapshot = makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
+        let snapshot = currentConfirmedSnapshot ?? makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
         try await progressService.save(
             bookID: snapshot.bookID, bookTitle: snapshot.bookTitle,
             bookAuthor: snapshot.bookAuthor, coverURL: snapshot.bookCoverURL,
@@ -1595,10 +1601,6 @@ final class ReaderStore: ObservableObject {
         guard bookID == expectedBookID else { throw CancellationError() }
         isPersistedBookshelfEntry = true
         BookshelfChangeEvent.post(.bookUpserted(bookID: expectedBookID))
-    }
-
-    func persist(offset: Double) async {
-        await persist(snapshot: makeProgressSaveSnapshot(offset: offset, update: lastProgressUpdate))
     }
 
     private func persist(snapshot: ReaderProgressSaveSnapshot) async {
@@ -1680,56 +1682,21 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    func recordProgress(update: ReaderProgressUpdate) {
-        let clampedUpdate = clampedProgressUpdate(update)
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-    }
-
-    func recordPagePosition(pageIndex: Int, totalPages: Int) {
-        recordProgress(update: fallbackProgressUpdate(pageIndex: pageIndex, totalPages: totalPages))
-    }
-
-    func scheduleProgressSave(update: ReaderProgressUpdate) {
-        let previousUpdate = lastProgressUpdate
-        recordProgress(update: update)
-        guard previousUpdate != lastProgressUpdate else {
-            return
-        }
-        debouncedProgressSaveTask?.cancel()
-        let snapshot = makeProgressSaveSnapshot(offset: Double(max(update.pageIndex, 0)), update: lastProgressUpdate)
-        debouncedProgressSaveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            guard let self, !Task.isCancelled else { return }
-            await self.persist(snapshot: snapshot)
-        }
-    }
-
-    func scheduleProgressSave(
-        chapterID: String,
-        chapterURL: String,
-        chapterTitle: String,
-        chapterIndex: Int,
-        sourceID: String,
-        update: ReaderProgressUpdate
+    /// 页面只提交已确认的同一帧。滚动中更新退出快照，停稳后才启动防抖写入。
+    func acceptConfirmedProgress(
+        chapterID: String, chapterURL: String, chapterTitle: String, chapterIndex: Int, sourceID: String,
+        update: ReaderProgressUpdate, deferWrite: Bool
     ) {
-        let clampedUpdate = clampedProgressUpdate(update)
-        let previousUpdate = lastProgressUpdate
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-        guard previousUpdate != lastProgressUpdate else {
-            return
-        }
-        debouncedProgressSaveTask?.cancel()
+        let position = clampedProgressUpdate(update)
         let snapshot = makeProgressSaveSnapshot(
-            chapterID: chapterID,
-            chapterURL: chapterURL,
-            chapterTitle: chapterTitle,
-            chapterIndex: chapterIndex,
-            sourceID: sourceID,
-            offset: Double(max(clampedUpdate.pageIndex, 0)),
-            update: clampedUpdate
+            chapterID: chapterID, chapterURL: chapterURL, chapterTitle: chapterTitle,
+            chapterIndex: chapterIndex, sourceID: sourceID,
+            offset: Double(position.pageIndex), update: position
         )
+        confirmedSnapshot = snapshot
+        debouncedProgressSaveTask?.cancel()
+        debouncedProgressSaveTask = nil
+        guard !deferWrite else { return }
         debouncedProgressSaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
@@ -1737,54 +1704,12 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    func scheduleProgressSave(pageIndex: Int, totalPages: Int) {
-        scheduleProgressSave(update: fallbackProgressUpdate(pageIndex: pageIndex, totalPages: totalPages))
-    }
-
-    func flushPendingProgressSave() async {
-        let snapshot = makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
-        debouncedProgressSaveTask?.cancel()
-        debouncedProgressSaveTask = nil
-        await persist(snapshot: snapshot)
-    }
-
-    func flushPendingProgressSaveInBackground() {
-        let snapshot = makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
-        debouncedProgressSaveTask?.cancel()
-        debouncedProgressSaveTask = nil
-        Task { [self] in
-            await self.persist(snapshot: snapshot)
-        }
-    }
-
-    @discardableResult
-    func flushProgressSaveInBackground(
-        chapterID: String,
-        chapterURL: String,
-        chapterTitle: String,
-        chapterIndex: Int,
-        sourceID: String,
-        update: ReaderProgressUpdate,
-        notifyBookshelfWhenSaved: Bool = false
-    ) -> Task<Void, Never> {
-        let clampedUpdate = clampedProgressUpdate(update)
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-        let snapshot = makeProgressSaveSnapshot(
-            chapterID: chapterID,
-            chapterURL: chapterURL,
-            chapterTitle: chapterTitle,
-            chapterIndex: chapterIndex,
-            sourceID: sourceID,
-            offset: Double(max(clampedUpdate.pageIndex, 0)),
-            update: clampedUpdate
-        )
+    func flushConfirmedProgressInBackground(notifyBookshelfWhenSaved: Bool) -> Task<Void, Never>? {
+        guard let snapshot = currentConfirmedSnapshot else { return nil }
         debouncedProgressSaveTask?.cancel()
         debouncedProgressSaveTask = nil
         return Task { [self] in
             await self.persist(snapshot: snapshot)
-            // 书架只在启动、下拉和少数事件时重载，读完退回书架看到的还是旧进度；
-            // 退出阅读页时进度落盘后通知一次（不在每次翻页保存时通知，避免打扰其他监听者）。
             if notifyBookshelfWhenSaved {
                 BookshelfChangeEvent.post(.progressUpdated(bookID: snapshot.bookID))
             }
@@ -2412,6 +2337,7 @@ final class ReaderStore: ObservableObject {
         initialTextOffset = 0
         restoredSublinePosition = nil
         isPersistedBookshelfEntry = commitResult.didReplaceBookshelfEntry
+        confirmedSnapshot = nil
         lastSavedOffset = commitResult.targetProgress.offset
         if let locator = commitResult.targetProgress.locator {
             ReaderPageProgressStore.save(
@@ -2609,7 +2535,7 @@ final class ReaderStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
                 guard let self, !Task.isCancelled else { break }
-                await self.persist(offset: self.lastSavedOffset)
+                if let snapshot = self.currentConfirmedSnapshot { await self.persist(snapshot: snapshot) }
             }
         }
     }
