@@ -8,22 +8,14 @@
 import SwiftUI
 
 struct BookshelfGroupManagerView: View {
-    private enum NamePrompt: Identifiable {
-        case add
-        case edit(BookshelfCustomGroup)
-
-        var id: String {
-            switch self {
-            case .add: return "add"
-            case .edit(let group): return "edit:\(group.id)"
-            }
-        }
-    }
-
     @Environment(\.dismiss) private var dismiss
     @AppStorage(BookshelfCustomGroups.storageKey) private var customGroupsJSON = ""
-    @State private var isEditing = false
-    @State private var namePrompt: NamePrompt?
+    @State private var editingGroup: BookshelfCustomGroup?
+    @State private var newGroupName = ""
+    @State private var inlineErrorMessage: String?
+    @State private var actionErrorMessage: String?
+    @State private var deletingGroupIDs: Set<String> = []
+    @FocusState private var isNewGroupFieldFocused: Bool
 
     let selectedShelf: BookshelfShelfSelection
     let defaultShelfCount: Int
@@ -31,111 +23,167 @@ struct BookshelfGroupManagerView: View {
     let onSelectShelf: (BookshelfShelfSelection) -> Void
     var onDeleteGroup: ((String) async -> Void)? = nil
 
+    private var trimmedNewGroupName: String {
+        newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            AppTopBar(
-                title: String(localized: "书架分组"),
-                leading: {
-                    AppBackButton(title: String(localized: "返回")) { dismiss() }
-                        .accessibilityLabel("返回")
-                        .accessibilityIdentifier("bookshelf.groups.back.button")
-                },
-                trailing: {
-                    HStack {
-                        Button(isEditing ? String(localized: "完成") : String(localized: "编辑")) { isEditing.toggle() }
-                            .accessibilityIdentifier("bookshelf.groups.edit.button")
-                        Button {
-                            namePrompt = .add
-                        } label: { Image(systemName: "plus") }
-                        .accessibilityLabel("添加分组")
-                        .accessibilityIdentifier("bookshelf.groups.add.button")
-                    }
-                }
-            )
+            AppTopBar(title: String(localized: "书架分组")) {
+                AppBackButton(title: String(localized: "返回")) { dismiss() }
+                    .accessibilityLabel("返回")
+                    .accessibilityIdentifier("bookshelf.groups.back.button")
+            }
 
             List {
                 Section {
-                    Text("点击右上角添加分组，或长按书籍选择「移动到分组」手动整理书架；删除自定义分组不会删除书籍，组内书籍会回到默认书架。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
+                    shelfRow(
+                        title: String(localized: "默认书架(\(defaultShelfCount)本)"),
+                        selection: .primary
+                    )
+                } footer: {
+                    Text("长按书籍可「移动到分组」；删除分组不会删除书籍，组内书籍会回到默认书架。")
                 }
 
-                shelfRow(
-                    title: String(localized: "默认书架(\(defaultShelfCount)本)"),
-                    selection: .primary
-                )
+                Section {
+                    ForEach(customGroups) { group in
+                        customGroupRow(group)
+                    }
 
-                Section("自定义分组") {
-                    if customGroups.isEmpty {
-                        Text("暂无自定义分组，点右上角「+」新建。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    inlineAddRow
+                } header: {
+                    Text("自定义分组")
+                } footer: {
+                    if let inlineErrorMessage {
+                        Text(verbatim: inlineErrorMessage)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("bookshelf.groups.inlineAdd.error")
                     } else {
-                        ForEach(customGroups) { group in
-                            Button {
-                                if isEditing {
-                                    namePrompt = .edit(group)
-                                } else {
-                                    onSelectShelf(.custom(group.id))
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack {
-                                    Text("\(group.name)(\(customShelfCounts[group.id, default: 0])本)")
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if isEditing {
-                                        Image(systemName: "pencil")
-                                            .foregroundStyle(.secondary)
-                                    } else if selectedShelf == .custom(group.id) {
-                                        AppSelectionCheckmark(isSelected: true, style: .circle)
-                                    } else {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(AppRowHighlightButtonStyle())
-                            .accessibilityIdentifier("bookshelf.groups.row.custom:\(group.id)")
-                            .accessibilityValue(selectedShelf == .custom(group.id) ? String(localized: "已选中") : String(localized: "未选中"))
-                        }
+                        Text("左滑或长按分组可删除或重命名，在列表中输入名称即可新建。")
                     }
                 }
             }
+            .modifier(BookshelfGroupScrollDismissKeyboardModifier())
         }
-        .sheet(item: $namePrompt) { prompt in
-            switch prompt {
-            case .add:
-                BookshelfGroupNameEditor(title: String(localized: "添加分组"), onSave: { name in
-                    try updateGroups { _ = try $0.add(name: name) }
-                })
-            case .edit(let group):
-                BookshelfGroupNameEditor(
-                    title: String(localized: "编辑分组"),
-                    name: group.name,
-                    onSave: { name in
-                        try updateGroups { try $0.rename(id: group.id, name: name) }
-                    },
-                    onDelete: {
-                        try updateGroups { $0.remove(id: group.id) }
-                        await onDeleteGroup?(group.id)
-                    }
-                )
+        .sheet(item: $editingGroup) { group in
+            BookshelfGroupNameEditor(
+                title: String(localized: "编辑分组"),
+                name: group.name,
+                onSave: { name in
+                    try updateGroups { try $0.rename(id: group.id, name: name) }
+                },
+                onDelete: {
+                    try updateGroups { $0.remove(id: group.id) }
+                    await onDeleteGroup?(group.id)
+                }
+            )
+        }
+        .alert("提示", isPresented: Binding(
+            get: { actionErrorMessage != nil },
+            set: { if !$0 { actionErrorMessage = nil } }
+        )) {
+            Button("知道了", role: .cancel) { actionErrorMessage = nil }
+        } message: {
+            Text(verbatim: actionErrorMessage ?? "")
+        }
+        .appCanvasBackgroundCompat(InkPaper.groupedCanvas)
+        .hidesNavigationBarCompat()
+    }
+
+    private func customGroupRow(_ group: BookshelfCustomGroup) -> some View {
+        let isSelected = selectedShelf == .custom(group.id)
+        return Button {
+            selectShelf(.custom(group.id))
+        } label: {
+            HStack {
+                Text("\(group.name)(\(customShelfCounts[group.id, default: 0])本)")
+                    .foregroundStyle(.primary)
+                Spacer()
+                if isSelected {
+                    AppSelectionCheckmark(isSelected: true, style: .circle)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(AppRowHighlightButtonStyle())
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                deleteGroup(group)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .accessibilityIdentifier("bookshelf.groups.delete.\(group.id)")
+
+            Button {
+                isNewGroupFieldFocused = false
+                editingGroup = group
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(InkPaper.accent)
+            .accessibilityIdentifier("bookshelf.groups.rename.\(group.id)")
+        }
+        .contextMenu {
+            if !isSelected {
+                Button {
+                    selectShelf(.custom(group.id))
+                } label: {
+                    Label("切换到此分组", systemImage: "folder")
+                }
+            }
+            Button {
+                isNewGroupFieldFocused = false
+                editingGroup = group
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Divider()
+            Button(role: .destructive) {
+                deleteGroup(group)
+            } label: {
+                Label("删除分组", systemImage: "trash")
             }
         }
-        .background(InkPaper.groupedCanvas.ignoresSafeArea())
-        .hidesNavigationBarCompat()
+        .accessibilityIdentifier("bookshelf.groups.row.custom:\(group.id)")
+        .accessibilityValue(isSelected ? String(localized: "已选中") : String(localized: "未选中"))
+        .accessibilityHint(String(localized: "双击切换到该书架分组"))
+    }
+
+    private var inlineAddRow: some View {
+        HStack(spacing: AppSpacing.small) {
+            Image(systemName: "plus.circle.fill")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(InkPaper.accent)
+                .accessibilityHidden(true)
+            TextField("新建分组名称", text: $newGroupName)
+                .focused($isNewGroupFieldFocused)
+                .submitLabel(.done)
+                .autocorrectionDisabled(true)
+                .onSubmit { addInlineGroup() }
+                .onChangeCompat(of: newGroupName) { _ in
+                    if inlineErrorMessage != nil { inlineErrorMessage = nil }
+                }
+                .accessibilityIdentifier("bookshelf.groups.inlineAdd.input")
+            if !trimmedNewGroupName.isEmpty {
+                Button("添加") { addInlineGroup() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(InkPaper.accent)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("bookshelf.groups.inlineAdd.submit")
+            }
+        }
+        .frame(minHeight: 44)
     }
 
     private func shelfRow(title: String, selection: BookshelfShelfSelection) -> some View {
         let isSelected = selectedShelf == selection
         return Button {
-            onSelectShelf(selection)
-            dismiss()
+            selectShelf(selection)
         } label: {
             HStack {
                 Text(title)
@@ -158,6 +206,43 @@ struct BookshelfGroupManagerView: View {
         .accessibilityHint("双击切换到该书架分组")
     }
 
+    private func selectShelf(_ selection: BookshelfShelfSelection) {
+        isNewGroupFieldFocused = false
+        onSelectShelf(selection)
+        dismiss()
+    }
+
+    private func addInlineGroup() {
+        guard !trimmedNewGroupName.isEmpty else { return }
+        do {
+            try withAnimation(AppMotion.standard) {
+                try updateGroups { _ = try $0.add(name: trimmedNewGroupName) }
+            }
+            newGroupName = ""
+            inlineErrorMessage = nil
+            AppHaptics.success()
+        } catch {
+            inlineErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteGroup(_ group: BookshelfCustomGroup) {
+        guard deletingGroupIDs.insert(group.id).inserted else { return }
+        do {
+            try withAnimation(AppMotion.standard) {
+                try updateGroups { $0.remove(id: group.id) }
+            }
+            AppHaptics.light()
+            Task {
+                await onDeleteGroup?(group.id)
+                deletingGroupIDs.remove(group.id)
+            }
+        } catch {
+            deletingGroupIDs.remove(group.id)
+            actionErrorMessage = error.localizedDescription
+        }
+    }
+
     private var customGroups: [BookshelfCustomGroup] {
         BookshelfCustomGroups.decode(customGroupsJSON)
     }
@@ -166,6 +251,16 @@ struct BookshelfGroupManagerView: View {
         var groups = try BookshelfCustomGroups(json: customGroupsJSON)
         try update(&groups)
         customGroupsJSON = try groups.encoded()
+    }
+}
+
+private struct BookshelfGroupScrollDismissKeyboardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollDismissesKeyboard(.interactively)
+        } else {
+            content
+        }
     }
 }
 
