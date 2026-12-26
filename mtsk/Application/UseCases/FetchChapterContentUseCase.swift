@@ -22,6 +22,8 @@ struct FetchChapterContentUseCase {
     private let contentCleaner: ContentCleaner
     private let logger: AppLogger?
     private let confirmedContentKindStore: ConfirmedBookContentKindStore?
+    private let pathMonitor: NetworkPathGenerationMonitor
+    private let inFlightStore: SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)>
 
     init(
         environment: AppEnvironment,
@@ -30,7 +32,9 @@ struct FetchChapterContentUseCase {
         runner: SourceActionRunning,
         contentCleaner: ContentCleaner,
         logger: AppLogger? = nil,
-        confirmedContentKindStore: ConfirmedBookContentKindStore? = nil
+        confirmedContentKindStore: ConfirmedBookContentKindStore? = nil,
+        pathMonitor: NetworkPathGenerationMonitor = .shared,
+        inFlightStore: SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)> = ChapterContentInFlightStore.shared
     ) {
         self.environment = environment
         self.sourceRepository = sourceRepository
@@ -40,6 +44,8 @@ struct FetchChapterContentUseCase {
         self.contentCleaner = contentCleaner
         self.logger = logger
         self.confirmedContentKindStore = confirmedContentKindStore
+        self.pathMonitor = pathMonitor
+        self.inFlightStore = inFlightStore
     }
 
     static func isUsableNonTextCache(cleanContent: String, rawContent: String, chapterURL: String, allowImageOnly: Bool) -> Bool {
@@ -259,17 +265,19 @@ struct FetchChapterContentUseCase {
             return (processedContent, result.1)
         }
         let result: (ChapterContentModel, SourceRunReport)
+        let requestGeneration = pathMonitor.currentGeneration
         let inFlightKey: String
         if let effectiveBookURL {
-            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(effectiveBookURL))::\(normalizedChapterURLMatchText(requestChapterURL))"
+            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(effectiveBookURL))::\(normalizedChapterURLMatchText(requestChapterURL))::gen=\(requestGeneration)"
         } else {
-            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(requestChapterURL))"
+            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(requestChapterURL))::gen=\(requestGeneration)"
         }
         // Only persist completed content. If the source still exposes a next page,
         // the current payload is partial and should not poison future cache hits.
         let persist: (ChapterContentModel) async throws -> Void = { content in
             guard content.nextPageUrl == nil else { return }
             try Task.checkCancellation()
+            guard requestGeneration == pathMonitor.currentGeneration else { return }
             trace?.mark("contentCacheSaveStart")
             try await cacheRepository.save(
                 ChapterCacheEntry(
@@ -297,7 +305,7 @@ struct FetchChapterContentUseCase {
             // the same cache row id, so saving per subscriber only repeated the
             // encode, file write and SQLite upsert. Callers still receive the content
             // only after it has been persisted, and a failed save reaches every one of them.
-            result = try await ChapterContentInFlightStore.shared.value(
+            result = try await inFlightStore.value(
                 for: inFlightKey,
                 operation: {
                     let loaded = try await operation()

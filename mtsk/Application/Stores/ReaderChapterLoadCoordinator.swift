@@ -62,6 +62,7 @@ struct ReaderChapterContentCacheItem {
     let chapterIndex: Int
     let title: String
     let requestID: UUID?
+    let networkGeneration: UInt64
     var isPrefetch: Bool
     var content: ChapterContentModel?
     var status: ReaderChapterContentCacheStatus
@@ -74,9 +75,14 @@ struct ReaderChapterContentCacheItem {
 final class ReaderChapterLoadCoordinator {
     private var cache: [String: ReaderChapterContentCacheItem] = [:]
     private let waiters = SharedAsyncRequestStore<ChapterContentModel>()
+    private let pathMonitor: NetworkPathGenerationMonitor
     /// 领取了某个加载任务、尚未离开 `waitForLoad` 的调用者数（主线程内同步计数，
     /// 避免和共享仓库内部的登记之间出现空窗）。
     private var subscriberCounts: [UUID: Int] = [:]
+
+    init(pathMonitor: NetworkPathGenerationMonitor = .shared) {
+        self.pathMonitor = pathMonitor
+    }
 
     deinit {
         for item in cache.values {
@@ -89,6 +95,7 @@ final class ReaderChapterLoadCoordinator {
         loader: @escaping @Sendable (ReaderChapterLoadRequest) async throws -> ChapterContentModel
     ) async throws -> ChapterContentModel {
         try Task.checkCancellation()
+        let currentGeneration = pathMonitor.currentGeneration
         if var cached = cache[request.cacheKey], !request.forceRefresh {
             cached.lastAccessAt = Date()
             cache[request.cacheKey] = cached
@@ -98,6 +105,9 @@ final class ReaderChapterLoadCoordinator {
                     return content
                 }
             case .loading:
+                if cached.networkGeneration != currentGeneration {
+                    break
+                }
                 if request.loadMode == .foreground, cached.isPrefetch {
                     cached.isPrefetch = false
                     cache[request.cacheKey] = cached
@@ -136,6 +146,7 @@ final class ReaderChapterLoadCoordinator {
             chapterIndex: request.chapterIndex,
             title: request.chapter.title,
             requestID: request.requestID,
+            networkGeneration: currentGeneration,
             isPrefetch: request.loadMode == .prefetch,
             content: nil,
             status: .loading,
@@ -286,12 +297,17 @@ final class ReaderChapterLoadCoordinator {
 
     private func storeContent(_ output: ChapterContentModel, requestID: UUID, cacheKey: String) {
         guard let current = cache[cacheKey], current.requestID == requestID else { return }
+        guard current.networkGeneration == pathMonitor.currentGeneration else {
+            cache[cacheKey] = nil
+            return
+        }
         cache[cacheKey] = ReaderChapterContentCacheItem(
             bookID: current.bookID,
             chapterID: current.chapterID,
             chapterIndex: current.chapterIndex,
             title: current.title,
             requestID: nil,
+            networkGeneration: current.networkGeneration,
             isPrefetch: false,
             content: ChapterContentModel(
                 sourceID: output.sourceID,

@@ -213,6 +213,124 @@ final class NetworkReconnectRecoveryTests: XCTestCase {
         await limiter.releasePermit(id: occupiedPrefetch)
     }
 
+    func testChapterEntryReconnectIsolatesInFlightAndProtectsPersistedCache() async throws {
+        let sourceID = "src-entry"
+        let bookURL = "https://entry-test.example/book/1"
+        let chapter1 = ChapterItem(sourceID: sourceID, title: "第一章", url: "https://entry-test.example/ch/1", bookUrl: bookURL, index: 0)
+        let chapter2 = ChapterItem(sourceID: sourceID, title: "第二章", url: "https://entry-test.example/ch/2", bookUrl: bookURL, index: 1)
+        let monitor = NetworkPathGenerationMonitor(startsSystemMonitor: false)
+        monitor.notifyPathChangeForTesting(isSatisfied: true, interfaceMask: 1) // baseline gen 0
+
+        let cacheRepo = EntryCacheRepoStub()
+        let runner = EntryChapterRunnerStub()
+        let inFlightStore = SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)>(failureTTL: 0)
+        let coordinator = ReaderChapterLoadCoordinator(pathMonitor: monitor)
+        let useCase = FetchChapterContentUseCase(
+            environment: .current,
+            sourceRepository: EntrySourceRepoStub(source: makeStoredSource(alias: sourceID)),
+            cacheRepository: cacheRepo,
+            runner: runner,
+            contentCleaner: ContentCleaner(),
+            pathMonitor: monitor,
+            inFlightStore: inFlightStore
+        )
+
+        let loadContent: @Sendable (ReaderChapterLoadRequest) async throws -> ChapterContentModel = { req in
+            let (content, _) = try await useCase.execute(
+                sourceID: req.chapter.sourceID,
+                chapterURL: req.chapter.url,
+                nextChapterURL: req.nextChapterURL,
+                forceRefresh: req.forceRefresh,
+                chapterTitle: req.chapter.title,
+                bookContext: req.bookContext,
+                validateReadability: false
+            )
+            return content
+        }
+        let makeRequest: (ChapterItem, String) -> ReaderChapterLoadRequest = { chapter, cacheKey in
+            ReaderChapterLoadRequest(
+                bookID: "\(sourceID)::\(bookURL)",
+                chapter: chapter,
+                chapterIndex: chapter.index,
+                cacheKey: cacheKey,
+                nextChapterURL: nil,
+                bookContext: ["bookUrl": bookURL],
+                loadMode: .foreground,
+                forceRefresh: false,
+                requestID: UUID()
+            )
+        }
+
+        // 1) Old request A suspends on gen 0.
+        let ch1Key = "ch1-key"
+        let staleTask = Task { try await coordinator.load(makeRequest(chapter1, ch1Key), loader: loadContent) }
+        try await runner.waitUntilStarted(callNumber: 1)
+
+        // Disconnect & reconnect advances generation to 2.
+        monitor.notifyPathChangeForTesting(isSatisfied: false, interfaceMask: 0)
+        monitor.notifyPathChangeForTesting(isSatisfied: true, interfaceMask: 2)
+
+        // 2) Normal load B bypasses stale A in both coordinator and use case.
+        let freshTask = Task { try await coordinator.load(makeRequest(chapter1, ch1Key), loader: loadContent) }
+        try await runner.waitUntilStarted(callNumber: 2)
+        await runner.complete(callNumber: 2, sourceID: sourceID, url: chapter1.url, text: "重连后的新章节正文内容。")
+        let freshContent = try await freshTask.value
+        XCTAssertEqual(freshContent.cleanContent, "重连后的新章节正文内容。")
+
+        // 3) Stale load A finishes late; memory and persisted caches keep NEW content.
+        await runner.complete(callNumber: 1, sourceID: sourceID, url: chapter1.url, text: "断网前的旧章节正文内容。")
+        _ = try await staleTask.value
+        XCTAssertEqual(coordinator.readyContent(cacheKey: ch1Key)?.cleanContent, "重连后的新章节正文内容。")
+        let persisted = try await cacheRepo.fetch(sourceID: sourceID, chapterURL: chapter1.url, bookURL: bookURL)
+        XCTAssertEqual(persisted?.cleanContent, "重连后的新章节正文内容。")
+        let countAfterReconnect = await runner.totalCalls
+        XCTAssertEqual(countAfterReconnect, 2)
+
+        // 4) Steady-state same-generation loads share one fetch; cancelling one preserves the other.
+        let ch2Key = "ch2-key"
+        let sharedTask1 = Task { try await coordinator.load(makeRequest(chapter2, ch2Key), loader: loadContent) }
+        try await runner.waitUntilStarted(callNumber: 3)
+        let sharedTask2 = Task { try await coordinator.load(makeRequest(chapter2, ch2Key), loader: loadContent) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        sharedTask1.cancel()
+        await runner.complete(callNumber: 3, sourceID: sourceID, url: chapter2.url, text: "稳态共享章节正文内容。")
+        let sharedResult = try await sharedTask2.value
+        XCTAssertEqual(sharedResult.cleanContent, "稳态共享章节正文内容。")
+        let finalCallCount = await runner.totalCalls
+        XCTAssertEqual(finalCallCount, 3)
+    }
+
+    private func makeStoredSource(alias: String) -> StoredSource {
+        let action = SourceAction(
+            actionID: "chapterContent", parserID: "Legado", host: nil, httpHeaders: nil, validConfig: nil,
+            responseFormatType: "html", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: nil, cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: nil
+        )
+        let normAction = NormalizedSourceAction(
+            actionID: "chapterContent", parserID: "Legado", host: "", httpHeaders: [:], validConfig: nil,
+            responseFormatType: "html", responseDecryptType: nil, jsParser: nil, requestInfo: "",
+            list: nil, bookName: nil, title: nil, detailUrl: nil, url: nil, author: nil, cover: nil,
+            desc: nil, cat: nil, status: nil, lastChapterTitle: nil, updateTime: nil, chapterListUrl: nil,
+            content: nil, nextPageUrl: nil, moreKeys: [:]
+        )
+        let bookSource = BookSource(
+            sourceName: "入口测试源", sourceUrl: "https://entry-test.example", sourceGroup: nil, sourceType: "text",
+            enable: 1, weight: "0", miniAppVersion: nil, lastModifyTime: nil, httpHeaders: nil,
+            searchBook: action, bookDetail: action, chapterList: action, chapterContent: action,
+            bookWorld: nil, legadoSource: nil, loginUrl: nil
+        )
+        let normalized = NormalizedBookSource(
+            alias: alias, sourceName: "入口测试源", sourceUrl: "https://entry-test.example", sourceType: "text",
+            isEnabled: true, weight: 0, miniAppVersion: nil, lastModifyTime: nil, httpHeaders: [:],
+            searchBook: normAction, bookDetail: normAction, chapterList: normAction, chapterContent: normAction,
+            bookWorld: [:], ruleEngine: "legado", legadoSource: nil
+        )
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        return StoredSource(alias: alias, rawJSON: "{}", importedAt: now, updatedAt: now, source: bookSource, normalized: normalized)
+    }
+
     private func makeDescriptor(url: String, cacheTime: TimeInterval, sourceConcurrencyKey: String) -> RequestDescriptor {
         RequestDescriptor(
             url: url,
@@ -299,4 +417,103 @@ private final class MockReconnectURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private actor EntrySourceRepoStub: SourceRepositoryProtocol {
+    private let source: StoredSource
+    init(source: StoredSource) { self.source = source }
+    func upsert(_ storedSource: StoredSource) async throws -> Bool { true }
+    func fetchAll() async throws -> [StoredSource] { [source] }
+    func fetchEnabled() async throws -> [StoredSource] { [source] }
+    func fetchEnabledForExecution() async throws -> [StoredSource] { [source] }
+    func fetchSource(alias: String) async throws -> StoredSource? { alias == source.alias ? source : nil }
+    func resolveExecutionSource(alias: String) async throws -> StoredSource? { alias == source.alias ? source : nil }
+    func disableSource(_ alias: String) async throws {}
+    func deleteSource(_ alias: String) async throws {}
+}
+
+private actor EntryCacheRepoStub: CacheRepositoryProtocol {
+    private var entries: [String: ChapterCacheEntry] = [:]
+    func fetch(sourceID: String, chapterURL: String) async throws -> ChapterCacheEntry? {
+        entries["\(sourceID)::\(chapterURL)"]
+    }
+    func cachedChapterIDs(sourceID: String, chapterIDs: [String]) async throws -> Set<String> { [] }
+    func save(_ entry: ChapterCacheEntry) async throws {
+        entries["\(entry.sourceID)::\(entry.chapterURL)"] = entry
+    }
+    func remove(sourceID: String, chapterURL: String) async throws {
+        entries.removeValue(forKey: "\(sourceID)::\(chapterURL)")
+    }
+    func fetchChapterList(sourceID: String, chapterListURL: String) async throws -> ChapterListCacheEntry? { nil }
+    func saveChapterList(_ entry: ChapterListCacheEntry) async throws {}
+}
+
+private actor EntryChapterRunnerStub: SourceActionRunning {
+    private(set) var totalCalls = 0
+    private var startedWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var responseWaiters: [Int: CheckedContinuation<(ChapterContentModel, SourceRunReport), Never>] = [:]
+    private var pendingResults: [Int: (ChapterContentModel, SourceRunReport)] = [:]
+
+    func waitUntilStarted(callNumber: Int) async throws {
+        if totalCalls >= callNumber { return }
+        await withCheckedContinuation { startedWaiters[callNumber] = $0 }
+    }
+
+    func complete(callNumber: Int, sourceID: String, url: String, text: String) {
+        let model = ChapterContentModel(
+            sourceID: sourceID,
+            title: nil,
+            rawContent: "",
+            cleanContent: text,
+            nextPageUrl: nil,
+            finalURL: url
+        )
+        let report = SourceRunReport(
+            sourceID: sourceID,
+            sourceName: "入口测试源",
+            actionID: "chapterContent",
+            success: true,
+            runtimeEngine: "http",
+            requestURL: url,
+            message: nil,
+            elapsedMs: 5
+        )
+        if let waiter = responseWaiters.removeValue(forKey: callNumber) {
+            waiter.resume(returning: (model, report))
+        } else {
+            pendingResults[callNumber] = (model, report)
+        }
+    }
+
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.parserFailure("unused")
+    }
+    func runBookWorld(
+        source: NormalizedBookSource, category: String, filterKey: String?, filterValue: String?,
+        extraFilters: [String: String], actionOverride: NormalizedSourceAction?, pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.parserFailure("unused")
+    }
+    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.parserFailure("unused")
+    }
+    func runChapterList(
+        source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool
+    ) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.parserFailure("unused")
+    }
+    func runChapterContent(
+        source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?,
+        chapterTitle: String?, book: [String: String]
+    ) async throws -> (ChapterContentModel, SourceRunReport) {
+        totalCalls += 1
+        let call = totalCalls
+        if let starter = startedWaiters.removeValue(forKey: call) {
+            starter.resume()
+        }
+        if let ready = pendingResults.removeValue(forKey: call) {
+            return ready
+        }
+        return await withCheckedContinuation { responseWaiters[call] = $0 }
+    }
 }
