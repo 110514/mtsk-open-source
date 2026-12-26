@@ -125,7 +125,11 @@ struct mtskApp: App {
             let premiumGate = container.premiumGate
             container.skinStore.premiumGate = premiumGate
             PremiumGate.current = premiumGate
-            PremiumDowngradeActions.register(on: premiumGate, skinStore: container.skinStore)
+            PremiumDowngradeActions.register(
+                on: premiumGate,
+                skinStore: container.skinStore,
+                onStopLANReading: { [weak container] in container?.stopLANReadingIfNeeded() }
+            )
             premiumGate.start()
             container.entitlementStore.start()
         }

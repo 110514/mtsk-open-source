@@ -6,6 +6,7 @@ import UIKit
 
 struct LANReadingSheet: View {
     @ObservedObject private var service: LANReadingService
+    private let premiumGate: PremiumGate
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
     @State private var previousIdleTimer: Bool?
@@ -14,11 +15,14 @@ struct LANReadingSheet: View {
     @State private var alertMessage: String?
     @State private var refreshHint: String?
     @State private var refreshHintToken = UUID()
+    @State private var paywallFeature: PremiumFeature?
+    @State private var entitlementTask: Task<Void, Never>?
     private static let qrContext = CIContext()
 
     @MainActor
     init(container: DependencyContainer) {
         _service = ObservedObject(wrappedValue: container.lanReadingService)
+        self.premiumGate = container.premiumGate
     }
 
     private var destructiveText: Color {
@@ -27,7 +31,13 @@ struct LANReadingSheet: View {
 
     private var shareBinding: Binding<Bool> {
         Binding(get: { service.isSharing }, set: { enabled in
-            service.setSharingEnabled(enabled)
+            if enabled {
+                requestStartSharing()
+            } else {
+                entitlementTask?.cancel()
+                entitlementTask = nil
+                service.setSharingEnabled(false)
+            }
         })
     }
 
@@ -72,12 +82,29 @@ struct LANReadingSheet: View {
             .hidesNavigationBarCompat(isNavigationRoot: true)
         }
         .task {
+            if !premiumGate.allows(.lanReading) {
+                service.stop()
+                dismiss()
+                return
+            }
             if service.isSharing { setScreenAwake(true) }
             await service.prepare()
             syncConnectionInputs()
         }
         .onDisappear {
+            entitlementTask?.cancel()
+            entitlementTask = nil
             restoreIdleTimer()
+        }
+        .onReceive(premiumGate.accessChanges(for: .lanReading)) { allowed in
+            guard !allowed else { return }
+            service.stop()
+            dismiss()
+        }
+        .premiumPaywallSheet(feature: $paywallFeature) { unlocked in
+            if unlocked == .lanReading {
+                service.setSharingEnabled(true)
+            }
         }
         .onChangeCompat(of: service.isSharing) { sharing in
             if sharing { setScreenAwake(true) }
@@ -211,7 +238,7 @@ struct LANReadingSheet: View {
                         .appChromeFont(size: 16, weight: .semibold).foregroundStyle(destructiveText)
                     Text("请检查上方「局域网服务」开关、地址与端口设置，或查看下方提示。")
                         .appFont(size: 13).foregroundStyle(InkPaper.secondaryText)
-                    Button("重新开启") { service.start() }
+                    Button("重新开启") { requestStartSharing() }
                         .buttonStyle(.borderedProminent)
                 }
                 .padding(.vertical, 6)
@@ -426,6 +453,31 @@ struct LANReadingSheet: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             copied = false
+        }
+    }
+
+    private func requestStartSharing() {
+        entitlementTask?.cancel()
+        if premiumGate.allows(.lanReading) {
+            service.setSharingEnabled(true)
+            return
+        }
+        if premiumGate.resolvedAccess(to: .lanReading) == false {
+            paywallFeature = .lanReading
+            return
+        }
+        entitlementTask = Task { @MainActor in
+            defer { entitlementTask = nil }
+            do {
+                try await premiumGate.requireResolved(.lanReading)
+                service.setSharingEnabled(true)
+            } catch is CancellationError {
+                return
+            } catch let required as PremiumRequiredError {
+                paywallFeature = required.feature
+            } catch {
+                alertMessage = error.localizedDescription
+            }
         }
     }
 

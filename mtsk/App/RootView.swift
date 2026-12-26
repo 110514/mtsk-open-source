@@ -374,6 +374,9 @@ struct RootView: View {
     @State private var showsDocumentImport = false
     @State private var showsWiFiTransfer = false
     @State private var showsLANReading = false
+    @State private var allowsLANReading = true
+    @State private var lanReadingPaywallFeature: PremiumFeature?
+    @State private var lanReadingAccessTask: Task<Void, Never>?
     @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
     /// 合并同一轮多次发布触发的外部队列续接任务。
@@ -443,6 +446,7 @@ struct RootView: View {
     init(container: DependencyContainer) {
         self.container = container
         _localBookLibrary = StateObject(wrappedValue: container.localBookLibrary)
+        _allowsLANReading = State(initialValue: container.premiumGate.allows(.lanReading))
         _skinStore = ObservedObject(wrappedValue: container.skinStore)
         _checkJobs = ObservedObject(wrappedValue: container.sourceCheckCoordinator)
         _bookshelfViewModel = StateObject(wrappedValue: container.makeBookshelfViewModel())
@@ -830,10 +834,27 @@ struct RootView: View {
     .background(externalBackupConfirmationHook)
     .background(externalLayoutPresetHooks)
     .background(discoverSourcePickerSheetHost)
-    .premiumPaywallSheet(feature: Binding(
-        get: { voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature },
-        set: { voicePackCoordinator.paywallFeature = $0 }
-    ))
+    .premiumPaywallSheet(
+        feature: Binding(
+            get: {
+                if let lanReadingPaywallFeature { return lanReadingPaywallFeature }
+                return voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature
+            },
+            set: { newValue in
+                if lanReadingPaywallFeature != nil {
+                    lanReadingPaywallFeature = newValue
+                } else {
+                    voicePackCoordinator.paywallFeature = newValue
+                }
+            }
+        ),
+        onUnlocked: { unlocked in
+            if unlocked == .lanReading {
+                showsLANReading = true
+            }
+        }
+    )
+    .onReceive(container.premiumGate.accessChanges(for: .lanReading)) { allowsLANReading = $0 }
     .onChangeCompat(of: voicePackCoordinator.toastMessage) { message in
         guard let message else { return }
         appState.showToast(message)
@@ -1837,8 +1858,35 @@ struct RootView: View {
         HomeImportActions(
             onImportDocument: { showsDocumentImport = true },
             onWiFiTransfer: { showsWiFiTransfer = true },
-            onLANReading: { showsLANReading = true }
+            onLANReading: { openLANReading() },
+            showsLANProBadge: !allowsLANReading
         )
+    }
+
+    private func openLANReading() {
+        lanReadingAccessTask?.cancel()
+        let gate = container.premiumGate
+        if gate.allows(.lanReading) {
+            showsLANReading = true
+            return
+        }
+        if gate.resolvedAccess(to: .lanReading) == false {
+            lanReadingPaywallFeature = .lanReading
+            return
+        }
+        lanReadingAccessTask = Task { @MainActor in
+            defer { lanReadingAccessTask = nil }
+            do {
+                try await gate.requireResolved(.lanReading)
+                showsLANReading = true
+            } catch is CancellationError {
+                return
+            } catch let required as PremiumRequiredError {
+                lanReadingPaywallFeature = required.feature
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+        }
     }
 
     @ViewBuilder
@@ -2018,7 +2066,7 @@ struct RootView: View {
                 navigationCoordinator.present(.meSettings(initialDestination: nil))
             }
         case .lanReading:
-            showsLANReading = true
+            openLANReading()
         case .wifiTransfer:
             showsWiFiTransfer = true
         case .readingStats:

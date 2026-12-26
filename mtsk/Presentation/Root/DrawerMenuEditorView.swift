@@ -11,6 +11,7 @@ struct DrawerMenuEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(DrawerMenuConfiguration.storageKey) private var storedJSON = ""
     @State private var configuration: DrawerMenuConfiguration = .standard
+    @State private var allowsLANReading = PremiumGate.current?.allows(.lanReading) ?? true
 
     private var defaultValue: DrawerMenuConfiguration {
         DrawerMenuConfiguration.standard(customGroups: customGroups)
@@ -68,6 +69,7 @@ struct DrawerMenuEditorView: View {
                 configuration = decoded
             }
         }
+        .onReceive(PremiumGate.observedAccess(for: .lanReading)) { allowsLANReading = $0 }
     }
 
     @ViewBuilder
@@ -99,8 +101,13 @@ struct DrawerMenuEditorView: View {
                 .foregroundStyle(entry.isEnabled ? ShelfCustomizationTheme.accent : ShelfCustomizationTheme.tertiaryText)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(entry.isEnabled ? ShelfCustomizationTheme.text : ShelfCustomizationTheme.secondaryText)
+                HStack(spacing: 6) {
+                    Text(title)
+                        .foregroundStyle(entry.isEnabled ? ShelfCustomizationTheme.text : ShelfCustomizationTheme.secondaryText)
+                    if entry.id == DrawerMenuEntryID.lanReading && !allowsLANReading {
+                        PremiumFeatureBadge()
+                    }
+                }
                 if isRequired {
                     Text("始终保留")
                         .font(.caption2)

@@ -17,6 +17,7 @@ enum PremiumDowngradeActions {
         skinStore: AppSkinStore,
         fontLibrary: ReaderAppearanceLibrary? = nil,
         ttsProfiles: TTSProfileStore? = nil,
+        onStopLANReading: (() -> Void)? = nil,
         defaults: UserDefaults = .standard,
         notifications: NotificationCenter = .default
     ) {
@@ -39,6 +40,9 @@ enum PremiumDowngradeActions {
             }
             if locked.contains(.customThirdPartyTTS) {
                 (ttsProfiles ?? .shared).revertLockedProfileAfterDowngrade()
+            }
+            if locked.contains(.lanReading) {
+                onStopLANReading?()
             }
         }
     }
