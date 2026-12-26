@@ -88,6 +88,24 @@ final class ContributorStoreTests: XCTestCase {
         }
     }
 
+    func testRejectsDuplicateHistoryAndBrokenChartDates() throws {
+        let data = try fixture()
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let people = try XCTUnwrap(json["people"] as? [[String: Any]])
+        var another = try XCTUnwrap(people.first)
+        another["id"] = 456
+        another["login"] = "second"
+        json["people"] = people + [another]
+        XCTAssertThrowsError(try ContributorSnapshot.decode(JSONSerialization.data(withJSONObject: json)))
+        json["people"] = people
+        var days = try XCTUnwrap(json["daily"] as? [[String: Any]])
+        for invalid in ["2026-11-31", "2026-12-08"] {
+            days[0]["date"] = invalid
+            json["daily"] = days
+            XCTAssertThrowsError(try ContributorSnapshot.decode(JSONSerialization.data(withJSONObject: json)))
+        }
+    }
+
     func testCorruptionAndNetworkFailureKeepSeed() async throws {
         try Data("corrupt".utf8).write(to: cache)
         let store = ContributorStore(seed: seed, cache: cache) { throw URLError(.notConnectedToInternet) }

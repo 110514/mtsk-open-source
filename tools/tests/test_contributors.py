@@ -44,6 +44,15 @@ class ContributorGeneratorTests(unittest.TestCase):
         self.assertEqual(sum(d["count"] for d in data["daily"]), 1)
         self.assertEqual(data["daily"][-1]["count"], 1)
 
+    def test_paginated_pulls_are_unique_and_ordered_by_merge_time(self):
+        head = [["sha", 1, "user", "User"]]
+        later = [2, 1, "user", "User", "2026-12-25T12:00:00Z", "sha", "later"]
+        earlier = [9, 1, "user", "User", "2026-12-25T09:00:00Z", "sha", "first"]
+        data = snapshot("sha", "2026-12-25", head, [earlier, later, later],
+                        [("sha", "2026-12-25", "test", "")], lambda _: None)
+        self.assertEqual(data["people"][0]["merged"], 2)
+        self.assertEqual([r["key"] for r in data["people"][0]["pulls"]], ["2", "9"])
+
     def test_history_limit_keeps_totals(self):
         commits = [(str(n), "2026-12-25", "body", "") for n in range(302)]
         authors = [[row[0], 1, "user", "User"] for row in commits]

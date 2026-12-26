@@ -55,7 +55,7 @@ def day(epoch):
 
 def history(revision):
     # Use only hashes and public subjects. Never publish author names or email addresses.
-    log = run("git", "log", "--no-merges", "--format=%x1e%H%x00%ct%x00%P%x00%s",
+    log = run("git", "-c", "core.quotePath=false", "log", "--no-merges", "--format=%x1e%H%x00%ct%x00%P%x00%s",
               "--numstat", revision)
     for record in log.split("\x1e")[1:]:
         header, _, body = record.partition("\n")
@@ -113,14 +113,19 @@ def snapshot(revision, date, authors, pulls, commits, get_avatar=avatar):
             calendar[when] += 1
         user["changes"].append(dict(key=sha, date=when, title=title[:160] or sha[:7]))
 
+    # A PR can move across pages while GitHub is paginating. The API lists
+    # creation time by default, not the order in which the PRs were merged.
+    merged_pulls = {}
     for number, uid, login, kind, merged, sha, title in pulls:
-        if not merged or sha not in identities:
-            continue
+        if merged and sha in identities:
+            merged_pulls[number] = (merged, uid, login, kind, title)
+    for number, (merged, uid, login, kind, title) in sorted(
+            merged_pulls.items(), key=lambda pair: (pair[1][0], pair[0]), reverse=True):
         user = person(uid, login, kind)
         if user is not None:
             user["merged"] += 1
             when = datetime.fromisoformat(merged.replace("Z", "+00:00")).astimezone(TZ)
-            user["pulls"].append(dict(key=str(number), date=when.date().isoformat(), title=title[:160]))
+            user["pulls"].append(dict(key=str(number), date=when.date().isoformat(), title=title[:160] or f"#{number}"))
 
     if not users or not any(u["commits"] for u in users.values()):
         raise ValueError("Empty contribution history")

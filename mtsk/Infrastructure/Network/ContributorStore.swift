@@ -77,12 +77,25 @@ struct ContributorSnapshot: Decodable, Sendable {
             s.range(of: expression, options: .regularExpression) != nil
         }
         func sha(_ s: String) -> Bool { matches(s, #"^[0-9a-f]{40}\z"#) }
-        func validDay(_ s: String) -> Bool { matches(s, #"^[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        var days: [String: Date] = [:]
+        func day(_ s: String) -> Date? {
+            if let stored = days[s] { return stored }
+            guard matches(s, #"^[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#) else { return nil }
+            let parts = s.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3, parts[0] > 0 else { return nil }
+            let components = DateComponents(year: parts[0], month: parts[1], day: parts[2])
+            guard components.isValidDate(in: calendar), let value = calendar.date(from: components) else { return nil }
+            days[s] = value
+            return value
+        }
+        // The all-contributions list uses record keys across all authors.
+        var seen = Set<String>()
         func valid(_ rows: [Record], total: Int, pull: Bool) -> Bool {
-            rows.count <= total && (total == 0 || !rows.isEmpty)
-                && Set(rows.map(\.key)).count == rows.count
+            rows.count <= min(total, 300) && (total == 0 || !rows.isEmpty)
                 && rows.allSatisfy {
-                    validDay($0.date) && !$0.title.isEmpty && $0.title.count <= 160
+                    seen.insert($0.key).inserted && day($0.date) != nil && !$0.title.isEmpty && $0.title.count <= 160
                         && (pull ? matches($0.key, #"^[1-9][0-9]{0,15}\z"#) : sha($0.key))
                 }
         }
@@ -95,14 +108,17 @@ struct ContributorSnapshot: Decodable, Sendable {
                 && valid(person.changes, total: person.commits, pull: false)
                 && valid(person.pulls, total: person.merged, pull: true)
         }
-        guard feed.schema == 1, sha(feed.revision), validDay(feed.date),
+        guard feed.schema == 1, sha(feed.revision), let end = day(feed.date),
               !feed.people.isEmpty, validPeople,
               Set(feed.people.map(\.id)).count == feed.people.count,
               Set(feed.people.map { $0.login.lowercased() }).count == feed.people.count,
-              feed.daily.count == 14, feed.daily.last?.date == feed.date,
-              feed.daily.map(\.date) == Set(feed.daily.map(\.date)).sorted(),
-              feed.daily.allSatisfy({ validDay($0.date) && (0...Int(Int32.max)).contains($0.count) }),
-              feed.totalCommits > 0 else { throw URLError(.cannotParseResponse) }
+              feed.daily.count == 14,
+              feed.daily.enumerated().allSatisfy({ index, entry in
+                  (0...Int(Int32.max)).contains(entry.count)
+                      && day(entry.date) == calendar.date(byAdding: .day, value: index - 13, to: end)
+              }),
+              feed.totalCommits > 0,
+              feed.daily.reduce(0, { $0 + $1.count }) <= feed.totalCommits else { throw URLError(.cannotParseResponse) }
         return feed
     }
 }
