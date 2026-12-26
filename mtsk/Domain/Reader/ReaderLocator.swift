@@ -12,6 +12,11 @@ enum ReaderReadingMode: String, Codable, Hashable, Sendable {
     case verticalScroll
 }
 
+public enum ReaderChapterDirection: Int, Equatable, Hashable, Sendable {
+    case previous = -1
+    case next = 1
+}
+
 struct ReaderScreenSize: Codable, Hashable, Sendable {
     let width: Double
     let height: Double

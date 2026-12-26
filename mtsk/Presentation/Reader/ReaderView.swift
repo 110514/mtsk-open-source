@@ -4498,7 +4498,6 @@ private struct ReaderScreen: View {
 
     private func handleVisiblePageSelection(_ selection: ReaderVisiblePageSelection) {
         lastVisiblePageSelection = selection
-        maybeAcceleratePrefetch(for: selection.pageIndex)
         if currentPage != selection.pageIndex {
             currentPage = selection.pageIndex
         }
@@ -4506,6 +4505,11 @@ private struct ReaderScreen: View {
             totalPages = selection.totalPages
         }
         visibleChapterContext = ReaderVisibleChapterContext(selection: selection)
+        maybeAcceleratePrefetch(
+            chapterIndex: selection.chapterIndex,
+            pageIndex: selection.pageIndex,
+            totalPages: selection.totalPages
+        )
         completeCatalogJumpIfVisible(selection: selection)
         let selectionKey = "\(selection.id.id)|\(selection.totalPages)|\(selection.location.textOffset)|\(ReaderScrollSublinePosition.quantizedLineOffsetFraction(selection.location.lineOffsetFraction) ?? -1)|\(ReaderScrollSublinePosition.quantizedChapterHeaderOffset(selection.location.chapterHeaderOffset) ?? -1)|\(selection.isRestoringClampedPosition ? 1 : 0)"
         let isDuplicateSelection = selectionKey == lastVisiblePageSelectionKey
@@ -4538,12 +4542,12 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func maybeAcceleratePrefetch(for pageIndex: Int) {
+    private func maybeAcceleratePrefetch(chapterIndex: Int, pageIndex: Int, totalPages: Int) {
         if readerPreferences.turnPageType == 3, pageIndex <= 1 {
-            viewModel.ensurePreviousChapterVisible(before: visibleChapterIndex)
+            viewModel.ensurePreviousChapterVisible(before: chapterIndex)
         }
         if (totalPages > 1 || readerPreferences.turnPageType == 3), pageIndex >= max(totalPages - 2, 0) {
-            viewModel.ensureNextChapterVisible(after: visibleChapterIndex)
+            viewModel.ensureNextChapterVisible(after: chapterIndex)
         }
         if totalPages > 1, pageIndex >= max(totalPages - 3, 0) {
             viewModel.acceleratePrefetchForFastReading()
@@ -6217,7 +6221,8 @@ private struct ReaderScreen: View {
         // 连点跨越预排章节时 SwiftUI 的可见章节可能还没收到中间报告，
         // 以分页容器创建请求时的章号为准。
         let source = request?.source ?? visibleChapterIndex
-        guard let target = previous ? readableChapterIndex(before: source) : readableChapterIndex(after: source) else {
+        let direction: ReaderChapterDirection = previous ? .previous : .next
+        guard case let .chapter(target, _) = viewModel.readableAdjacentChapter(direction: direction, from: source) else {
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
@@ -6254,30 +6259,6 @@ private struct ReaderScreen: View {
             )
             if let request { slideLoad.finish(request, success: success) }
         }
-    }
-
-    private func readableChapterIndex(before index: Int) -> Int? {
-        guard !viewModel.chapters.isEmpty else { return nil }
-        var cursor = min(max(index - 1, 0), viewModel.chapters.count - 1)
-        while cursor >= 0 {
-            if !viewModel.chapters[cursor].isVolume {
-                return cursor
-            }
-            cursor -= 1
-        }
-        return nil
-    }
-
-    private func readableChapterIndex(after index: Int) -> Int? {
-        guard !viewModel.chapters.isEmpty else { return nil }
-        var cursor = max(index + 1, 0)
-        while cursor < viewModel.chapters.count {
-            if !viewModel.chapters[cursor].isVolume {
-                return cursor
-            }
-            cursor += 1
-        }
-        return nil
     }
 
     private func cacheUpcomingChapters(limit: Int?) {

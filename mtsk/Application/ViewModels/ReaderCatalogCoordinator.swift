@@ -1,6 +1,20 @@
 import Foundation
 
 enum ReaderCatalogCoordinator {
+    enum AdjacentChapterResolution: Equatable, Sendable {
+        case chapter(index: Int, chapter: ChapterItem)
+        case boundary
+
+        var index: Int? {
+            switch self {
+            case .chapter(let index, _):
+                return index
+            case .boundary:
+                return nil
+            }
+        }
+    }
+
     /// Resolve the book identity once for a catalog scan. Book IDs may contain
     /// several kilobytes of source JSON encoded as a data URL.
     struct NavigationClassifier {
@@ -39,6 +53,36 @@ enum ReaderCatalogCoordinator {
 
         func isReadable(_ chapter: ChapterItem) -> Bool {
             !chapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isNavigation(chapter)
+        }
+
+        func adjacentReadableChapter(
+            direction: ReaderChapterDirection,
+            from sourceIndex: Int,
+            in chapters: [ChapterItem]
+        ) -> AdjacentChapterResolution {
+            guard chapters.indices.contains(sourceIndex) else { return .boundary }
+            switch direction {
+            case .previous:
+                guard sourceIndex > 0 else { return .boundary }
+                var cursor = sourceIndex - 1
+                while cursor >= 0 {
+                    if isReadable(chapters[cursor]) {
+                        return .chapter(index: cursor, chapter: chapters[cursor])
+                    }
+                    cursor -= 1
+                }
+                return .boundary
+            case .next:
+                guard sourceIndex < chapters.count - 1 else { return .boundary }
+                var cursor = sourceIndex + 1
+                while cursor < chapters.count {
+                    if isReadable(chapters[cursor]) {
+                        return .chapter(index: cursor, chapter: chapters[cursor])
+                    }
+                    cursor += 1
+                }
+                return .boundary
+            }
         }
     }
 

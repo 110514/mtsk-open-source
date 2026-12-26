@@ -3540,27 +3540,19 @@ final class ReaderStore: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    func readableAdjacentChapter(
+        direction: ReaderChapterDirection,
+        from index: Int
+    ) -> ReaderCatalogCoordinator.AdjacentChapterResolution {
+        navigationClassifier.adjacentReadableChapter(direction: direction, from: index, in: chapters)
+    }
+
     private func readableChapterIndex(before index: Int) -> Int? {
-        guard index > 0 else { return nil }
-        var cursor = index - 1
-        while chapters.indices.contains(cursor) {
-            if isReadableChapterCandidate(chapters[cursor]) {
-                return cursor
-            }
-            cursor -= 1
-        }
-        return nil
+        readableAdjacentChapter(direction: .previous, from: index).index
     }
 
     func readableChapterIndex(after index: Int) -> Int? {
-        var cursor = index + 1
-        while chapters.indices.contains(cursor) {
-            if isReadableChapterCandidate(chapters[cursor]) {
-                return cursor
-            }
-            cursor += 1
-        }
-        return nil
+        readableAdjacentChapter(direction: .next, from: index).index
     }
 
     static func isOfflineError(_ error: Error) -> Bool {
