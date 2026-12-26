@@ -201,6 +201,8 @@ enum AppSettingRegistry {
         .init("app.appearance", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(appearanceModes)),
         .init("app.haptics.enabled", .bool, owner: .comicAndAppearanceSettings),
         .init("cr_pageType", .string, owner: .comicAndAppearanceSettings),
+        .init("comic.pageTurn.reverseDirection", .bool, owner: .comicAndAppearanceSettings),
+        .init("comic.background", .string, owner: .comicAndAppearanceSettings),
         .init("comic_prefetchingEnabled", .bool, owner: .comicAndAppearanceSettings),
         .init("comic.chapter.fontSize", .double, owner: .comicAndAppearanceSettings, rule: .doubleRange(8.0...72.0)),
         .init("comic.chapter.fontWeight", .double, owner: .comicAndAppearanceSettings),

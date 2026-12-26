@@ -96,7 +96,7 @@ final class ComicZoomPageView: UIView {
     }
 
     private func setupUI() {
-        backgroundColor = .systemBackground
+        backgroundColor = .clear
         scrollView.delegate = self
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.minimumZoomScale = 1.0
@@ -178,7 +178,7 @@ final class ComicZoomPageView: UIView {
         }
         boundPageID = pageID
         self.nativeUnavailable = nativeUnavailable
-        backgroundColor = nativeUnavailable ? ComicPageNumberStyle.nativeBackground : .systemBackground
+        backgroundColor = nativeUnavailable ? ComicPageNumberStyle.nativeBackground : .clear
         ComicPageNumberStyle.configure(placeholderLabel, nativeStyle: nativeUnavailable, standardSize: 16)
         if nativeUnavailable {
             insertSubview(placeholderLabel, belowSubview: scrollView)
@@ -240,13 +240,105 @@ extension ComicZoomPageView: UIScrollViewDelegate {
     }
 }
 
+/// 卡片翻页中单页的图层状态；位置相对 UIPageViewController 的滚动视口。
+struct ComicCardPageLayerState: Equatable {
+    var translationX: CGFloat = 0
+    var cornerRadius: CGFloat = 0
+    var shadeOpacity: CGFloat = 0
+    var zPosition: CGFloat = 0
+}
+
+/// 卡片翻页几何：上层页跟随手指，底层页以 30% 位移跟随；
+/// 底层页暗度与它被上层页遮住的比例一致，露出后恢复为正常亮度。
+enum ComicCardPageGeometry {
+    static let depthRatio: CGFloat = 0.30
+    static let shadeStrength: CGFloat = 0.70
+    static let cornerRadiusRatio: CGFloat = 0.17
+    private static let settledEpsilon: CGFloat = 0.0005
+
+    static func normalizedPosition(
+        centerX: CGFloat,
+        width: CGFloat,
+        contentOffsetX: CGFloat
+    ) -> CGFloat? {
+        guard width > 0 else { return nil }
+        return (centerX - width / 2 - contentOffsetX) / width
+    }
+
+    /// 居中的页保持静止；翻页过程中一侧为跟随手指的上层页，另一侧为带位移和阴影的底页。
+    /// 反转方向后左右角色互换，底页位移与阴影强度按镜像计算。
+    static func layerState(
+        forPosition position: CGFloat,
+        width: CGFloat,
+        isRightToLeft: Bool = false
+    ) -> ComicCardPageLayerState {
+        guard width > 0, position.isFinite else { return ComicCardPageLayerState() }
+        let isActive = abs(position) > settledEpsilon && abs(position) < 1 - settledEpsilon
+        guard isActive else { return ComicCardPageLayerState() }
+        let radius = width * cornerRadiusRatio
+        let isBottomPage = isRightToLeft ? position < 0 : position > 0
+        guard isBottomPage else {
+            return ComicCardPageLayerState(
+                translationX: 0,
+                cornerRadius: radius,
+                shadeOpacity: 0,
+                zPosition: 2
+            )
+        }
+        return ComicCardPageLayerState(
+            translationX: -(1 - depthRatio) * position * width,
+            cornerRadius: radius,
+            shadeOpacity: shadeStrength * abs(position),
+            zPosition: 1
+        )
+    }
+}
+
+/// 漫画页表面：正文由 contentView 承载，卡片翻页期间在最上方叠加可调暗度的底页阴影。
+final class ComicPageSurfaceView: UIView {
+    let contentView = UIView()
+    private let cardShadeView = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentView.frame = bounds
+        contentView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(contentView)
+        cardShadeView.frame = bounds
+        cardShadeView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cardShadeView.backgroundColor = .black
+        cardShadeView.isUserInteractionEnabled = false
+        cardShadeView.isHidden = true
+        addSubview(cardShadeView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private var appliedCardLayerState: ComicCardPageLayerState?
+
+    func applyCardLayerState(_ state: ComicCardPageLayerState) {
+        guard state != appliedCardLayerState else { return }
+        appliedCardLayerState = state
+        transform = state.translationX == 0
+            ? .identity
+            : CGAffineTransform(translationX: state.translationX, y: 0)
+        layer.zPosition = state.zPosition
+        layer.cornerRadius = state.cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = state.cornerRadius > 0
+        cardShadeView.alpha = state.shadeOpacity
+        cardShadeView.isHidden = state.shadeOpacity <= 0
+    }
+}
+
 /// 单页容器页（UIPageViewController 的 page）。
 final class ComicReaderPageContentViewController: UIViewController {
     let chapterIndex: Int
     let page: ComicPage
     let zoomView = ComicZoomPageView()
-    /// 相邻页间隔（参考翻页菜单的「有间隔」）；0 即无间隔。
-    var horizontalInset: CGFloat = 0
+    private var comicBackgroundColor: UIColor = .systemBackground
 
     init(chapterIndex: Int, page: ComicPage) {
         self.chapterIndex = chapterIndex
@@ -258,17 +350,26 @@ final class ComicReaderPageContentViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 应用漫画背景；圆角裁切和卡片阴影都覆盖在这层颜色之上。
+    func applyComicBackgroundColor(_ color: UIColor) {
+        comicBackgroundColor = color
+        if let surface = viewIfLoaded as? ComicPageSurfaceView {
+            surface.backgroundColor = color
+        }
+    }
+
     override func loadView() {
-        // 外层容器承载页间隔：zoomView 自身始终铺满页面，间隔由这里让出。
-        let container = UIView()
-        container.backgroundColor = .systemBackground
-        container.addSubview(zoomView)
+        // 外层容器承载漫画背景与卡片翻页阴影；zoomView 始终铺满页面。
+        let container = ComicPageSurfaceView(frame: .zero)
+        container.backgroundColor = comicBackgroundColor
+        container.contentView.addSubview(zoomView)
         view = container
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        zoomView.frame = view.bounds.insetBy(dx: horizontalInset, dy: 0)
+        guard let surface = view as? ComicPageSurfaceView else { return }
+        zoomView.frame = surface.bounds
     }
 }
 
@@ -287,13 +388,29 @@ final class ComicReaderPageEngine: UIViewController {
 
     var isChromeVisible = false
 
-    /// 日漫模式：从右往左翻（参考「右左」）。变更由上层 `.id` 重建引擎生效。
-    var isRightToLeft = false {
-        didSet { applyPageDirection() }
+    /// 漫画背景：图片以外的整页留白；卡片翻动、圆角裁切和平移都使用这层底色。
+    var comicBackground: ComicBackgroundColor = .system {
+        didSet {
+            guard oldValue != comicBackground else { return }
+            applyComicBackground()
+        }
     }
 
-    /// 相邻页之间留间隔（参考「有间隔」）。
-    var hasPageGap = false
+    /// 反转翻页方向：下一张从左侧进入；对平移与卡片生效。变更由上层重建引擎。
+    var isRightToLeft = false
+
+    /// 卡片翻页：复用系统分页手势与回弹，仅按滚动进度调整前后两页的图层。变更由上层重建引擎。
+    var isCardMode = false
+
+    private var cardScrollObservation: NSKeyValueObservation?
+    private weak var observedCardScrollView: UIScrollView?
+    /// 跟踪已创建的页控制器，背景色变化时原地刷新而不重建分页引擎。
+    private let pageControllers = NSHashTable<ComicReaderPageContentViewController>.weakObjects()
+
+    private var pagingScrollView: UIScrollView? {
+        if let observedCardScrollView { return observedCardScrollView }
+        return pager.view.subviews.first { $0 is UIScrollView } as? UIScrollView
+    }
 
     private let pager = UIPageViewController(
         transitionStyle: .scroll,
@@ -323,7 +440,6 @@ final class ComicReaderPageEngine: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
         addChild(pager)
         view.addSubview(pager.view)
         pager.didMove(toParent: self)
@@ -333,6 +449,8 @@ final class ComicReaderPageEngine: UIViewController {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         pager.view.addGestureRecognizer(tap)
         applyPageDirection()
+        refreshCardEffect()
+        applyComicBackground()
     }
 
     /// UIPageViewController 的翻页方向由内部滚动视图的书写方向决定：
@@ -344,6 +462,17 @@ final class ComicReaderPageEngine: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         pager.view.frame = view.bounds
+        if isCardMode || observedCardScrollView != nil {
+            refreshCardEffect()
+        }
+    }
+
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        guard parent == nil else { return }
+        cardScrollObservation = nil
+        observedCardScrollView = nil
+        if isCardMode { resetCardEffect() }
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -386,11 +515,13 @@ final class ComicReaderPageEngine: UIViewController {
         let id = transitionID
         programmaticTransitionID = id
         armTransitionWatchdog()
+        if isCardMode { resetCardEffect() }
         let vc = contentViewController(at: position)
         pager.setViewControllers([vc], direction: .forward, animated: animated) { [weak self] _ in
             guard let self, self.programmaticTransitionID == id else { return }
             self.programmaticTransitionID = nil
             self.disarmTransitionWatchdog()
+            self.scheduleCardEffectRefresh()
             self.schedulePendingPresentation()
         }
         loadPageContent(vc)
@@ -422,6 +553,7 @@ final class ComicReaderPageEngine: UIViewController {
         if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController, pendingPage == nil {
             session?.reportVisiblePosition(chapterIndex: current.chapterIndex, pageIndex: current.page.pageIndex, progressInPage: 0)
         }
+        scheduleCardEffectRefresh()
         schedulePendingPresentation()
     }
 
@@ -447,7 +579,8 @@ final class ComicReaderPageEngine: UIViewController {
     private func contentViewController(at position: Int) -> ComicReaderPageContentViewController {
         let entry = linearPages[position]
         let vc = ComicReaderPageContentViewController(chapterIndex: entry.chapterIndex, page: entry.page)
-        vc.horizontalInset = hasPageGap ? ComicPageTurnMode.pageGap / 2 : 0
+        pageControllers.add(vc)
+        vc.applyComicBackgroundColor(comicBackground.color)
         vc.zoomView.delegate = self
         // 创建即加载：滑动到位时首屏已就绪（管线按稳定身份去重，不重复下载）。
         loadPageContent(vc)
@@ -517,6 +650,79 @@ final class ComicReaderPageEngine: UIViewController {
             }
         }
     }
+
+    // MARK: - 漫画背景
+
+    /// 同一底色覆盖根视图、分页容器和每张页面；固定颜色同时固定引擎内的系统文字明暗。
+    private func applyComicBackground() {
+        guard isViewLoaded else { return }
+        comicBackground.apply(to: view)
+        comicBackground.apply(to: pager.view)
+        for case let page as ComicReaderPageContentViewController in pageControllers.allObjects {
+            page.applyComicBackgroundColor(comicBackground.color)
+        }
+    }
+
+    // MARK: - 卡片翻页
+
+    /// 装配卡片效果：只观察横向分页滚动视图的偏移，不接管手势与页码提交。
+    private func refreshCardEffect() {
+        guard isViewLoaded, isCardMode, let scrollView = pagingScrollView else {
+            cardScrollObservation = nil
+            observedCardScrollView = nil
+            return
+        }
+        if observedCardScrollView !== scrollView || cardScrollObservation == nil {
+            observedCardScrollView = scrollView
+            cardScrollObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak scrollView] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, let scrollView else { return }
+                    self.updateCardLayers(in: scrollView, cardEffect: true)
+                }
+            }
+        }
+        updateCardLayers(in: scrollView, cardEffect: true)
+    }
+
+    /// 翻页落定后等分页容器完成布局，再清掉最后一帧的位移、圆角和阴影。
+    private func scheduleCardEffectRefresh() {
+        guard isCardMode else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshCardEffect()
+        }
+    }
+
+    /// 同一事务内更新分页容器里的页面图层；卡片模式写入几何，其余调用复位。
+    private func updateCardLayers(in scrollView: UIScrollView, cardEffect: Bool) {
+        let width = scrollView.bounds.width
+        let offsetX = scrollView.contentOffset.x
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for case let page as ComicPageSurfaceView in scrollView.subviews {
+            guard cardEffect, width > 1, abs(page.bounds.width - width) < 1,
+                  let position = ComicCardPageGeometry.normalizedPosition(
+                      centerX: page.center.x,
+                      width: width,
+                      contentOffsetX: offsetX
+                  ) else {
+                page.applyCardLayerState(ComicCardPageLayerState())
+                continue
+            }
+            page.applyCardLayerState(
+                ComicCardPageGeometry.layerState(
+                    forPosition: position,
+                    width: width,
+                    isRightToLeft: isRightToLeft
+                )
+            )
+        }
+    }
+
+    private func resetCardEffect(in scrollView: UIScrollView? = nil) {
+        guard let scrollView = scrollView ?? pagingScrollView else { return }
+        updateCardLayers(in: scrollView, cardEffect: false)
+    }
 }
 
 // MARK: - UIPageViewControllerDataSource / Delegate
@@ -571,6 +777,7 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
             isGestureTransitioning = false
             disarmTransitionWatchdog()
             schedulePendingPresentation()
+            scheduleCardEffectRefresh()
         }
         guard finished, completed,
               let current = pageViewController.viewControllers?.first as? ComicReaderPageContentViewController else {

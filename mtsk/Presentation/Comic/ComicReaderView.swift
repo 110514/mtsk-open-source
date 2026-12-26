@@ -7,9 +7,9 @@
 //  ReaderPanelTransitionState / ReaderCapabilities，顶栏、底栏与面板随纸墨、经典皮肤统一切换。
 //  菜单显示时不盖拦截层：轻点与滑动直接落到内容引擎，滑动会先收起菜单再照常翻页 / 滚动。
 //  漫画独有功能全部保留：
-//  - 翻页方式（滚动／普通／日漫 × 有无间隔）的「翻页」底栏入口
+//  - 翻页方式（滚动／平移／卡片）与反转方向开关的「翻页」底栏入口
 //  - 右下角进度浮标：章节标题 + 页进度（+ 全书百分比）
-//  - 漫画阅读设置：侧滑返回方式、进度信息、滚动模式
+//  - 漫画阅读设置：侧滑返回方式、进度信息、漫画背景、滚动
 //  - 「更多」：加入书架、缓存本章供离线阅读、重试失败项、取消当前下载
 //  缓存入口收容在「更多」面板；换源由调用方经 onRequestSourceSwitch 接入。
 //
@@ -225,6 +225,11 @@ import UIKit
 
     // MARK: - 内容引擎
 
+    /// 反转方向开关仅对平移与卡片生效。
+    private var reversesPageTurnDirection: Bool {
+        settings.pageTurn.supportsDirectionReversal && settings.reversePageTurnDirection
+    }
+
     @ViewBuilder
     private var engineView: some View {
         if settings.pageTurn.isScroll {
@@ -241,13 +246,14 @@ import UIKit
             ComicPageBridgeView(
                 session: viewModel,
                 isChromeVisible: $isChromeVisible,
-                isRightToLeft: settings.pageTurn.isRightToLeft,
-                hasPageGap: settings.pageTurn.hasPageGap,
+                isRightToLeft: reversesPageTurnDirection,
+                isCardMode: settings.pageTurn.isCard,
+                comicBackground: settings.comicBackground,
                 onTapCenter: toggleChrome,
                 onSwipeWhileChromeVisible: hideChrome
             )
-            // 朝向/间隔属于引擎装配参数，切换后重建引擎才能生效。
-            .id("comic-page-engine-\(settings.pageTurn.rawValue)")
+            // 翻页方式与反转方向属于引擎装配参数，切换后重建引擎才能生效。
+            .id("comic-page-engine-\(settings.pageTurn.rawValue)-\(reversesPageTurnDirection)")
         }
     }
 
@@ -463,9 +469,9 @@ import UIKit
     private func idealContentHeight(for panel: ComicPanel) -> CGFloat {
         switch panel {
         case .pageTurn:
-            return CGFloat(ComicPageTurnMode.allCases.count) * 46 + 16
+            return CGFloat(ComicPageTurnMode.allCases.count) * 46 + 16 + 46
         case .settings:
-            return 528
+            return 620
         case .more:
             var rows = 1 // 缓存本章供离线阅读
             if onAddToBookshelf != nil, !isInBookshelf { rows += 1 }
@@ -486,10 +492,32 @@ import UIKit
                 }
                 pageTurnOptionRow(mode)
             }
+            ReaderSettingsDivider()
+            reversePageTurnRow
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
+    }
+
+    /// 反转方向作用于平移与卡片；上下滚动时保留原值但禁用开关。
+    private var reversePageTurnRow: some View {
+        let isEnabled = settings.pageTurn.supportsDirectionReversal
+        return HStack(spacing: 12) {
+            Text("反转翻页方向")
+                .appChromeFont(size: 15, weight: .medium)
+                .foregroundStyle(ReadingChromeStyle.onChrome(isEnabled ? 0.9 : 0.48))
+            Spacer(minLength: 8)
+            Toggle("反转翻页方向", isOn: $settings.reversePageTurnDirection)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(ReaderSettingsStyle.accent)
+                .disabled(!isEnabled)
+                .accessibilityIdentifier("comic.pageTurn.reverseDirection")
+        }
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 10)
+        .frame(minHeight: 46)
     }
 
     private func pageTurnOptionRow(_ mode: ComicPageTurnMode) -> some View {

@@ -917,6 +917,7 @@ private struct ComicReaderSettingsPage: View {
     @AppStorage(ComicReaderSettings.Key.fastScroll) private var fastScroll = false
     @AppStorage(ComicReaderSettings.Key.showDividers) private var showDivider = false
     @AppStorage(ComicReaderSettings.Key.showScrollIndicator) private var showScrollIndicator = false
+    @AppStorage(ComicReaderSettings.Key.comicBackground) private var comicBackground = ComicBackgroundColor.system
 
     var body: some View {
         Form {
@@ -936,7 +937,13 @@ private struct ComicReaderSettingsPage: View {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showFullProgress), isOn: $showBookProgress)
             }
 
-            Section("滚动模式") {
+            Section(ComicReaderSettings.title(for: ComicReaderSettings.Key.comicBackground)) {
+                ComicBackgroundOptionsPicker(selection: $comicBackground)
+                Text(ComicReaderSettings.comicBackgroundDescription)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section("滚动") {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.fastScroll), isOn: $fastScroll)
                 Text("开启后，松手滑行距离更长，适合快速浏览长条漫画。")
                     .font(.footnote).foregroundStyle(.secondary)

@@ -417,6 +417,9 @@ enum ConfigTransferCatalog {
 
     private static let comicSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch(ComicReaderSettings.Key.pageTurn, .string, "漫画翻页方式", .comic),
+        ConfigTransferSwitch(ComicReaderSettings.Key.reversePageTurnDirection, .bool, "漫画反转翻页方向", .comic),
+        ConfigTransferSwitch(ComicReaderSettings.Key.comicBackground, .string, "漫画背景", .comic,
+                             validator: stringIn(Set(ComicBackgroundColor.allCases.map(\.rawValue)))),
         ConfigTransferSwitch(ComicReaderSettings.Key.prefetchingEnabled, .bool, "漫画预加载", .comic),
         ConfigTransferSwitch(ComicReaderSettings.Key.chapterFontSize, .double, "漫画章节名字号", .comic,
                              validator: doubleIn(Bounds.fontSize)),

@@ -13,7 +13,9 @@
 //  - cr_showS：显示分割线（default false）
 //  - cr_showSI：显示滚动条（default false）
 //  - comic_prefetchingEnabled：预加载开关（参考二进制内键，无 plist 条目，默认开）
-//  - cr_pageType：翻页方式（滚动/普通/日漫 × 间隔），default 滚动
+//  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
+//  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
+//  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/黑色），default 跟随系统
 //
 
 import Combine
@@ -32,6 +34,8 @@ import SwiftUI
         static let showScrollIndicator = "cr_showSI"
         static let prefetchingEnabled = "comic_prefetchingEnabled"
         static let pageTurn = "cr_pageType"
+        static let reversePageTurnDirection = "comic.pageTurn.reverseDirection"
+        static let comicBackground = "comic.background"
     }
 
     nonisolated static let titles: [String: String] = [
@@ -42,7 +46,10 @@ import SwiftUI
         Key.showDividers: "显示分割线",
         Key.showScrollIndicator: "显示滚动条",
         Key.prefetchingEnabled: "预加载",
+        Key.comicBackground: "漫画背景",
     ]
+
+    nonisolated static let comicBackgroundDescription = "图片以外的上下留白；平移、卡片翻页与圆角裁切使用同一颜色。"
 
     /// 设置项标题：漫画阅读设置面板与「我的 → 漫画阅读」设置页共用同一份文案。
     nonisolated static func title(for key: String) -> String {
@@ -67,6 +74,16 @@ import SwiftUI
     /// 翻页方式（参考漫画阅读页底栏「翻页」菜单）。
     @Published var pageTurn: ComicPageTurnMode { didSet { defaults.set(pageTurn.rawValue, forKey: Key.pageTurn) } }
 
+    /// 反转翻页方向：对平移与卡片生效，开启后下一页从左侧进入。
+    @Published var reversePageTurnDirection: Bool {
+        didSet { defaults.set(reversePageTurnDirection, forKey: Key.reversePageTurnDirection) }
+    }
+
+    /// 漫画背景：图片以外的上下留白颜色，平移与卡片共用。
+    @Published var comicBackground: ComicBackgroundColor {
+        didSet { defaults.set(comicBackground.rawValue, forKey: Key.comicBackground) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         func bool(_ key: String, fallback: Bool) -> Bool {
@@ -85,13 +102,47 @@ import SwiftUI
         self.showDividers = bool(Key.showDividers, fallback: false)
         self.showScrollIndicator = bool(Key.showScrollIndicator, fallback: false)
         self.prefetchingEnabled = bool(Key.prefetchingEnabled, fallback: true)
-        self.pageTurn = ComicPageTurnMode(rawValue: defaults.string(forKey: Key.pageTurn) ?? "") ?? .scroll
+        let storedPageTurn = defaults.string(forKey: Key.pageTurn)
+        let storedReverse = defaults.object(forKey: Key.reversePageTurnDirection) as? Bool
+        let pageTurnPreference = ComicPageTurnPreference(storedMode: storedPageTurn, storedReversed: storedReverse)
+        // 旧版普通、日漫及有间隔值读入后仅在实际变化时规范化落盘。
+        if let storedPageTurn, storedPageTurn != pageTurnPreference.mode.rawValue {
+            defaults.set(pageTurnPreference.mode.rawValue, forKey: Key.pageTurn)
+        }
+        if storedReverse != pageTurnPreference.reversesDirection,
+           storedReverse != nil || pageTurnPreference.reversesDirection {
+            defaults.set(pageTurnPreference.reversesDirection, forKey: Key.reversePageTurnDirection)
+        }
+        let storedBackground = defaults.string(forKey: Key.comicBackground)
+        let comicBackground = ComicBackgroundColor.fromStoredValue(storedBackground)
+        if let storedBackground, storedBackground != comicBackground.rawValue {
+            defaults.set(comicBackground.rawValue, forKey: Key.comicBackground)
+        }
+        self.pageTurn = pageTurnPreference.mode
+        self.reversePageTurnDirection = pageTurnPreference.reversesDirection
+        self.comicBackground = comicBackground
     }
 }
 
 // MARK: - 设置面板
 
-/// 漫画阅读设置面板（选项与原设置页一致）：侧滑返回方式、进度信息、滚动模式。
+/// 漫画背景四选一，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
+struct ComicBackgroundOptionsPicker: View {
+    @Binding var selection: ComicBackgroundColor
+
+    var body: some View {
+        Picker("漫画背景颜色", selection: $selection) {
+            ForEach(ComicBackgroundColor.allCases) { option in
+                Text(option.title).tag(option)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("comic.background.picker")
+    }
+}
+
+/// 漫画阅读设置面板（选项与「我的 → 漫画阅读」设置页一致）：侧滑返回、进度信息、漫画背景、滚动。
 @MainActor struct ComicReaderSettingsPanel: View {
     @ObservedObject var settings: ComicReaderSettings
     @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
@@ -136,7 +187,20 @@ import SwiftUI
 
             ReaderSettingsDivider()
 
-            sectionHeader("滚动模式")
+            sectionHeader(ComicReaderSettings.title(for: ComicReaderSettings.Key.comicBackground))
+            ComicBackgroundOptionsPicker(selection: $settings.comicBackground)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 6)
+            Text(ComicReaderSettings.comicBackgroundDescription)
+                .appChromeFont(size: 12)
+                .foregroundStyle(secondaryText)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.bottom, 4)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ReaderSettingsDivider()
+
+            sectionHeader("滚动")
             toggleRow(ComicReaderSettings.Key.fastScroll, isOn: $settings.fastScroll)
             Text("开启后，松手滑行距离更长，适合快速浏览长条漫画。")
                 .appChromeFont(size: 12)

@@ -2,31 +2,28 @@
 //  ComicPageTurnMode.swift
 //  mtsk
 //
-//  翻页方式。对齐参考 App 漫画阅读页「翻页」菜单（持久化键 `cr_pageType`）：
-//  滚动模式（上下）／普通模式（左右无间隔）／普通模式（左右有间隔）／
-//  日漫模式（右左无间隔）／日漫模式（右左有间隔）。
+//  翻页方式：滚动／平移／卡片（持久化键 `cr_pageType`）。
+//  平移与卡片的左右方向由独立开关「反转翻页方向」控制；
+//  卡片复用横向分页手势：上层页跟随手指，底页以 30% 位移跟随，
+//  从底页阴影恢复亮度；回翻时底页随覆盖逐渐变暗。
 //
 
-import CoreGraphics
 import Foundation
 
-/// 阅读偏好层：朝向与页间隔只影响渲染。
+/// 阅读偏好层：翻页方式与方向只影响渲染。
 /// 落盘进度仍只用 `ComicReadingMode`（`comic_reading_progress.mode`），
 /// 不把朝向写进进度模型，避免旧进度无法解析。
 enum ComicPageTurnMode: String, CaseIterable, Sendable {
     case scroll
-    case ltrNoGap
-    case ltrGap
-    case rtlNoGap
-    case rtlGap
+    /// 普通整页平移；原始值沿用 `ltrNoGap`，保持已有偏好与旧备份可读。
+    case paged = "ltrNoGap"
+    case card
 
     var title: String {
         switch self {
-        case .scroll: return "滚动模式（上下）"
-        case .ltrNoGap: return "普通模式（左右无间隔）"
-        case .ltrGap: return "普通模式（左右有间隔）"
-        case .rtlNoGap: return "日漫模式（右左无间隔）"
-        case .rtlGap: return "日漫模式（右左有间隔）"
+        case .scroll: return "滚动"
+        case .paged: return "平移"
+        case .card: return "卡片"
         }
     }
 
@@ -37,16 +34,32 @@ enum ComicPageTurnMode: String, CaseIterable, Sendable {
 
     var isScroll: Bool { self == .scroll }
 
-    /// 日漫模式：从右往左翻（菜单里的「右左」）。
-    var isRightToLeft: Bool {
-        self == .rtlNoGap || self == .rtlGap
-    }
+    /// 卡片翻页：层叠位移、连续圆角和底页阴影。
+    var isCard: Bool { self == .card }
 
-    /// 相邻页之间留间隔（菜单里的「有间隔」）。
-    var hasPageGap: Bool {
-        self == .ltrGap || self == .rtlGap
-    }
+    /// 上下滚动的滚动方向没有“下一页从哪侧进入”的语义，不响应反转开关。
+    var supportsDirectionReversal: Bool { self != .scroll }
+}
 
-    /// 单页模式下相邻页之间的间隔宽度（参考菜单的「有间隔」）。
-    static let pageGap: CGFloat = 12
+/// 已保存的翻页偏好：旧版普通、日漫及有间隔值归一为合并后的模式与方向。
+struct ComicPageTurnPreference: Equatable, Sendable {
+    let mode: ComicPageTurnMode
+    let reversesDirection: Bool
+
+    init(storedMode rawValue: String?, storedReversed: Bool?) {
+        switch rawValue {
+        case "ltrNoGap", "ltrGap":
+            mode = .paged
+            reversesDirection = storedReversed ?? false
+        case "rtlNoGap", "rtlGap":
+            mode = .paged
+            reversesDirection = true
+        case "card":
+            mode = .card
+            reversesDirection = storedReversed ?? false
+        default:
+            mode = .scroll
+            reversesDirection = storedReversed ?? false
+        }
+    }
 }
