@@ -278,9 +278,10 @@ final class ComicCardPageTurnTests: XCTestCase {
         for item in legacyCases {
             defaults.set(ComicPageTurnMode.paged.rawValue, forKey: pageKey)
             defaults.set(!item.expectedReversed, forKey: reverseKey)
-            let package = ConfigTransferPackage(entries: [
-                ConfigTransferEntry(switchKey: pageKey, value: .string(item.raw))
-            ])
+            let package = ConfigTransferPackage(
+                entries: [ConfigTransferEntry(switchKey: pageKey, value: .string(item.raw))],
+                version: ConfigTransferPackage.legacyComicPageTurnSemanticsVersion
+            )
             let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "legacy.mtskconfig")
             XCTAssertEqual(
                 Set(preview.changes.map(\.key)),
@@ -296,6 +297,65 @@ final class ComicCardPageTurnTests: XCTestCase {
             ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: defaults)
             XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, !item.expectedReversed, item.raw)
         }
+    }
+
+    @MainActor
+    func testConfigTransferNewPartialExportsDoNotRewriteDirection() throws {
+        let (source, sourceCleanup) = makeIsolatedDefaults()
+        defer { sourceCleanup() }
+        let (target, targetCleanup) = makeIsolatedDefaults()
+        defer { targetCleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        let cases: [(mode: ComicPageTurnMode, targetMode: ComicPageTurnMode)] = [
+            (.card, .paged), (.paged, .card)
+        ]
+        for item in cases {
+            // 新版设备：仅导出翻页方式，不勾选方向键（即使本机存在方向偏好也不进包）。
+            source.set(item.mode.rawValue, forKey: pageKey)
+            source.set(true, forKey: reverseKey)
+            let package = try ConfigTransferService.makePackage(from: source, limitedTo: [pageKey])
+            XCTAssertEqual(package.version, ConfigTransferPackage.currentVersion)
+            XCTAssertGreaterThan(package.version, ConfigTransferPackage.legacyComicPageTurnSemanticsVersion)
+            XCTAssertEqual(package.entries.map(\.key), [pageKey])
+
+            target.set(item.targetMode.rawValue, forKey: pageKey)
+            target.set(true, forKey: reverseKey)
+            let preview = try ConfigTransferService.preview(package, against: target, fileName: "partial.mtskconfig")
+            XCTAssertEqual(Set(preview.changes.map(\.key)), [pageKey], item.mode.rawValue)
+            XCTAssertFalse(preview.differences.contains { $0.key == reverseKey }, item.mode.rawValue)
+
+            let result = try ConfigTransferService.apply(package, to: target, selectedKeys: [pageKey])
+            XCTAssertEqual(target.string(forKey: pageKey), item.mode.rawValue)
+            XCTAssertEqual(target.object(forKey: reverseKey) as? Bool, true, item.mode.rawValue)
+            XCTAssertEqual(result.writtenCount, 1, item.mode.rawValue)
+            XCTAssertEqual(Set(result.undoSnapshot.keys), [pageKey], item.mode.rawValue)
+
+            ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: target)
+            XCTAssertEqual(target.string(forKey: pageKey), item.targetMode.rawValue, item.mode.rawValue)
+            XCTAssertEqual(target.object(forKey: reverseKey) as? Bool, true, item.mode.rawValue)
+        }
+    }
+
+    @MainActor
+    func testConfigTransferVersionOneCardDoesNotUseLegacyDirectionDerivation() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        defaults.set(ComicPageTurnMode.paged.rawValue, forKey: pageKey)
+        defaults.set(true, forKey: reverseKey)
+        let package = ConfigTransferPackage(
+            entries: [ConfigTransferEntry(switchKey: pageKey, value: .string(ComicPageTurnMode.card.rawValue))],
+            version: ConfigTransferPackage.legacyComicPageTurnSemanticsVersion
+        )
+        let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "legacy-card.mtskconfig")
+        XCTAssertEqual(Set(preview.changes.map(\.key)), [pageKey])
+        XCTAssertFalse(preview.differences.contains { $0.key == reverseKey })
+        let result = try ConfigTransferService.apply(package, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.card.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, true)
+        XCTAssertEqual(Set(result.undoSnapshot.keys), [pageKey])
     }
 
     @MainActor

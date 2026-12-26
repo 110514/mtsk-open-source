@@ -95,7 +95,12 @@ struct ConfigTransferEntry: Codable, Hashable, Sendable {
 /// 配置文件本体。
 struct ConfigTransferPackage: Codable, Hashable, Sendable {
     /// 当前格式版本。新增键时不必升版本；**改变语义**时才升。
-    static let currentVersion = 1
+    /// - v1：历史格式；漫画 `cr_pageType` 的四种旧值同时表达方向与间隔，没有独立方向键。
+    /// - v2：漫画翻页方式与 `comic.pageTurn.reverseDirection` 为独立显式键；
+    ///   部分导出仅含翻页方式时，导入不再推导或改写未导出的方向键。
+    static let currentVersion = 2
+    /// 仍使用旧 `cr_pageType` 联动方向语义的最后配置格式版本。
+    static let legacyComicPageTurnSemanticsVersion = 1
     /// 单个文件的大小上限。开关清单撑死几十 KB，1 MB 是宽松上限。
     static let maximumBytes = 1 * 1_024 * 1_024
     /// 文件扩展名与 UTI。
@@ -501,16 +506,20 @@ enum ConfigTransferService {
         return (accepted, ignored.sorted())
     }
 
-    /// 漫画翻页方式与反转方向联合恢复：旧版配置只有 `cr_pageType` 的四种旧模式，没有方向键。
-    /// 含翻页方式时由 `ComicPageTurnPreference` 同时推导规范模式与方向；缺少方向键时补入推导出的方向项，
-    /// 让预览、实际写入与撤销快照看到同一组落盘变化；仅含其它开关时原样返回，不改动模式或方向。
+    /// 漫画翻页方式与反转方向联合恢复：只有 v1 旧版配置把方向编码在 `cr_pageType` 的四种旧值中。
+    /// v1 且含旧值时由 `ComicPageTurnPreference` 同时推导规范模式与方向；缺少方向键时补入推导出的方向项，
+    /// 让预览、实际写入与撤销快照看到同一组落盘变化。v2 起两个键相互独立：部分导出只写实际包含的键，
+    /// 不推导、不改写未导出的另一半；仅含其它开关或 `card` 等新版独有值时同样原样返回。
     private static func resolvingComicPageTurnRestore(
-        _ entries: [(item: ConfigTransferSwitch, value: ConfigTransferValue)]
+        _ entries: [(item: ConfigTransferSwitch, value: ConfigTransferValue)],
+        packageVersion: Int
     ) -> [(item: ConfigTransferSwitch, value: ConfigTransferValue)] {
+        guard packageVersion <= ConfigTransferPackage.legacyComicPageTurnSemanticsVersion else { return entries }
         let pageKey = ComicReaderSettings.Key.pageTurn
         let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
         guard let pageIndex = entries.firstIndex(where: { $0.item.key == pageKey }),
-              case .string(let storedMode) = entries[pageIndex].value else { return entries }
+              case .string(let storedMode) = entries[pageIndex].value,
+              ComicPageTurnPreference.legacyStoredValues.contains(storedMode) else { return entries }
         let reverseIndex = entries.firstIndex(where: { $0.item.key == reverseKey })
         let explicitReversed: Bool?
         if let reverseIndex, case .bool(let value) = entries[reverseIndex].value {
@@ -537,7 +546,7 @@ enum ConfigTransferService {
         fileName: String
     ) throws -> ConfigTransferPreview {
         let (validatedEntries, ignored) = try validate(package)
-        let entries = resolvingComicPageTurnRestore(validatedEntries)
+        let entries = resolvingComicPageTurnRestore(validatedEntries, packageVersion: package.version)
         let differences = entries.map { entry -> ConfigTransferDifference in
             let local = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
             let change: ConfigTransferDifference.Change
@@ -583,10 +592,10 @@ enum ConfigTransferService {
         let sourceHadReverseDirection = validatedEntries.contains {
             $0.item.key == ComicReaderSettings.Key.reversePageTurnDirection
         }
-        let entries = resolvingComicPageTurnRestore(validatedEntries)
+        let entries = resolvingComicPageTurnRestore(validatedEntries, packageVersion: package.version)
         var targets = selectedKeys.map { keys in entries.filter { keys.contains($0.item.key) } } ?? entries
-        // 旧包的方向由翻页方式本身决定、没有独立方向项：只要导入选择了翻页方式，
-        // 就必须同时写入推导方向；只勾选其它设置项时不追加方向项。
+        // v1 旧包的方向由翻页方式本身决定、没有独立方向项：只要导入选择了翻页方式，
+        // 就必须同时写入推导方向；只勾选其它设置项时不追加方向项。v2 新包没有追加的方向项。
         if !sourceHadReverseDirection,
            targets.contains(where: { $0.item.key == ComicReaderSettings.Key.pageTurn }),
            !targets.contains(where: { $0.item.key == ComicReaderSettings.Key.reversePageTurnDirection }),

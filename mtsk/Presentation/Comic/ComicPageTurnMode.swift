@@ -43,6 +43,9 @@ enum ComicPageTurnMode: String, CaseIterable, Sendable {
 
 /// 已保存的翻页偏好：旧版普通、日漫及有间隔值归一为合并后的模式与方向。
 struct ComicPageTurnPreference: Equatable, Sendable {
+    /// 旧版 `cr_pageType` 的四种取值：同时表达方向与有无间隔，恢复旧备份 / v1 配置时需要联动推导方向。
+    static let legacyStoredValues: Set<String> = ["ltrNoGap", "ltrGap", "rtlNoGap", "rtlGap"]
+
     let mode: ComicPageTurnMode
     let reversesDirection: Bool
 
