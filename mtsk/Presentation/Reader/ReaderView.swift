@@ -1059,6 +1059,7 @@ private struct ReaderScreen: View {
                 return
             }
             isReaderVisible = false
+            viewModel.invalidateActualReadingSession()
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             exportTask?.cancel()
@@ -1234,6 +1235,7 @@ private struct ReaderScreen: View {
             syncBookmarkState()
             viewModel.startAutoSave(intervalSeconds: 30)
             isReaderVisible = true
+            viewModel.activateActualReadingSessionIfNeeded()
             syncOnlineReadingSession()
             if readAloudTrackedBookID == nil { readAloudTrackedBookID = viewModel.bookID }
             Task {
@@ -4521,10 +4523,12 @@ private struct ReaderScreen: View {
         case .suppress:
             break
         case .deferWhileScrolling(let confirmed):
+            viewModel.confirmActualReadingIfVisible(bookID: selection.bookID, sourceID: selection.sourceID)
             currentVisiblePageText = confirmed.location.pageText
             currentPageLocation = confirmed.location
             currentPageLocationChapterID = confirmed.chapterID
         case .commit(let confirmed):
+            viewModel.confirmActualReadingIfVisible(bookID: selection.bookID, sourceID: selection.sourceID)
             currentVisiblePageText = confirmed.location.pageText
             currentPageLocation = confirmed.location
             currentPageLocationChapterID = confirmed.chapterID

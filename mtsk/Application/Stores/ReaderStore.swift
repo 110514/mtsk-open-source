@@ -448,6 +448,7 @@ final class ReaderStore: ObservableObject {
     private var automaticChapterWorkPaused = false
     private var saveTimerTask: Task<Void, Never>?
     private var debouncedProgressSaveTask: Task<Void, Never>?
+    private var actualReadingGate = ActualReadingSessionGate()
     private var lastSavedOffset: Double = 0
     private var lastProgressUpdate: ReaderProgressUpdate?
     private var lastFailedRecord: FailedOperationRecord?
@@ -572,6 +573,7 @@ final class ReaderStore: ObservableObject {
     }
 
     deinit {
+        actualReadingGate.invalidate()
         prefetchTask?.cancel()
         catalogSyncTask?.cancel()
         saveTimerTask?.cancel()
@@ -625,6 +627,28 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    func activateActualReadingSessionIfNeeded() {
+        guard !actualReadingGate.isActive else { return }
+        actualReadingGate.reset(active: true)
+    }
+
+    func invalidateActualReadingSession() {
+        actualReadingGate.invalidate()
+    }
+
+    func confirmActualReadingIfVisible(bookID: String, sourceID: String, eventTime: Date = Date()) {
+        guard !bookID.isEmpty, bookID == self.bookID,
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: sourceID,
+            mediaKind: "text",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
+    }
+
     private func applyContent(_ output: ChapterContentModel?) {
         contentRevision = Self.makeContentRevision(for: output, chapterID: currentChapter.id)
         content = output
@@ -633,12 +657,6 @@ final class ReaderStore: ObservableObject {
             pageWindowCenterChapterIndex = chapterIndex
             storePageWindowSlot(output, for: currentChapter)
             trimChapterSlots(around: currentChapter)
-            LastActualReadingStore.shared.record(
-                bookID: bookID,
-                sourceID: currentChapter.sourceID,
-                mediaKind: "text",
-                isLocal: false
-            )
         } else {
             currentChapterSlot = nil
         }
@@ -1611,13 +1629,16 @@ final class ReaderStore: ObservableObject {
                 isInBookshelf: belongsToShelf,
                 updatedAt: snapshot.updatedAt
             )
-            LastActualReadingStore.shared.record(
-                bookID: snapshot.bookID,
-                sourceID: snapshot.locator.sourceID,
-                mediaKind: "text",
-                isLocal: false,
-                lastReadAt: snapshot.updatedAt
-            )
+            if actualReadingGate.canRecordProgressSave(source: .actualReading), bookID == snapshot.bookID {
+                LastActualReadingStore.shared.record(
+                    bookID: snapshot.bookID,
+                    sourceID: snapshot.locator.sourceID,
+                    mediaKind: "text",
+                    isLocal: false,
+                    lastReadAt: snapshot.updatedAt,
+                    source: .actualReading
+                )
+            }
             if bookID == snapshot.bookID { isPersistedBookshelfEntry = belongsToShelf }
             if let chapter = checkpointChapter, let context = checkpointContext {
                 checkpointChapterID = chapter.id
@@ -2354,6 +2375,7 @@ final class ReaderStore: ObservableObject {
         }
 
         bookID = newBookID
+        actualReadingGate.reset()
         bookExtraRevision = UUID()
         bookExtra = commitResult.targetExtra
         // 切换书籍后旧书的失败记录失效：登录后不得恢复到新书上。
@@ -2460,6 +2482,7 @@ final class ReaderStore: ObservableObject {
               sourceSwitchOperationID == operationID, isCurrentChapterLoad(generation) else { return false }
 
         bookID = conflict.targetBookID
+        actualReadingGate.reset()
         bookExtraRevision = UUID()
         bookExtra = targetExtra
         // 同上：旧书失败记录不得带入新书。

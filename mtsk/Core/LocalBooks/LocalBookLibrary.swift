@@ -229,7 +229,16 @@ actor LocalBookLibraryWorker {
         if let localDate = books.first(where: { $0.id == id })?.lastReadAt, localDate > (savedAt ?? .distantPast) {
             return books
         }
-        return try updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+        return try updateProgress(
+            id: id,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            eventTime: savedAt ?? Date(),
+            readingUpdateSource: .actualReading
+        ).books
     }
 
     struct RestoreBatch: Sendable {
@@ -309,37 +318,60 @@ actor LocalBookLibraryWorker {
         }
     }
 
+    struct ProgressUpdateResult: Sendable {
+        let books: [LocalBook]
+        let didPersist: Bool
+    }
+
     /// Check the exact snapshot and commit on this actor without an intervening suspension.
     func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
-                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) throws -> [LocalBook] {
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) throws -> ProgressUpdateResult {
         let current = try load().first(where: { $0.id == expected.id })
         return try permit.withActive {
             guard let current, current == expected, current.pendingArchiveRestore != true else { throw LANReadingError.conflict }
             try Task.checkCancellation()
             return try updateProgress(id: current.id, chapter: chapter, progression: progression,
-                                      resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+                                      resourcePath: resourcePath, textOffset: textOffset,
+                                      comicPageOffset: comicPageOffset, eventTime: eventTime,
+                                      readingUpdateSource: readingUpdateSource)
         }
     }
 
-    func updateProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double? = nil) throws -> [LocalBook] {
+    func updateProgress(
+        id: String,
+        chapter: Int,
+        progression: Double,
+        resourcePath: String?,
+        textOffset: Int?,
+        comicPageOffset: Double? = nil,
+        eventTime: Date = Date(),
+        readingUpdateSource: LastActualReadingUpdateSource = .actualReading
+    ) throws -> ProgressUpdateResult {
         var books = try load()
-        if let i = books.firstIndex(where: { $0.id == id }) {
-            let stored = StoredProgress(
-                chapterIndex: max(0, chapter),
-                progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
-                lastReadAt: max(Date(), (books[i].lastReadAt ?? .distantPast).addingTimeInterval(0.001)),
-                lastResourcePath: resourcePath,
-                textOffset: textOffset.map { max(0, $0) },
-                comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
-            )
-            var pending = pendingProgress
-            pending[id] = stored
-            try progressWriter(JSONEncoder().encode(pending), progressIndex)
-            pendingProgress = pending
-            books = Self.applying([id: stored], to: books)
-            cachedBooks = books
+        guard readingUpdateSource == .actualReading,
+              let i = books.firstIndex(where: { $0.id == id }) else {
+            return ProgressUpdateResult(books: books, didPersist: false)
         }
-        return books
+        if let existingLastReadAt = books[i].lastReadAt, eventTime < existingLastReadAt {
+            return ProgressUpdateResult(books: books, didPersist: false)
+        }
+        let stored = StoredProgress(
+            chapterIndex: max(0, chapter),
+            progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
+            lastReadAt: eventTime,
+            lastResourcePath: resourcePath,
+            textOffset: textOffset.map { max(0, $0) },
+            comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+        )
+        var pending = pendingProgress
+        pending[id] = stored
+        try progressWriter(JSONEncoder().encode(pending), progressIndex)
+        pendingProgress = pending
+        books = Self.applying([id: stored], to: books)
+        cachedBooks = books
+        return ProgressUpdateResult(books: books, didPersist: true)
     }
 
     func updateIntroduction(id: String, text: String) throws -> [LocalBook] {
@@ -766,12 +798,32 @@ final class LocalBookLibrary: ObservableObject {
     func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
 
     func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
-                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) async throws -> LocalBook {
-        let updated = try await worker.saveSharedProgress(expected: expected, chapter: chapter, progression: progression,
-            resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, permit: permit)
-        guard let saved = updated.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
-        LastActualReadingStore.shared.record(bookID: saved.id, sourceID: "", mediaKind: comicPageOffset != nil ? "comic" : "text", isLocal: true)
-        books = updated
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async throws -> LocalBook {
+        let result = try await worker.saveSharedProgress(
+            expected: expected,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            permit: permit,
+            eventTime: eventTime,
+            readingUpdateSource: readingUpdateSource
+        )
+        guard let saved = result.books.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
+        if result.didPersist {
+            LastActualReadingStore.shared.record(
+                bookID: saved.id,
+                sourceID: "",
+                mediaKind: comicPageOffset != nil ? "comic" : "text",
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
+            )
+            books = result.books
+        }
         return saved
     }
     func exportBackup(to directory: URL, premiumGate: PremiumGate? = nil) async throws -> URL {
@@ -908,18 +960,35 @@ final class LocalBookLibrary: ObservableObject {
         publishRestoredBatch(try await worker.applyRestoredProgressBatch(records))
     }
 
-    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false) async {
+    @discardableResult
+    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false, eventTime: Date = Date(), readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async -> Bool {
         do {
-            let updated = try await worker.updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+            let result = try await worker.updateProgress(
+                id: id,
+                chapter: chapter,
+                progression: progression,
+                resourcePath: resourcePath,
+                textOffset: textOffset,
+                comicPageOffset: comicPageOffset,
+                eventTime: eventTime,
+                readingUpdateSource: readingUpdateSource
+            )
+            guard result.didPersist else { return false }
             LastActualReadingStore.shared.record(
                 bookID: id,
                 sourceID: "",
                 mediaKind: comicPageOffset != nil ? "comic" : "text",
-                isLocal: true
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
             )
-            if refreshShelf { books = updated } else { onReadingChange?() }
+            if refreshShelf { books = result.books } else { onReadingChange?() }
+            return true
         }
-        catch { errorMessage = "阅读进度保存失败：\(error.localizedDescription)" }
+        catch {
+            errorMessage = "阅读进度保存失败：\(error.localizedDescription)"
+            return false
+        }
     }
     func updateIntroduction(id: String, text: String) async throws {
         books = try await worker.updateIntroduction(id: id, text: text)

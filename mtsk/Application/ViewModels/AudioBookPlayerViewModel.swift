@@ -125,6 +125,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playbackClaim = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
     private nonisolated(unsafe) var ownershipObserver: NSObjectProtocol?
     private var playbackState = AudioBookPlaybackStateMachine()
+    private var actualReadingGate = ActualReadingSessionGate()
     private var hasLeftPlayer: Bool { playbackState.hasLeftPlayer }
     private var isStarting = false
     private var hasReadResumeProgress = false
@@ -232,6 +233,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     /// 结束播放会话并交还锁屏按键与音频会话。
     func leave() {
+        actualReadingGate.invalidate()
         playbackState.leave()
         artworkTask?.cancel()
         artworkTask = nil
@@ -770,27 +772,55 @@ final class AudioBookPlayerViewModel: ObservableObject {
         !currentChapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func captureProgressLocator(at eventTime: Date = Date()) -> ReaderLocator? {
+        guard hasPlayableChapter else { return nil }
+        let chapter = currentChapter
+        return ReaderLocator.legacy(
+            bookID: bookID,
+            sourceID: chapter.sourceID,
+            chapterID: chapter.id,
+            chapterURL: chapter.url,
+            chapterTitle: chapter.title,
+            chapterIndex: chapter.index,
+            offset: currentTime,
+            updatedAt: eventTime
+        )
+    }
+
+    func captureExitProgressLocator(at eventTime: Date = Date()) -> ReaderLocator? {
+        guard actualReadingGate.invalidateCapturingProgressSaveSource() == .actualReading else { return nil }
+        return captureProgressLocator(at: eventTime)
+    }
+
     func saveProgress(
         notifyBookshelf: Bool = false,
-        readingUpdateSource: LastActualReadingUpdateSource = .actualReading
+        readingUpdateSource: LastActualReadingUpdateSource = .actualReading,
+        exitLocator: ReaderLocator? = nil
     ) async {
-        guard hasPlayableChapter else { return }
-        // 开书后马上退出时，目录/进度仍可能在读取，不能用初始的零秒覆盖旧记录。
-        if progressRepository != nil, !hasReadResumeProgress || (isStarting && player == nil) { return }
+        let locator: ReaderLocator
+        if let exitLocator {
+            locator = exitLocator
+        } else {
+            guard hasPlayableChapter,
+                  !hasLeftPlayer,
+                  actualReadingGate.canRecordProgressSave(source: readingUpdateSource) else { return }
+            // 开书后马上退出时，目录/进度仍可能在读取，不能用初始的零秒覆盖旧记录。
+            if progressRepository != nil, !hasReadResumeProgress || (isStarting && player == nil) { return }
+            guard let captured = captureProgressLocator(at: Date()) else { return }
+            locator = captured
+        }
         let wasInBookshelf = isPersistedBookshelfEntry
         let belongsToShelf = wasInBookshelf || defaults.bool(forKey: "bs_autoAddOnRead")
-        // Capture the event before waiting for a queued database write.
-        let readingEventTime = Date()
-        let readingSourceID = currentChapter.sourceID
         do {
-            try await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)
-            if !hasLeftPlayer {
+            try await persistProgress(locator: locator, isInBookshelf: belongsToShelf, shouldCacheCover: false)
+            // 退场保存只落盘旧会话的最终播放位置，不再重新写入实际阅读记录抢占新会话。
+            if exitLocator == nil, !hasLeftPlayer, actualReadingGate.canRecordProgressSave(source: readingUpdateSource) {
                 LastActualReadingStore.shared.record(
                     bookID: bookID,
-                    sourceID: readingSourceID,
+                    sourceID: locator.sourceID,
                     mediaKind: "audio",
                     isLocal: false,
-                    lastReadAt: readingEventTime,
+                    lastReadAt: locator.updatedAt,
                     source: readingUpdateSource
                 )
             }
@@ -811,50 +841,38 @@ final class AudioBookPlayerViewModel: ObservableObject {
     /// 试看转入书架：用当前章节与播放位置写一次带书架标记的进度。
     func addToBookshelf() async throws {
         guard !isAddingToBookshelf, !isPersistedBookshelfEntry else { return }
-        guard hasPlayableChapter else {
+        guard let locator = captureProgressLocator() else {
             throw ReaderError.storageFailure("章节还在加载，请稍后再加入书架。")
         }
         isAddingToBookshelf = true
         defer { isAddingToBookshelf = false }
-        try await persistProgress(isInBookshelf: true, shouldCacheCover: true)
+        try await persistProgress(locator: locator, isInBookshelf: true, shouldCacheCover: true)
         isPersistedBookshelfEntry = true
         BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
     }
 
-    private func persistProgress(isInBookshelf: Bool, shouldCacheCover: Bool) async throws {
+    private func persistProgress(locator: ReaderLocator, isInBookshelf: Bool, shouldCacheCover: Bool) async throws {
         let previous = progressWriteTail
         let write = Task { @MainActor [weak self] in
             await previous?.value
-            try await self?.writeProgress(isInBookshelf: isInBookshelf, shouldCacheCover: shouldCacheCover)
+            try await self?.writeProgress(locator: locator, isInBookshelf: isInBookshelf, shouldCacheCover: shouldCacheCover)
         }
         progressWriteTail = Task { _ = try? await write.value }
         try await write.value
     }
 
-    private func writeProgress(isInBookshelf: Bool, shouldCacheCover: Bool) async throws {
-        let offset = currentTime
-        let chapter = currentChapter
-        let locator = ReaderLocator.legacy(
-            bookID: bookID,
-            sourceID: chapter.sourceID,
-            chapterID: chapter.id,
-            chapterURL: chapter.url,
-            chapterTitle: chapter.title,
-            chapterIndex: chapter.index,
-            offset: offset,
-            updatedAt: Date()
-        )
+    private func writeProgress(locator: ReaderLocator, isInBookshelf: Bool, shouldCacheCover: Bool) async throws {
         try await saveReadingProgressUseCase.execute(
             bookID: bookID,
             bookTitle: bookTitle,
             bookAuthor: bookAuthor,
             coverURL: bookCoverURL,
-            chapterURL: chapter.url,
-            chapterTitle: chapter.title,
-            offset: offset,
+            chapterURL: locator.chapterURL,
+            chapterTitle: locator.chapterTitle,
+            offset: locator.scrollOffset,
             locator: locator,
             isInBookshelf: isInBookshelf,
-            updatedAt: Date(),
+            updatedAt: locator.updatedAt,
             shouldCacheCover: shouldCacheCover
         )
     }
@@ -1095,11 +1113,25 @@ final class AudioBookPlayerViewModel: ObservableObject {
                     self.sustainBackgroundGapIfNeeded()
                 } else if status == .playing {
                     self.refreshAudiobookGapSustain()
+                    self.confirmActualAudioReadingIfPlaying()
                 }
             }
         }
 
         startPlayerPlaybackAutomatically()
+    }
+
+    func confirmActualAudioReadingIfPlaying(eventTime: Date = Date()) {
+        guard !hasLeftPlayer, hasPlayableChapter,
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: currentChapter.sourceID,
+            mediaKind: "audio",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
     }
 
     /// 缓冲完成、换章加载完成这类自动起播：页面已离开或刚给别的播放方让路时不起播。

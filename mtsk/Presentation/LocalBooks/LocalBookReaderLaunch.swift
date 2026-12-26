@@ -106,12 +106,6 @@ final class LocalBookReaderController: ObservableObject {
         in library: LocalBookLibrary,
         epubSpineLayout: EPUBPublicationParser.SpineLayout = .unknown
     ) {
-        LastActualReadingStore.shared.record(
-            bookID: book.id,
-            sourceID: "",
-            mediaKind: comicBookIDs.contains(book.id) ? "comic" : "text",
-            isLocal: true
-        )
         self.epubSpineLayout = epubSpineLayout
         let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
         let opensOriginal = book.format == .epub && (preference ?? epubSpineLayout.isEntirelyFixed)

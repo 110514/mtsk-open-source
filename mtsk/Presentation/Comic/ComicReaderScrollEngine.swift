@@ -183,6 +183,8 @@ final class ComicScrollImageCell: UITableViewCell {
 
     /// 当前绑定的稳定页身份；异步结果返回时核对，不一致直接丢弃。
     private(set) var boundPageID: String?
+    var hasDisplayedImage: Bool { pageImageView.image != nil && errorView.isHidden }
+    var onImageDisplayed: ((ComicScrollImageCell) -> Void)?
     private var boundPage: ComicPage?
     private var usesNativeRaster = false
     private var loadGeneration = UUID()
@@ -255,6 +257,7 @@ final class ComicScrollImageCell: UITableViewCell {
         usesNativeRaster = false
         loadGeneration = UUID()
         retryHandler = nil
+        onImageDisplayed = nil
         pageImageView.display(nil, renderAtNativeWidth: false)
         errorView.isHidden = true
         placeholderLabel.isHidden = false
@@ -348,6 +351,7 @@ final class ComicScrollImageCell: UITableViewCell {
                 self.placeholderLabel.isHidden = !self.usesNativeRaster
                 self.errorView.isHidden = true
                 self.markImageLoaded(true, pageIndex: page.pageIndex)
+                self.onImageDisplayed?(self)
             } else {
                 self.showError(pageText: self.placeholderLabel.text ?? "", reason: failureReason)
             }
@@ -647,7 +651,12 @@ final class ComicReaderScrollEngine: UIViewController {
         super.viewDidAppear(animated)
         isReaderOffscreen = false
         updateNativeRecovery()
-        for case let cell as ComicScrollImageCell in tableView.visibleCells { cell.resumeLoading() }
+        for case let cell as ComicScrollImageCell in tableView.visibleCells {
+            cell.resumeLoading()
+            if cell.hasDisplayedImage {
+                confirmDisplayedImageIfVisible(for: cell, at: nil)
+            }
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1166,7 +1175,11 @@ extension ComicReaderScrollEngine: UITableViewDelegate {
     }
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
-        (cell as? ComicScrollImageCell)?.resumeLoading()
+        guard let imageCell = cell as? ComicScrollImageCell else { return }
+        imageCell.resumeLoading()
+        if imageCell.hasDisplayedImage {
+            confirmDisplayedImageIfVisible(for: imageCell, at: indexPath)
+        }
     }
 
     func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
@@ -1305,8 +1318,23 @@ private extension ComicReaderScrollEngine {
             && rows.contains(.page(chapterIndex: chapterIndex, page: page))
     }
 
+    func confirmDisplayedImageIfVisible(for cell: ComicScrollImageCell, at indexPath: IndexPath?) {
+        guard let session,
+              let boundID = cell.boundPageID,
+              cell.hasDisplayedImage,
+              indexPath != nil || tableView.visibleCells.contains(cell),
+              let resolvedIndexPath = indexPath ?? tableView.indexPath(for: cell),
+              rows.indices.contains(resolvedIndexPath.row),
+              case .page(let chapterIndex, let page) = rows[resolvedIndexPath.row],
+              page.pageID == boundID else { return }
+        session.confirmDisplayedImage(chapterIndex: chapterIndex, pageIndex: page.pageIndex)
+    }
+
     func configure(_ cell: ComicScrollImageCell, chapterIndex: Int, page: ComicPage, retry: Bool = false) {
         imageCells.add(cell)
+        cell.onImageDisplayed = { [weak self] displayedCell in
+            self?.confirmDisplayedImageIfVisible(for: displayedCell, at: nil)
+        }
         let total = session?.pageCount(chapterIndex: chapterIndex) ?? 0
         let pageText = total > 0 ? "\(page.pageIndex + 1) / \(total)" : "\(page.pageIndex + 1)"
         let key = imageKey(chapterIndex: chapterIndex, page: page)

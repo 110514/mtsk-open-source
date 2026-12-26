@@ -229,10 +229,12 @@ struct ComicReaderBootstrapView: View {
                 }
                 .onAppear {
                     isComicReaderVisible = true
+                    viewModel.activateActualReadingSessionIfNeeded()
                     syncComicReadingSession()
                 }
                 .onDisappear {
                     isComicReaderVisible = false
+                    viewModel.invalidateActualReadingSession()
                     readingSession.end()
                     catalogNavigationTask?.cancel()
                     catalogNavigationTask = nil
@@ -303,8 +305,9 @@ struct ComicReaderBootstrapView: View {
         }
         .onAppear {
             // 换源取消返回时解冻，旧 session 继续上报；新 context 走 onChange 重建。
-            if viewModel != nil {
+            if let viewModel {
                 isSessionFrozen = false
+                viewModel.activateActualReadingSessionIfNeeded()
                 syncComicReadingSession()
             }
         }
@@ -316,6 +319,7 @@ struct ComicReaderBootstrapView: View {
             // 重建交给稳定宿主的 .task(id: sessionGeneration)，
             // 不再另起 Task —— 两次同代次 bootstrap 会竞争发布 VM。
             isComicReaderVisible = false
+            viewModel?.invalidateActualReadingSession()
             readingSession.end()
             dismissCatalogImmediately()
             viewModel = nil
@@ -331,6 +335,7 @@ struct ComicReaderBootstrapView: View {
         }
         .onDisappear {
             isComicReaderVisible = false
+            viewModel?.invalidateActualReadingSession()
             readingSession.end()
             endSourceToastScope()
         }
@@ -564,26 +569,22 @@ struct ComicReaderBootstrapView: View {
             },
             imagePipeline: container.comicImagePipeline,
             settings: settings,
-            logger: container.logger,
-            onProgressUpdate: { [gen] locator in
-                // 旧代次或冻结中的上报直接丢弃：换源后旧 session 不得再写库。
-                guard gen == sessionGeneration, !isSessionFrozen else { return }
-                autosave.report(locator)
-            }
+            logger: container.logger
         )
+        vm.onProgressUpdate = { [gen, weak vm] locator in
+            // 旧代次、冻结中或尚未呈现真实漫画图片时不上报，
+            // 避免 SaveComicProgressUseCase 在未确认前抢占最近实际阅读记录。
+            guard gen == sessionGeneration,
+                  !isSessionFrozen,
+                  let vm,
+                  vm.canRecordActualReadingProgressSave else { return }
+            autosave.report(locator)
+        }
         guard gen == sessionGeneration else { return }
         self.autosave = autosave
         startPage = start.pageIndex
         viewModel = vm
         await vm.loadInitial(startPage: start.pageIndex, startProgress: startProgress)
-        if gen == sessionGeneration {
-            LastActualReadingStore.shared.record(
-                bookID: context.bookID,
-                sourceID: context.sourceID,
-                mediaKind: "comic",
-                isLocal: false
-            )
-        }
     }
 
     /// 试看转入书架：先排空自动保存，再以当前位置写一次带书架标记的进度（同一原子双写）。
@@ -625,6 +626,7 @@ struct ComicReaderBootstrapView: View {
             guard await prepareForSourceSwitch() else {
                 isSessionFrozen = false
                 isSwitchPrepareFailed = true
+                viewModel?.activateActualReadingSessionIfNeeded()
                 syncComicReadingSession()
                 return
             }
@@ -642,6 +644,7 @@ struct ComicReaderBootstrapView: View {
     /// - Returns: 旧进度是否全部落盘（false = 不允许进入换源）。
     private func prepareForSourceSwitch() async -> Bool {
         isSessionFrozen = true
+        viewModel?.invalidateActualReadingSession()
         readingSession.pause()
         guard let pending = autosave else { return true }
         let flushed = await pending.flush()

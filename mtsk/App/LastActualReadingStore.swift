@@ -47,6 +47,47 @@ enum LastActualReadingUpdateSource: Equatable, Sendable {
     }
 }
 
+/// 单次阅读会话的确认门：未确认前不得写入最近实际阅读记录或覆盖阅读位置；
+/// 会话失效（离场、换书、换源、失败）后不再接受确认或进度保存抢占。
+struct ActualReadingSessionGate: Equatable, Sendable {
+    private(set) var isActive: Bool = true
+    private(set) var hasConfirmedActualReading: Bool = false
+
+    init(isActive: Bool = true) {
+        self.isActive = isActive
+    }
+
+    mutating func reset(active: Bool = true) {
+        isActive = active
+        hasConfirmedActualReading = false
+    }
+
+    mutating func invalidate() {
+        isActive = false
+    }
+
+    @discardableResult
+    mutating func confirmActualReading(eventTime: Date = Date()) -> Date? {
+        guard isActive else { return nil }
+        hasConfirmedActualReading = true
+        return eventTime
+    }
+
+    func canRecordProgressSave(source: LastActualReadingUpdateSource) -> Bool {
+        isActive && hasConfirmedActualReading && source.allowsRecording
+    }
+
+    var progressSaveUpdateSource: LastActualReadingUpdateSource {
+        canRecordProgressSave(source: .actualReading) ? .actualReading : .inactiveSessionFlush
+    }
+
+    mutating func invalidateCapturingProgressSaveSource() -> LastActualReadingUpdateSource {
+        let source = progressSaveUpdateSource
+        invalidate()
+        return source
+    }
+}
+
 /// UserDefaults 写入会同步触发 SwiftUI AppStorage 观察者，保持在 MainActor 上读写。
 @MainActor
 final class LastActualReadingStore {
