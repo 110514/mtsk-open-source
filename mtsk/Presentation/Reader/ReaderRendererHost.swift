@@ -73,6 +73,8 @@ struct ReaderRendererHost: View {
     var speechFollowMode: ReaderSpeechFollowMode = .following
     var onUserPageNavigation: () -> Void = {}
     var restoreTextOffset: Bool = false
+    var initialLineOffsetFraction: Double? = nil
+    var initialHeaderOffset: Double? = nil
     var navigationRevision: Int = 0
     var mediaHTML: String = ""
     var contentTitle: String = ""
@@ -109,6 +111,8 @@ struct ReaderRendererHost: View {
             adjacentCandidates: adjacentPageCandidates,
             initialPage: initialPage,
             initialTextOffset: restoreTextOffset ? initialTextOffset : nil,
+            initialLineOffsetFraction: restoreTextOffset ? initialLineOffsetFraction : nil,
+            initialHeaderOffset: restoreTextOffset ? initialHeaderOffset : nil,
             navigationRevision: navigationRevision,
             jumpToLastPage: jumpToLastPage,
             onConsumeJumpToLast: onConsumeJumpToLast,
@@ -180,5 +184,32 @@ struct ReaderRendererHost: View {
             autoReadNavigation: autoReadNavigation
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+extension ReaderPreferencesStore {
+    func scrollSublineLayoutSignature(
+        fontName: String? = nil,
+        screenWidth: Double,
+        contentRevision: String
+    ) -> String {
+        ReaderScrollSublinePosition.makeLayoutSignature(
+            fontName: fontName ?? self.fontName,
+            fontSize: Double(fontSize),
+            lineSpacing: Double(lineSpacing),
+            paragraphSpacing: Double(paragraphSpacing),
+            wordSpacing: Double(wordSpacing),
+            fontWeight: fontWeight,
+            headIndentCharacters: Double(headIndentCharacters),
+            alignmentRaw: alignmentRaw,
+            horizontalPadding: Double(horizontalPadding),
+            titleFontSizeOffset: titleFontSizeOffset,
+            titleFontWeight: titleFontWeight,
+            titleLineSpacing: titleLineSpacing,
+            titleTopSpacing: titleTopSpacing,
+            titleBottomSpacing: titleBottomSpacing,
+            screenWidth: screenWidth,
+            contentRevision: contentRevision
+        )
     }
 }

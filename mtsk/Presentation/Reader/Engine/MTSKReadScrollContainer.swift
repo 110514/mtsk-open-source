@@ -266,6 +266,27 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     private var isApplyingBatchTypography = false
     private let framePrewarmQueue = DispatchQueue(label: "com.mantou.mtsk.reader.scrollPrewarm", qos: .userInitiated)
     private var pendingTapEdgeScrollDirection: ReaderTapZoneConfiguration.Action?
+    private static let maximumPrefetchItems = 18
+
+    private var pixelScale: CGFloat {
+        let scale = viewIfLoaded?.window?.screen.scale ?? traitCollection.displayScale
+        return scale > 0 ? scale : 1
+    }
+
+    private func pixelAligned(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 0 }
+        let scale = pixelScale
+        return (value * scale).rounded() / scale
+    }
+
+    private func resolvedHeaderMetrics(for chapter: ChapterSlice, width: CGFloat) -> (block: MTSKChapterTitleBlock?, font: UIFont, topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat) {
+        if let precomputed = chapter.precomputedTitleBlock,
+           let preWidth = chapter.precomputedTitleWidth,
+           abs(preWidth - width) <= 0.5 {
+            return (precomputed, precomputed.font, precomputed.topSpacing, precomputed.textHeight, precomputed.bottomSpacing, precomputed.height)
+        }
+        return resolvedChapterHeaderMetrics(for: chapter.chapterTitle, width: width)
+    }
 
     /// 连续滚动模式下每章末尾到下一章标题之间的额外留白（pt）。
     /// 目标章间留白约 34pt（20pt 字号下，高于默认 24pt 段间空白以区分分章，同时与 14pt 默认标题下间距保持约 2.4:1 归属感）；
@@ -384,6 +405,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         public let chapterURL: String
         public let titleMediaSource: String
         public let contentRevision: String
+        public let precomputedTitleBlock: MTSKChapterTitleBlock?
+        public let precomputedTitleWidth: CGFloat?
 
         public init(
             chapterIndex: Int,
@@ -394,7 +417,9 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             sourceID: String = "",
             chapterURL: String = "",
             titleMediaSource: String = "",
-            contentRevision: String = ""
+            contentRevision: String = "",
+            precomputedTitleBlock: MTSKChapterTitleBlock? = nil,
+            precomputedTitleWidth: CGFloat? = nil
         ) {
             self.chapterIndex = chapterIndex
             self.chapterID = chapterID
@@ -405,12 +430,68 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             self.chapterURL = chapterURL
             self.titleMediaSource = titleMediaSource
             self.contentRevision = contentRevision
+            self.precomputedTitleBlock = precomputedTitleBlock
+            self.precomputedTitleWidth = precomputedTitleWidth
         }
+    }
+
+    private struct PendingClampedRestore: Equatable {
+        let chapterIndex: Int
+        let desiredOffsetInSection: CGFloat
+        let targetTextOffset: Int
+        let targetLineOffsetFraction: CGFloat?
+        let targetHeaderOffset: CGFloat?
     }
 
     public private(set) var chapters: [ChapterSlice] = []
     public private(set) var currentChapterIndex: Int = 0
     private var desiredChapters: [ChapterSlice]?
+    private var pendingClampedRestore: PendingClampedRestore?
+
+    var isRestoringClampedPosition: Bool {
+        pendingClampedRestore != nil
+    }
+
+    var pendingClampedTargetTextOffset: Int? {
+        pendingClampedRestore?.targetTextOffset
+    }
+
+    var pendingClampedTargetLineOffsetFraction: CGFloat? {
+        pendingClampedRestore?.targetLineOffsetFraction
+    }
+
+    var pendingClampedTargetHeaderOffset: CGFloat? {
+        pendingClampedRestore?.targetHeaderOffset
+    }
+
+    /// 当宿主确认已到达全书末章且目标文本已可见或滚动视图贴底时，解除临时截断恢复保护。
+    @discardableResult
+    func resolvePendingClampedRestoreAtEndOfBookIfVisible() -> Bool {
+        guard let pending = pendingClampedRestore else { return false }
+        let minY = -tableView.adjustedContentInset.top
+        let maxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
+        if tableView.contentOffset.y >= maxY - 1.0 {
+            pendingClampedRestore = nil
+            return true
+        }
+        let target = max(0, pending.targetTextOffset)
+        if let visiblePaths = tableView.indexPathsForVisibleRows {
+            let isTargetVisible = visiblePaths.contains { path in
+                guard chapters.indices.contains(path.section),
+                      chapters[path.section].chapterIndex == pending.chapterIndex,
+                      chapters[path.section].slices.indices.contains(path.row) else {
+                    return false
+                }
+                let range = chapters[path.section].slices[path.row].sourceUTF16Range
+                return range.location <= target && target <= NSMaxRange(range)
+            }
+            if isTargetVisible {
+                pendingClampedRestore = nil
+                return true
+            }
+        }
+        return false
+    }
 
     public var isActivelyScrolling: Bool {
         tableView.isTracking || tableView.isDragging || tableView.isDecelerating
@@ -835,6 +916,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             return
         }
         guard action != .none, !chapters.isEmpty else { return }
+        pendingClampedRestore = nil
         scrollDelegate?.scrollContainerDidBeginUserNavigation(self)
         let minY = -tableView.adjustedContentInset.top
         let maxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
@@ -867,22 +949,39 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         scrollDelegate?.scrollContainerDidEndScrolling(self)
     }
 
-    /// Approximate the top visible character within a slice rather than saving
-    /// a raw pixel offset, which changes when paragraph spacing changes.
-    var visibleTextOffset: Int? {
+    /// Returns the actual line intersecting the top of the viewport along with
+    /// its subline fraction (`0...0.99`) so offset and fraction belong to one line.
+    var visibleLineAnchor: (textOffset: Int, lineOffsetFraction: CGFloat?)? {
+        let viewportTop = tableView.contentOffset.y + tableView.adjustedContentInset.top
         let visiblePaths = tableView.indexPathsForVisibleRows?.sorted() ?? []
-        guard let path = visiblePaths.first(where: {
+        let matchingPaths = visiblePaths.filter {
             chapters.indices.contains($0.section) && chapters[$0.section].chapterIndex == currentChapterIndex
-        }) ?? visiblePaths.first,
+        }
+        let candidatePaths = matchingPaths.isEmpty ? visiblePaths : matchingPaths
+        guard let path = candidatePaths.first(where: { tableView.rectForRow(at: $0).maxY > viewportTop + 0.5 })
+            ?? candidatePaths.first,
               chapters.indices.contains(path.section),
               chapters[path.section].slices.indices.contains(path.row) else { return nil }
         let range = chapters[path.section].slices[path.row].sourceUTF16Range
         let rect = tableView.rectForRow(at: path)
-        guard let cell = tableView.cellForRow(at: path) as? MTSKReadScrollCell else { return range.location }
+        guard let cell = tableView.cellForRow(at: path) as? MTSKReadScrollCell else {
+            return (textOffset: range.location, lineOffsetFraction: nil)
+        }
         cell.layoutIfNeeded()
         cell.textView.layoutIfNeeded()
-        let y = max(0, tableView.contentOffset.y - rect.minY - cell.textView.frame.minY)
-        return range.location + (cell.textView.textOffset(atVerticalPosition: y) ?? 0)
+        let y = max(0, viewportTop - rect.minY - cell.textView.frame.minY)
+        if let lineAnchor = cell.textView.verticalLineAnchor(atVerticalPosition: y) {
+            let maxValidOffset = range.length > 0 ? (NSMaxRange(range) - 1) : range.location
+            let clampedOffset = min(max(range.location + max(0, lineAnchor.sourceOffset), range.location), maxValidOffset)
+            return (textOffset: clampedOffset, lineOffsetFraction: lineAnchor.lineOffsetFraction)
+        }
+        return (textOffset: range.location, lineOffsetFraction: nil)
+    }
+
+    /// Approximate the top visible character within a slice rather than saving
+    /// a raw pixel offset, which changes when paragraph spacing changes.
+    var visibleTextOffset: Int? {
+        visibleLineAnchor?.textOffset
     }
 
     /// Preserve the title region separately: every point above the first body
@@ -891,10 +990,10 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         guard let section = chapters.firstIndex(where: { $0.chapterIndex == currentChapterIndex }),
               !chapters[section].slices.isEmpty else { return nil }
         let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
-        let height = chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
+        let height = resolvedHeaderMetrics(for: chapters[section], width: width).totalHeight
         guard height > 0 else { return nil }
         let rect = tableView.rectForRow(at: IndexPath(row: 0, section: section))
-        let offset = tableView.contentOffset.y - rect.minY
+        let offset = tableView.contentOffset.y + tableView.adjustedContentInset.top - rect.minY
         return offset >= 0 && offset < height ? offset : nil
     }
 
@@ -904,11 +1003,13 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
     public func setChapters(_ chapters: [ChapterSlice], scrollToChapter: Int = 0,
                             initialPage: Int = 0, initialTextOffset: Int? = nil,
-                            initialHeaderOffset: CGFloat? = nil) {
+                            initialHeaderOffset: CGFloat? = nil,
+                            initialLineOffsetFraction: CGFloat? = nil) {
         isUpdatingChapters = true
         defer { isUpdatingChapters = false }
         self.chapters = chapters
         pendingTapEdgeScrollDirection = nil
+        pendingClampedRestore = nil
         autoReadPath = nil
         autoReadTailDistance = nil
         self.desiredChapters = nil
@@ -926,30 +1027,85 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             let rect = tableView.rectForRow(at: path)
             let minY = -tableView.adjustedContentInset.top
             let maxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
+
+            func applyDesiredY(
+                _ desiredY: CGFloat,
+                maxY: CGFloat,
+                textOffset: Int,
+                lineFraction: CGFloat?,
+                headerOffset: CGFloat?
+            ) {
+                tableView.contentOffset.y = min(max(desiredY, minY), maxY)
+                if desiredY > maxY + 0.5 {
+                    let sectionStartY = sectionVerticalOffset(forChapter: chapters[section].chapterIndex, in: chapters)
+                    pendingClampedRestore = PendingClampedRestore(
+                        chapterIndex: chapters[section].chapterIndex,
+                        desiredOffsetInSection: desiredY - sectionStartY,
+                        targetTextOffset: textOffset,
+                        targetLineOffsetFraction: lineFraction,
+                        targetHeaderOffset: headerOffset
+                    )
+                } else {
+                    pendingClampedRestore = nil
+                }
+            }
+
             if let headerOffset = initialHeaderOffset, row == 0 {
                 let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
-                let height = chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
+                let height = resolvedHeaderMetrics(for: chapters[section], width: width).totalHeight
                 if height > 0 {
-                    let offset = min(max(headerOffset, 0), max(height - 1, 0))
-                    tableView.contentOffset.y = min(max(rect.minY + offset, minY), maxY)
+                    let clampedHeader = min(max(headerOffset, 0), max(height - 1, 0))
+                    applyDesiredY(
+                        rect.minY + clampedHeader - tableView.adjustedContentInset.top,
+                        maxY: maxY,
+                        textOffset: 0,
+                        lineFraction: nil,
+                        headerOffset: clampedHeader
+                    )
                 }
-            } else if let offset = initialTextOffset {
-                let range = chapters[section].slices[row].sourceUTF16Range
-                let fraction = min(max(CGFloat(offset - range.location) / CGFloat(max(range.length, 1)), 0), 1)
+            } else if let offset = initialTextOffset, !(row == 0 && offset == 0 && initialLineOffsetFraction == nil) {
+                let slice = chapters[section].slices[row]
+                let range = slice.sourceUTF16Range
+                let maxLocal = max(0, range.length - 1)
+                let localOffset = min(max(0, offset - range.location), maxLocal)
+                let fraction = min(max(CGFloat(localOffset) / CGFloat(max(range.length, 1)), 0), 1)
                 tableView.layoutIfNeeded()
                 let cell = tableView.cellForRow(at: path) as? MTSKReadScrollCell
                 cell?.layoutIfNeeded()
                 cell?.textView.layoutIfNeeded()
                 let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
                 let defaultHeader: CGFloat = row == 0
-                    ? chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
+                    ? resolvedHeaderMetrics(for: chapters[section], width: width).totalHeight
                     : 0
                 let header = cell?.textView.frame.minY ?? defaultHeader
-                let position = cell?.textView.verticalPosition(forTextOffset: offset - range.location)
-                    ?? fraction * chapters[section].heights[row]
-                tableView.contentOffset.y = min(max(rect.minY + header + position, minY), maxY)
-            } else if rect.minY > 0 || tableView.contentOffset.y != min(max(rect.minY, minY), maxY) {
-                tableView.contentOffset.y = min(max(rect.minY, minY), maxY)
+                let bodyHeight = row < chapters[section].heights.count ? pixelAligned(max(0, chapters[section].heights[row])) : 0
+                let position: CGFloat
+                if let cell, cell.textView.updateFrameRef() || cell.textView.frameRef != nil,
+                   let exact = cell.textView.verticalPosition(forTextOffset: localOffset, lineOffsetFraction: initialLineOffsetFraction) {
+                    position = exact
+                } else if pixelAligned(width) > 1, bodyHeight > 1 {
+                    let scratch = MTSKTextReadTV(frame: CGRect(origin: .zero, size: CGSize(width: pixelAligned(width), height: bodyHeight)))
+                    scratch.attributedString = slice.attributedString
+                    scratch.updateFrameRef()
+                    position = scratch.verticalPosition(forTextOffset: localOffset, lineOffsetFraction: initialLineOffsetFraction)
+                        ?? fraction * bodyHeight
+                } else {
+                    position = fraction * bodyHeight
+                }
+                let updatedMaxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
+                applyDesiredY(
+                    rect.minY + header + position - tableView.adjustedContentInset.top,
+                    maxY: updatedMaxY,
+                    textOffset: max(0, offset),
+                    lineFraction: initialLineOffsetFraction,
+                    headerOffset: nil
+                )
+            } else {
+                let targetY = min(max(rect.minY - tableView.adjustedContentInset.top, minY), maxY)
+                if rect.minY > 0 || tableView.contentOffset.y != targetY {
+                    tableView.contentOffset.y = targetY
+                }
+                pendingClampedRestore = nil
             }
         }
         tableView.visibleCells.forEach { applySpeechRange(to: $0) }
@@ -990,15 +1146,20 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         guard newChapters != chapters else { return }
         let previousFirstIndex = chapters.first?.chapterIndex
         let previousLastIndex = chapters.last?.chapterIndex
-        let oldOffsetBeforeAnchor = sectionVerticalOffset(forChapter: anchorChapterIndex, in: chapters)
-        let newOffsetBeforeAnchor = sectionVerticalOffset(forChapter: anchorChapterIndex, in: newChapters)
-        let deltaY = newOffsetBeforeAnchor - oldOffsetBeforeAnchor
         let savedOffset = tableView.contentOffset
+        let minY = -tableView.adjustedContentInset.top
 
-        // 检测是否仅在底部追加后续章节（前缀完全相同且锚点前偏移增量为0）
+        // 优先走纯尾部追加快速路径：跳过新旧列表全量 sectionVerticalOffset 累加。
         let isAppendOnly = newChapters.count > chapters.count &&
-                           chapters == Array(newChapters.prefix(chapters.count)) &&
-                           abs(deltaY) < 0.001
+                           chapters == Array(newChapters.prefix(chapters.count))
+        let deltaY: CGFloat
+        if isAppendOnly {
+            deltaY = 0
+        } else {
+            let oldOffsetBeforeAnchor = sectionVerticalOffset(forChapter: anchorChapterIndex, in: chapters)
+            let newOffsetBeforeAnchor = sectionVerticalOffset(forChapter: anchorChapterIndex, in: newChapters)
+            deltaY = newOffsetBeforeAnchor - oldOffsetBeforeAnchor
+        }
 
         autoReadPath = nil
         autoReadTailDistance = nil
@@ -1015,7 +1176,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             isUpdatingChapters = false
         } else {
             isUpdatingChapters = true
-            let targetY = max(0, savedOffset.y + deltaY)
+            let targetY = max(minY, savedOffset.y + deltaY)
             UIView.performWithoutAnimation {
                 self.chapters = newChapters
                 tableView.reloadData()
@@ -1029,6 +1190,39 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             }
             isUpdatingChapters = false
             tableView.visibleCells.forEach { applySpeechRange(to: $0) }
+        }
+
+        if let pending = pendingClampedRestore, !isActivelyScrolling {
+            if newChapters.contains(where: { $0.chapterIndex == pending.chapterIndex }) {
+                isUpdatingChapters = true
+                tableView.layoutIfNeeded()
+                let sectionStartY = sectionVerticalOffset(forChapter: pending.chapterIndex, in: newChapters)
+                let targetY = sectionStartY + pending.desiredOffsetInSection
+                let newMaxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
+                if newMaxY > tableView.contentOffset.y + 0.5 {
+                    let clampedTargetY = min(max(targetY, minY), newMaxY)
+                    UIView.performWithoutAnimation {
+                        tableView.contentOffset = CGPoint(x: savedOffset.x, y: clampedTargetY)
+                    }
+                    tableView.layoutIfNeeded()
+                    let reachedTarget = abs(clampedTargetY - targetY) <= 0.5
+                    if reachedTarget {
+                        pendingClampedRestore = nil
+                    }
+                    isUpdatingChapters = false
+                    if reachedTarget {
+                        scrollDelegate?.scrollContainerDidEndScrolling(self)
+                    }
+                    return
+                } else {
+                    isUpdatingChapters = false
+                    if targetY <= newMaxY + 0.5 {
+                        pendingClampedRestore = nil
+                    }
+                }
+            } else {
+                pendingClampedRestore = nil
+            }
         }
 
         if let pendingTap = pendingTapEdgeScrollDirection {
@@ -1059,7 +1253,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         guard !chapter.heights.isEmpty else { return 0 }
         var total: CGFloat = 0
         let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
-        let metrics = chapterHeaderMetrics(for: chapter.chapterTitle, width: width)
+        let metrics = resolvedHeaderMetrics(for: chapter, width: width)
         for (row, baseHeight) in chapter.heights.enumerated() {
             if row == 0, metrics.totalHeight > 0 {
                 total += baseHeight + metrics.totalHeight
@@ -1086,6 +1280,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                NSIntersectionRange($0.sourceUTF16Range, range).length > 0
            }),
            tableView.indexPathsForVisibleRows?.contains(IndexPath(row: row, section: section)) != true {
+            pendingClampedRestore = nil
             tableView.scrollToRow(at: IndexPath(row: row, section: section), at: .middle, animated: true)
         }
         tableView.visibleCells.forEach { applySpeechRange(to: $0) }
@@ -1095,6 +1290,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
     func startAutoRead(pace: Int) {
         pendingTapEdgeScrollDirection = nil
+        pendingClampedRestore = nil
         autoReadPace = pace
         guard autoReadDisplayLink == nil else { return }
         let displayLink = CADisplayLink(target: self, selector: #selector(autoReadTiming(_:)))
@@ -1202,7 +1398,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         // 章首大标题只在每章首行出现，与「页眉」开关解耦。
         if indexPath.row == 0 {
             let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
-            let metrics = chapterHeaderMetrics(for: chapter.chapterTitle, width: width)
+            let metrics = resolvedHeaderMetrics(for: chapter, width: width)
             total += metrics.totalHeight
         }
         if indexPath.row == chapter.heights.count - 1 {
@@ -1222,7 +1418,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         guard indexPath.row < chapter.slices.count else { return cell }
 
         let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - cell.bodyLeft - cell.bodyRight)))
-        let metrics = resolvedChapterHeaderMetrics(for: chapter.chapterTitle, width: width)
+        let metrics = resolvedHeaderMetrics(for: chapter, width: width)
         cell.headerTopSpacing = metrics.topSpacing
         cell.headerBottomSpacing = metrics.bottomSpacing
         cell.headerFont = metrics.font
@@ -1258,8 +1454,10 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         let textY = (indexPath.row == 0 && metrics.textHeight > 0 && metrics.block != nil)
             ? (metrics.topSpacing + metrics.textHeight + metrics.bottomSpacing)
             : 0
-        // 先将 textView 设为目标切片的精确尺寸再赋 attributedString，使 CTFrame 只按目标尺寸构建/命中缓存一次。
-        cell.textView.frame = CGRect(x: cell.bodyLeft, y: textY, width: width, height: baseHeight)
+        // 先将 textView 设为目标切片的精确尺寸（像素对齐，与后台预热一致）再赋 attributedString，使 CTFrame 只按目标尺寸构建/命中缓存一次。
+        let alignedWidth = pixelAligned(width)
+        let alignedHeight = pixelAligned(max(0, baseHeight))
+        cell.textView.frame = CGRect(x: cell.bodyLeft, y: textY, width: alignedWidth, height: alignedHeight)
         cell.textView.speakingColor = speakingColor
         cell.textView.attributedString = slice.attributedString
         cell.textView.annotations = annotationProvider?(chapter, slice) ?? []
@@ -1278,15 +1476,16 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     }
 
     public func tableView(_ tableView: UITableView, prefetchRowsAt indexPaths: [IndexPath]) {
-        let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
+        let width = pixelAligned(max(0, viewportLayout?.body.width ?? (view.bounds.width - 40)))
         guard width > 1 else { return }
         var items: [MTSKTextFramePrewarmItem] = []
-        items.reserveCapacity(indexPaths.count)
+        items.reserveCapacity(min(indexPaths.count, Self.maximumPrefetchItems))
         for path in indexPaths {
+            guard items.count < Self.maximumPrefetchItems else { break }
             guard chapters.indices.contains(path.section),
                   chapters[path.section].slices.indices.contains(path.row),
                   chapters[path.section].heights.indices.contains(path.row) else { continue }
-            let height = chapters[path.section].heights[path.row]
+            let height = pixelAligned(max(0, chapters[path.section].heights[path.row]))
             guard height > 1 else { continue }
             let attributed = chapters[path.section].slices[path.row].attributedString
             let size = CGSize(width: width, height: height)
@@ -1332,6 +1531,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
     public func scrollToPage(_ pageIndex: Int, animated: Bool) {
         guard !chapters.isEmpty else { return }
+        pendingClampedRestore = nil
         let section = chapters.firstIndex(where: { $0.chapterIndex == currentChapterIndex }) ?? 0
         guard chapters.indices.contains(section), !chapters[section].slices.isEmpty else { return }
         let row = min(max(pageIndex, 0), chapters[section].slices.count - 1)
@@ -1365,6 +1565,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         pendingTapEdgeScrollDirection = nil
+        pendingClampedRestore = nil
     }
 
     // 边界检测触发无缝前后章加载与页码进度同步
