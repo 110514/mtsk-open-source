@@ -8,19 +8,34 @@ struct XBSParagraphChapter: Sendable {
     let book: [String: String]
     let variables: [String: String]
 
-    static func identifier(_ url: String) -> String {
-        let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.utf8.allSatisfy({ (48...57).contains($0) }) { return value }
-        if value.hasPrefix("{"),
-           let object = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any] {
-            for key in ["chapterId", "id"] {
-                if let s = object[key] as? String, !s.isEmpty { return s }
-                if let n = object[key] as? NSNumber { return n.stringValue }
-            }
+    private static func identifierField(_ value: Any?) -> String? {
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
-        let groups = value.utf8.split { !(48...57).contains($0) }
-        guard let last = groups.last(where: { $0.count >= 6 }) else { return "" }
-        return String(decoding: last, as: UTF8.self)
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number.stringValue
+        }
+        return nil
+    }
+
+    static func identifier(_ url: String, queryInfo: [String: Any] = [:]) -> String {
+        let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) { return value }
+        if value.hasPrefix("{"),
+           let object = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+           let explicit = identifierField(object["chapterId"]) ?? identifierField(object["id"]) {
+            return explicit
+        }
+        // 无网址的旧式书源使用内核生成的目录定位符，哈希和内嵌页面中的数字不是章节号。
+        if let explicit = identifierField(queryInfo["chapterId"]) ?? identifierField(queryInfo["cid"]) {
+            return explicit
+        }
+        if !value.hasPrefix("xbs-chapter://"), !value.hasPrefix("data:"), !value.hasPrefix("{") {
+            let digits = value.utf8.split { !(48...57).contains($0) }
+            if let last = digits.last(where: { $0.count >= 6 }) { return String(decoding: last, as: UTF8.self) }
+        }
+        return identifierField(queryInfo["id"]) ?? ""
     }
 
     static func indexes(_ string: String) -> Set<Int> {
@@ -88,7 +103,9 @@ struct XBSParagraphRules: Sendable {
 
     func action(source: XBSSource, chapter: XBSParagraphChapter, bookKey: String,
                 index: Int?, text: String) -> (XBSActionConfig, XBSParserParams) {
-        let chapterID = XBSParagraphChapter.identifier(chapter.url)
+        var query = chapter.variables[XBSKernelService.chapterInfoKey]
+            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
+        let chapterID = XBSParagraphChapter.identifier(chapter.url, queryInfo: query)
         let actionID: XBSActionID = index == nil ? .paraCount : .shupingList
         let fields = [
             "bookName": chapter.book["bookName"] ?? chapter.book["name"] ?? "",
@@ -103,15 +120,13 @@ struct XBSParagraphRules: Sendable {
             guard case .string(let template) = raw[key], template.contains("%@") else { continue }
             raw[key] = .string(Self.expand(template, fields: fields, script: key == "JSParser"))
         }
-        let info = chapter.variables[XBSKernelService.chapterInfoKey]
-            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-        var query = info ?? [:]
         for (key, value) in fields { query[key] = value }
         query["url"] = chapter.url
         query["title"] = chapter.title
-        query["id"] = chapterID.isEmpty ? chapter.url : chapterID
+        let result = chapterID.isEmpty ? chapter.url : chapterID
+        if query["id"] == nil || query["id"] is NSNull { query["id"] = result }
         let params = XBSParserParams(actionID: actionID, pageIndex: 1, queryInfo: query,
-                                     extra: ["result": chapterID.isEmpty ? chapter.url : chapterID])
+                                     extra: ["result": result])
         return (XBSActionConfig(actionID: actionID, raw: raw, isParagraphList: index != nil), params)
     }
 
@@ -176,8 +191,16 @@ extension XBSKernelService {
             source: source, chapter: chapter, bookKey: paragraphBookKey(chapter, alias: normalized.alias),
             index: index, text: text
         )
-        let value = try await perform(config, source: source, normalized: normalized, params: params,
-                                      requestURL: nil, pageLimit: 1).0.value
-        return Self.reviews(from: value)
+        let output = try await perform(config, source: source, normalized: normalized, params: params,
+                                       requestURL: nil, pageLimit: 1).0
+        let reviews = Self.reviews(from: output.value)
+        if reviews.isEmpty {
+            let parsedRows = (output.value as? [String: Any])?["list"] as? [Any]
+            // JSParser 可以主动过滤列表。普通规则取到了行却没有可显示字段时应允许重试。
+            if parsedRows?.isEmpty == false || (config.jsParser == nil && output.rawListNodes > 0) {
+                throw XBSActionError.invalidResponse("段评列表没有可显示的内容")
+            }
+        }
+        return reviews
     }
 }

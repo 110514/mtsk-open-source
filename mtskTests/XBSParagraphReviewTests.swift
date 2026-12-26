@@ -115,6 +115,62 @@ final class XBSParagraphReviewTests: XCTestCase {
                         "position":"4", "id":"7345678901234567890"])
     }
 
+    func testCatalogIdentitySurvivesOpaqueAndSyntheticChapterURLs() throws {
+        let (source, _) = try fixture(fields)
+        let rules = try XCTUnwrap(source.paragraphRules)
+        for (url, item, expected) in [
+            ("https://reader.example/read/opaque", ["chapterId": "0052", "id": "row"], "0052"),
+            ("xbs-chapter://abc123456/def987654", ["cid": "0078"], "0078"),
+            ("opaque", ["id": "0045"], "0045")
+        ] {
+            let entry = XBSParagraphChapter(url: url, title: "夏至", index: 0, book: [:],
+                                            variables: XBSKernelService.chapterVariables(item))
+            let (config, params) = rules.action(source: source, chapter: entry, bookKey: "", index: nil, text: "")
+            XCTAssertEqual(config.requestInfo, "/count?id=" + expected)
+            XCTAssertEqual(params.dictionary["result"] as? String, expected)
+            XCTAssertEqual(params.queryInfo["chapterId"] as? String, expected)
+            XCTAssertEqual(params.queryInfo["id"] as? String, item["id"] ?? expected)
+            XCTAssertEqual(params.queryInfo["url"] as? String, url)
+        }
+        XCTAssertEqual(XBSParagraphChapter.identifier("xbs-chapter://abc123456/def987654"), "")
+        XCTAssertEqual(XBSParagraphChapter.identifier(#"{"chapterId":false,"id":"007"}"#), "007")
+    }
+
+    func testExplicitGETDoesNotReplayChapterPOSTBody() async throws {
+        var config = fields
+        config["moreKeys"] = ["POST": true, "httpParams": ["chapter":"only"]]
+        config["段评·计数请求"] = "@js: return {url:'/count', method:'GET'};"
+        let (source, normalized) = try fixture(config)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let loader = ParagraphHTTP()
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let indexes = try await kernel.paragraphIndexes(source: source, normalized: normalized, chapter: chapter)
+        XCTAssertEqual(indexes, [0, 2])
+        let sent = await loader.lastRequest
+        let request = try XCTUnwrap(sent)
+        XCTAssertEqual(request.method, .get)
+        XCTAssertEqual(request.url, "https://reader.example/count")
+        XCTAssertNil(request.bodyData)
+    }
+
+    func testMalformedRowsDoNotMasqueradeAsEmptyComments() async throws {
+        var config = fields
+        config["段评·请求信息"] = "@js: return {response:{data:{data_list:[{unexpected:'shape'}]}}};"
+        let (source, normalized) = try fixture(config)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: ParagraphHTTP(), cache: XBSResponseCache(directory: root)), fileRoot: root)
+        do {
+            _ = try await kernel.paragraphReviews(source: source, normalized: normalized, chapter: chapter, index: 0, text: "甲")
+            XCTFail("有原始记录但没有可显示的评论时应可重试")
+        } catch XBSActionError.invalidResponse {
+            // 评论接口的字段可能已经更新。
+        }
+    }
+
     func testChapterIDAndInvalidIndexes() {
         XCTAssertEqual(XBSParagraphChapter.identifier("0027"), "0027")
         XCTAssertEqual(XBSParagraphChapter.identifier(#"{"chapterId":"12345678901234567890","id":"3"}"#), "12345678901234567890")

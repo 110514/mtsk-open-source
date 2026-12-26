@@ -116,11 +116,17 @@ enum XBSRequestBuilder {
             )
             // XBSPlus 的两个派生动作也接受 method/body，按原生请求参数送入同一传输层。
             if config.actionID == .paraCount || config.isParagraphList,
-               var info = value as? [String: Any], (info["method"] as? String)?.uppercased() == "POST" {
-                info["POST"] = true
-                if let body = info["body"], info["httpParams"] == nil {
-                    info["httpParams"] = body
-                    if body is String { info["requestCreateType"] = 1 }
+               var info = value as? [String: Any], let method = (info["method"] as? String)?.uppercased(),
+               method == "POST" || method == "GET" {
+                info["POST"] = method == "POST"
+                // 显式指定的方法只应使用这次的参数。空字典阻止请求层回落到正文的 httpParams。
+                if info["httpParams"] == nil {
+                    if method == "POST", let body = info["body"] {
+                        info["httpParams"] = body
+                        if body is String { info["requestCreateType"] = 1 }
+                    } else {
+                        info["httpParams"] = [String: Any]()
+                    }
                 }
                 return .dictionary(info)
             }
