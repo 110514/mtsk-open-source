@@ -3540,19 +3540,11 @@ final class ReaderStore: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    func isReadableChapter(_ chapter: ChapterItem) -> Bool {
-        isReadableChapterCandidate(chapter)
-    }
-
     func readableAdjacentChapter(
         direction: ReaderChapterDirection,
         from index: Int
     ) -> ReaderCatalogCoordinator.AdjacentChapterResolution {
         navigationClassifier.adjacentReadableChapter(direction: direction, from: index, in: chapters)
-    }
-
-    func readableNeighborhood(around index: Int) -> ReaderCatalogCoordinator.ReadableNeighborhood {
-        navigationClassifier.readableNeighborhood(around: index, in: chapters)
     }
 
     private func readableChapterIndex(before index: Int) -> Int? {
