@@ -620,6 +620,19 @@ struct EPUBPublicationParserTests {
         let afterBytes = try Data(contentsOf: dir.appendingPathComponent("OEBPS/font.otf"))
         #expect(afterBytes == originalFontBytes)
         #expect(navResult.navigation.map(\.volumeTitle) == ["第一卷", "第一卷"])
+
+        // Non-standard flat <nav> without direct <ol>/<ul> still falls back to direct <a> links.
+        try writeText("OEBPS/nav.xhtml", """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc">
+            <a href="c1.xhtml">第一章</a>
+            <a href="c2.xhtml">第二章</a>
+          </nav>
+        </body></html>
+        """, in: dir)
+        let flatResult = try EPUBPublicationParser.parseNavigation(at: dir)
+        #expect(flatResult.navigation.map(\.path) == ["OEBPS/c1.xhtml", "OEBPS/c2.xhtml"])
+        #expect(flatResult.navigation.map(\.title) == ["第一章", "第二章"])
     }
 
     @Test func flatNavIsEnrichedFromHierarchicalNCXOnlyWhenPathsAndOrderMatch() throws {
@@ -685,8 +698,9 @@ struct EPUBPublicationParserTests {
     @Test func epubCatalogValidationPreservesReadableTargetsAndBridgesOnlyWithinVolume() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        try writeText("c1.xhtml", "<p>1</p>", in: dir)
+        try writeText("c1.xhtml", "<p id=\"a\">1a</p><p id=\"b\">1b</p>", in: dir)
         try writeText("c2.xhtml", "<p>2</p>", in: dir)
+        try writeText("bonus.xhtml", "<p>bonus</p>", in: dir)
 
         let existing = LocalBook(
             id: String(repeating: "e", count: 64),
@@ -707,14 +721,54 @@ struct EPUBPublicationParserTests {
         )
         #expect(existing.catalogEntries.map(\.volumeTitle) == ["第一卷", "第一卷", "第一卷"])
 
-        // Dropping an existing readable file must throw.
+        // Spine fallback preserves c2.xhtml even when omitted from navigation, so validation succeeds.
+        try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+            existing: existing,
+            candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
+            contentsURL: dir
+        )
+
+        // Dropping a non-spine readable document must throw.
+        var existingWithBonus = existing
+        existingWithBonus.navigation.append(.init(path: "bonus.xhtml", title: "Bonus", volumeTitle: "第一卷"))
         #expect(throws: (any Error).self) {
             try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
-                existing: existing,
+                existing: existingWithBonus,
                 candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
                 contentsURL: dir
             )
         }
+
+        // Dropping one of two distinct readable #fragment anchors in the same document must throw.
+        var existingWithAnchors = existing
+        existingWithAnchors.navigation = [
+            .init(path: "c1.xhtml#a", title: "A", volumeTitle: "第一卷"),
+            .init(path: "c1.xhtml#b", title: "B", volumeTitle: "第一卷")
+        ]
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existingWithAnchors,
+                candidateNavigation: [.init(path: "c1.xhtml#a", title: "A")],
+                contentsURL: dir
+            )
+        }
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existingWithAnchors,
+                candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
+                contentsURL: dir
+            )
+        }
+        // Preserving both anchors (even with updated volume metadata) succeeds.
+        try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+            existing: existingWithAnchors,
+            candidateNavigation: [
+                .init(path: "c1.xhtml#a", title: "A", volumeTitle: "卷一"),
+                .init(path: "c1.xhtml#b", title: "B", volumeTitle: "卷一")
+            ],
+            contentsURL: dir
+        )
+
         // Empty candidate when old navigation was non-empty must throw.
         #expect(throws: (any Error).self) {
             try LocalBookLibraryWorker.validateEPUBCatalogCandidate(

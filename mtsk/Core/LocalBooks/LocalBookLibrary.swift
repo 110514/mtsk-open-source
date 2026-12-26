@@ -672,18 +672,27 @@ actor LocalBookLibraryWorker {
             throw LocalBookImportError.invalid("重新解析出的目录为空，已保留原目录。")
         }
         var existingReadableDocs = Set<String>()
+        var existingReadableFragmentPaths = Set<String>()
         for entry in existing.navigation {
             guard let target = try? LocalBookFiles.resource(entry.path, in: contentsURL),
                   FileManager.default.fileExists(atPath: target.path) else { continue }
-            existingReadableDocs.insert(String(LocalBookFiles.documentPath(entry.path)))
+            let doc = String(LocalBookFiles.documentPath(entry.path))
+            existingReadableDocs.insert(doc)
+            if entry.path.contains("#") {
+                existingReadableFragmentPaths.insert(entry.path)
+            }
         }
         guard !existingReadableDocs.isEmpty else { return }
         var candidateBook = existing
         candidateBook.navigation = candidateNavigation
-        let candidateDocs = Set(candidateBook.catalogEntries.map { String(LocalBookFiles.documentPath($0.path)) })
-        let missing = existingReadableDocs.subtracting(candidateDocs)
-        guard missing.isEmpty else {
-            throw LocalBookImportError.invalid("新目录缺少原有可读章节（\(missing.count) 处），已保留原目录。")
+        let candidateEntries = candidateBook.catalogEntries
+        let candidateDocs = Set(candidateEntries.map { String(LocalBookFiles.documentPath($0.path)) })
+        let missingDocs = existingReadableDocs.subtracting(candidateDocs)
+        let candidateExactPaths = Set(candidateEntries.map(\.path))
+        let missingAnchors = existingReadableFragmentPaths.subtracting(candidateExactPaths)
+        let missingCount = missingDocs.count + missingAnchors.count
+        guard missingCount == 0 else {
+            throw LocalBookImportError.invalid("新目录缺少原有可读章节（\(missingCount) 处），已保留原目录。")
         }
     }
 

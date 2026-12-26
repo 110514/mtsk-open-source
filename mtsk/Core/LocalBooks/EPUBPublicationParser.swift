@@ -724,7 +724,32 @@ enum EPUBPublicationParser {
             }
         }
 
-
+        if let nav = items.first(where: { hasToken("nav", in: $0.attributes["properties"]) }),
+           let href = nav.attributes["href"],
+           let navRes = try resolveResource(href, relativeTo: base, fileIndex: fileIndex),
+           let navData = try? Data(contentsOf: navRes.url),
+           let navHTML = LocalTextEncodingDecoder.decodeHTML(navData),
+           let document = try? SwiftSoup.parse(navHTML) {
+            let navElements = try document.select("nav").array()
+            if let toc = selectTOCNav(from: navElements) {
+                let navDir = navRes.url.deletingLastPathComponent()
+                let topLists = toc.children().array().filter {
+                    let tag = $0.tagName().lowercased()
+                    return tag == "ol" || tag == "ul"
+                }
+                if !topLists.isEmpty {
+                    for list in topLists {
+                        try collectNavList(list, inheritedVolume: nil, navDir: navDir, navFile: navRes.url)
+                    }
+                } else {
+                    for link in try toc.select("a[href]").array() {
+                        let rawTitle = try linkTitle(for: link)
+                        guard let rawTitle, !rawTitle.isEmpty else { continue }
+                        try appendNavigation(try link.attr("href"), title: rawTitle, relativeTo: navDir, documentFile: navRes.url)
+                    }
+                }
+            }
+        }
 
         return NavigationResult(navigation: navigation, titlesByRelativePath: titles, titlesByLowercasedPath: titlesLower)
     }
