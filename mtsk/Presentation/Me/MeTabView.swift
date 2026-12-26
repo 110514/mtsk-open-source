@@ -28,7 +28,6 @@ struct MeTabView: View {
     @State private var selectedDestination: MeDestination?
     @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
     @State private var showsDictionaryRules = false
-    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
     @AppStorage("bs_notifyOnUpdate") private var notifyOnUpdate = false
     @ObservedObject private var ttsProfiles = TTSProfileStore.shared
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
@@ -145,8 +144,6 @@ struct MeTabView: View {
                         .onChangeCompat(of: notifyOnUpdate) { enabled in
                             if enabled { BookshelfUpdateNotificationService.shared.requestAuthorizationIfNeeded() }
                         }
-                    Toggle(String(localized: "首页显示统计"), isOn: $showHomeReadingStats)
-                        .accessibilityIdentifier("settings.home.readingStatsTab")
                     Toggle("显示书架更新标记", isOn: $showsUpdateBadge)
                         .accessibilityIdentifier("settings.bookshelf.updateBadge")
                     Toggle("启动后继续上次阅读", isOn: $autoRead)

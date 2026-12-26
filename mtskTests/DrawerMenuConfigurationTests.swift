@@ -27,13 +27,14 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertEqual(config.sections[2].entries.map(\.id), ["settings", "about"])
 
         XCTAssertEqual(config.sections[1].entries.filter(\.isEnabled).map(\.id), [
-            "readingHistory", "siteManager", "rssSubscriptions", "cloudBackup", "lanReading"
+            "readingStats", "readingHistory", "siteManager", "themeManager",
+            "rssSubscriptions", "cloudBackup", "lanReading"
         ])
         XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.lanReading))
         XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.wifiTransfer))
-        XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.readingStats))
+        XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.readingStats))
         XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.cacheManagement))
-        XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.themeManager))
+        XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.themeManager))
         XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.settings))
         XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.about))
 
@@ -102,7 +103,7 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertEqual(config.sections.first(where: { $0.section == .more })?.entries.map(\.id), [
             "settings", "themeManager", "about"
         ])
-        XCTAssertFalse(config.isEnabled(DrawerMenuEntryID.themeManager))
+        XCTAssertTrue(config.isEnabled(DrawerMenuEntryID.themeManager))
 
         // 设置项可以跨分组拖动排序，但始终开启。
         let settingsIndex = try XCTUnwrap(flattenedIndex(DrawerMenuEntryID.settings, in: rows))
@@ -183,7 +184,7 @@ final class DrawerMenuConfigurationTests: XCTestCase {
 
         // 缺失的候选默认关闭，其余缺失项按默认值补全。
         XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.cacheManagement))
-        XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.themeManager))
+        XCTAssertTrue(decoded.isEnabled(DrawerMenuEntryID.themeManager))
         XCTAssertTrue(decoded.isEnabled(DrawerMenuEntryID.readingHistory))
         XCTAssertTrue(decoded.isEnabled(DrawerMenuEntryID.lanReading))
         XCTAssertFalse(decoded.isEnabled(DrawerMenuEntryID.wifiTransfer))
@@ -201,13 +202,15 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         var config = DrawerMenuConfiguration.standard(customGroups: [techGroup])
-        XCTAssertTrue(config.setEnabled(true, forEntryID: DrawerMenuEntryID.themeManager))
+        XCTAssertTrue(config.setEnabled(true, forEntryID: DrawerMenuEntryID.cacheManagement))
+        XCTAssertTrue(config.setEnabled(false, forEntryID: DrawerMenuEntryID.themeManager))
         XCTAssertTrue(config.setEnabled(false, forEntryID: DrawerMenuEntryID.about))
         config.save(to: defaults)
 
         let loaded = DrawerMenuConfiguration.current(customGroups: [techGroup], defaults: defaults)
         XCTAssertEqual(loaded, config)
-        XCTAssertTrue(loaded.isEnabled(DrawerMenuEntryID.themeManager))
+        XCTAssertTrue(loaded.isEnabled(DrawerMenuEntryID.cacheManagement))
+        XCTAssertFalse(loaded.isEnabled(DrawerMenuEntryID.themeManager))
         XCTAssertFalse(loaded.isEnabled(DrawerMenuEntryID.about))
 
         let encoded = try XCTUnwrap(loaded.encodedJSONString())
@@ -230,5 +233,87 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertNil(DrawerMenuItem(menuEntryID: "announcement", customGroups: []))
         XCTAssertNil(DrawerMenuItem(menuEntryID: "customShelf.missing", customGroups: [techGroup]))
         XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.cacheManagement, customGroups: [])?.title, "存储与缓存")
+    }
+
+    func testOneTimeDefaultToolsMigrationEnablesStatsAndThemePreservesCustomGroupsAndRespectsOptOut() throws {
+        // 1. 已有保存配置：一次性开启 readingStats / themeManager，保留自定义分组与其他开关。
+        let suiteName = "DrawerMenuConfigurationTests.migration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let savedJSON = """
+        {
+          "sections": [
+            {
+              "section": "shelves",
+              "entries": [
+                { "id": "defaultShelf", "isEnabled": true },
+                { "id": "customShelf.tech", "isEnabled": false },
+                { "id": "manageGroups", "isEnabled": true },
+                { "id": "shelfCustomization", "isEnabled": true }
+              ]
+            },
+            {
+              "section": "tools",
+              "entries": [
+                { "id": "readingStats", "isEnabled": false },
+                { "id": "readingHistory", "isEnabled": true },
+                { "id": "siteManager", "isEnabled": true },
+                { "id": "themeManager", "isEnabled": false },
+                { "id": "rssSubscriptions", "isEnabled": true },
+                { "id": "cloudBackup", "isEnabled": true },
+                { "id": "cacheManagement", "isEnabled": false },
+                { "id": "lanReading", "isEnabled": true },
+                { "id": "wifiTransfer", "isEnabled": false }
+              ]
+            },
+            {
+              "section": "more",
+              "entries": [
+                { "id": "settings", "isEnabled": true },
+                { "id": "about", "isEnabled": false }
+              ]
+            }
+          ]
+        }
+        """
+        defaults.set(savedJSON, forKey: DrawerMenuConfiguration.storageKey)
+
+        XCTAssertTrue(DrawerMenuConfiguration.migrateDefaultToolsIfNeeded(in: defaults))
+        XCTAssertTrue(defaults.bool(forKey: DrawerMenuConfiguration.defaultToolsMigrationKey))
+
+        let migrated = DrawerMenuConfiguration.current(customGroups: [techGroup], defaults: defaults)
+        XCTAssertTrue(migrated.isEnabled(DrawerMenuEntryID.readingStats))
+        XCTAssertTrue(migrated.isEnabled(DrawerMenuEntryID.themeManager))
+        XCTAssertEqual(migrated.entry(for: "customShelf.tech")?.isEnabled, false)
+        XCTAssertFalse(migrated.isEnabled(DrawerMenuEntryID.about))
+        XCTAssertFalse(migrated.isEnabled(DrawerMenuEntryID.cacheManagement))
+        XCTAssertFalse(DrawerMenuConfiguration.migrateDefaultToolsIfNeeded(in: defaults))
+
+        // 2. 迁移后用户主动关闭：后续启动不得再次强制开启。
+        var optedOut = migrated
+        XCTAssertTrue(optedOut.setEnabled(false, forEntryID: DrawerMenuEntryID.readingStats))
+        XCTAssertTrue(optedOut.setEnabled(false, forEntryID: DrawerMenuEntryID.themeManager))
+        optedOut.save(to: defaults)
+
+        XCTAssertFalse(DrawerMenuConfiguration.migrateDefaultToolsIfNeeded(in: defaults))
+        let reloaded = DrawerMenuConfiguration.current(customGroups: [techGroup], defaults: defaults)
+        XCTAssertFalse(reloaded.isEnabled(DrawerMenuEntryID.readingStats))
+        XCTAssertFalse(reloaded.isEnabled(DrawerMenuEntryID.themeManager))
+
+        // 3. 新装用户无历史记录：标记完成且不写入存储；后续主动关闭同样被保留。
+        let freshSuite = "DrawerMenuConfigurationTests.fresh.\(UUID().uuidString)"
+        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: freshSuite))
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+
+        XCTAssertFalse(DrawerMenuConfiguration.migrateDefaultToolsIfNeeded(in: freshDefaults))
+        XCTAssertTrue(freshDefaults.bool(forKey: DrawerMenuConfiguration.defaultToolsMigrationKey))
+        XCTAssertNil(freshDefaults.object(forKey: DrawerMenuConfiguration.storageKey))
+
+        var freshOptOut = DrawerMenuConfiguration.standard(customGroups: [])
+        XCTAssertTrue(freshOptOut.setEnabled(false, forEntryID: DrawerMenuEntryID.readingStats))
+        freshOptOut.save(to: freshDefaults)
+        XCTAssertFalse(DrawerMenuConfiguration.migrateDefaultToolsIfNeeded(in: freshDefaults))
+        XCTAssertFalse(DrawerMenuConfiguration.current(defaults: freshDefaults).isEnabled(DrawerMenuEntryID.readingStats))
     }
 }

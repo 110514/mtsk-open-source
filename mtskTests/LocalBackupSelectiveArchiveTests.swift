@@ -1309,8 +1309,16 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
 
     @MainActor
     func testAppSettingRegistryChannelScopesAndThreeRepresentativeSettings() throws {
-        // 整机/云端备份在原 136 键基础上新增抽屉菜单与书封自定义，本地选择性备份不包含损坏的旧别名键 `discover.prefersCurated`
-        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 138)
+        // 整机/云端备份在原 138 键基础上移除已下线的 `home.showReadingStatsTab`，本地选择性备份不包含损坏的旧别名键 `discover.prefersCurated`
+        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 137)
+        XCTAssertEqual(
+            try LocalBackupSettingPartition.validateSettingRecords(
+                [BackupSettingRecord(key: "home.showReadingStatsTab", kind: .bool, value: "false")],
+                allowedKeys: LocalBackupSettingPartition.bookshelfAndHomeSettingKeys,
+                rejectUnknownKeys: true
+            ),
+            []
+        )
         XCTAssertEqual(BackupSettingFormatLimits.settingKinds["drawer.menu.configuration.v1"], .string)
         XCTAssertEqual(BackupSettingFormatLimits.settingKinds["bs_shelfCoverCustomization"], .string)
         XCTAssertFalse(LocalBackupSettingPartition.allSelectableSettingKeys.contains("discover.prefersCurated"))
