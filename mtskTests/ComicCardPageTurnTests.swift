@@ -79,13 +79,13 @@ final class ComicCardPageTurnTests: XCTestCase {
     }
 
     func testForwardRevealedPageParallaxesAndBrightensFromShade() {
-        let mostlyCovered = ComicCardPageGeometry.layerState(forPosition: 0.94, width: width)
+        let mostlyCovered = ComicCardPageGeometry.layerState(forPosition: 0.94, width: width, isBottomPage: true)
         XCTAssertEqual(mostlyCovered.translationX, -(1 - 0.30) * 0.94 * width, accuracy: 0.001)
         XCTAssertEqual(mostlyCovered.shadeOpacity, 0.70 * 0.94, accuracy: 0.001)
         XCTAssertEqual(mostlyCovered.cornerRadius, 0.17 * width, accuracy: 0.001)
         XCTAssertEqual(mostlyCovered.zPosition, 1)
 
-        let mostlyRevealed = ComicCardPageGeometry.layerState(forPosition: 0.30, width: width)
+        let mostlyRevealed = ComicCardPageGeometry.layerState(forPosition: 0.30, width: width, isBottomPage: true)
         XCTAssertEqual(mostlyRevealed.translationX, -(1 - 0.30) * 0.30 * width, accuracy: 0.001)
         XCTAssertEqual(mostlyRevealed.shadeOpacity, 0.70 * 0.30, accuracy: 0.001)
         XCTAssertLessThan(mostlyRevealed.shadeOpacity, mostlyCovered.shadeOpacity)
@@ -93,7 +93,7 @@ final class ComicCardPageTurnTests: XCTestCase {
     }
 
     func testOutgoingPageFollowsFingerOnTopAndStaysBright() {
-        let outgoing = ComicCardPageGeometry.layerState(forPosition: -0.35, width: width)
+        let outgoing = ComicCardPageGeometry.layerState(forPosition: -0.35, width: width, isBottomPage: false)
         XCTAssertEqual(outgoing.translationX, 0, accuracy: 0.001)
         XCTAssertEqual(outgoing.shadeOpacity, 0, accuracy: 0.001)
         XCTAssertEqual(outgoing.cornerRadius, 0.17 * width, accuracy: 0.001)
@@ -101,14 +101,14 @@ final class ComicCardPageTurnTests: XCTestCase {
     }
 
     func testBackwardUnderlyingPageDarkensAsItBecomesMoreCovered() {
-        let mostlyCovered = ComicCardPageGeometry.layerState(forPosition: 0.80, width: width)
-        let mostlyVisible = ComicCardPageGeometry.layerState(forPosition: 0.20, width: width)
+        let mostlyCovered = ComicCardPageGeometry.layerState(forPosition: 0.80, width: width, isBottomPage: true)
+        let mostlyVisible = ComicCardPageGeometry.layerState(forPosition: 0.20, width: width, isBottomPage: true)
         XCTAssertEqual(mostlyCovered.shadeOpacity, 0.70 * 0.80, accuracy: 0.001)
         XCTAssertEqual(mostlyVisible.shadeOpacity, 0.70 * 0.20, accuracy: 0.001)
         XCTAssertGreaterThan(mostlyCovered.shadeOpacity, mostlyVisible.shadeOpacity)
         XCTAssertEqual(mostlyCovered.zPosition, 1)
         // 回翻时从左侧盖回的上一页与前进时滑出的当前页使用同一上层规则。
-        let incomingPrevious = ComicCardPageGeometry.layerState(forPosition: -0.4, width: width)
+        let incomingPrevious = ComicCardPageGeometry.layerState(forPosition: -0.4, width: width, isBottomPage: false)
         XCTAssertEqual(incomingPrevious.translationX, 0, accuracy: 0.001)
         XCTAssertEqual(incomingPrevious.shadeOpacity, 0, accuracy: 0.001)
         XCTAssertEqual(incomingPrevious.zPosition, 2)
@@ -119,7 +119,7 @@ final class ComicCardPageTurnTests: XCTestCase {
         let topPage = ComicCardPageGeometry.layerState(
             forPosition: 0.60,
             width: width,
-            isRightToLeft: true
+            isBottomPage: false
         )
         XCTAssertEqual(topPage.translationX, 0, accuracy: 0.001)
         XCTAssertEqual(topPage.shadeOpacity, 0, accuracy: 0.001)
@@ -130,7 +130,7 @@ final class ComicCardPageTurnTests: XCTestCase {
         let covered = ComicCardPageGeometry.layerState(
             forPosition: -0.80,
             width: width,
-            isRightToLeft: true
+            isBottomPage: true
         )
         XCTAssertEqual(covered.translationX, (1 - 0.30) * 0.80 * width, accuracy: 0.001)
         XCTAssertEqual(covered.shadeOpacity, 0.70 * 0.80, accuracy: 0.001)
@@ -140,7 +140,7 @@ final class ComicCardPageTurnTests: XCTestCase {
         let revealed = ComicCardPageGeometry.layerState(
             forPosition: -0.20,
             width: width,
-            isRightToLeft: true
+            isBottomPage: true
         )
         XCTAssertEqual(revealed.translationX, (1 - 0.30) * 0.20 * width, accuracy: 0.001)
         XCTAssertEqual(revealed.shadeOpacity, 0.70 * 0.20, accuracy: 0.001)
@@ -151,7 +151,7 @@ final class ComicCardPageTurnTests: XCTestCase {
         let rightTop = ComicCardPageGeometry.layerState(
             forPosition: 0.20,
             width: width,
-            isRightToLeft: true
+            isBottomPage: false
         )
         XCTAssertEqual(rightTop.zPosition, 2)
         XCTAssertEqual(rightTop.shadeOpacity, 0, accuracy: 0.001)
@@ -159,20 +159,35 @@ final class ComicCardPageTurnTests: XCTestCase {
 
     func testSettledAndOffscreenPagesHaveNoCardAppearance() {
         for position in [CGFloat(-2), -1, -0.0002, 0, 0.0002, 1, 2, .nan, .infinity] {
-            let state = ComicCardPageGeometry.layerState(forPosition: position, width: width)
+            let state = ComicCardPageGeometry.layerState(forPosition: position, width: width, isBottomPage: false)
             XCTAssertEqual(state, ComicCardPageLayerState(), "position \(position)")
         }
     }
 
-    func testNormalizedPositionUsesScrollViewportCoordinates() {
-        let offsetX: CGFloat = 42
-        let centerX = offsetX + 0.6 * width + width / 2
-        let position = ComicCardPageGeometry.normalizedPosition(
-            centerX: centerX,
+    func testCardUsesActualScreenCornerRadiusWhenAvailable() {
+        let bottom = ComicCardPageGeometry.layerState(
+            forPosition: 0.80,
             width: width,
-            contentOffsetX: offsetX
+            screenCornerRadius: 55,
+            isBottomPage: true
+        )
+        let top = ComicCardPageGeometry.layerState(
+            forPosition: -0.20,
+            width: width,
+            screenCornerRadius: 55,
+            isBottomPage: false
+        )
+        XCTAssertEqual(bottom.cornerRadius, 55, accuracy: 0.001)
+        XCTAssertEqual(top.cornerRadius, 55, accuracy: 0.001)
+    }
+
+    func testNormalizedPositionUsesVisualViewportCoordinates() {
+        let position = ComicCardPageGeometry.normalizedPosition(
+            centerX: width / 2 + 0.6 * width,
+            pageWidth: width,
+            viewportWidth: width
         )
         XCTAssertEqual(position ?? .nan, 0.6, accuracy: 0.0001)
-        XCTAssertNil(ComicCardPageGeometry.normalizedPosition(centerX: 0, width: 0, contentOffsetX: 0))
+        XCTAssertNil(ComicCardPageGeometry.normalizedPosition(centerX: 0, pageWidth: 0, viewportWidth: 0))
     }
 }

@@ -13,6 +13,7 @@ import UIKit
     weak var session: ComicReaderViewModel?
     @ObservedObject var settings: ComicReaderSettings
     @Binding var isChromeVisible: Bool
+    var comicBackgroundSystemIsDark: Bool = false
     var onTapCenter: () -> Void
     /// 菜单显示时开始滑动：收起菜单，滚动照常进行。
     var onSwipeWhileChromeVisible: () -> Void
@@ -44,6 +45,7 @@ import UIKit
         engine.fastScrollEnabled = settings.fastScroll
         engine.chapterHeaderStyle = settings.chapterHeaderStyle
         engine.comicBackground = settings.comicBackground
+        engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
     }
 
     func makeCoordinator() -> Coordinator {
@@ -141,6 +143,7 @@ import UIKit
     var isRightToLeft: Bool = false
     var isCardMode: Bool = false
     var comicBackground: ComicBackgroundColor = .system
+    var comicBackgroundSystemIsDark: Bool = false
     var onTapCenter: () -> Void
     /// 菜单显示时开始滑动翻页：收起菜单，翻页照常进行。
     var onSwipeWhileChromeVisible: () -> Void
@@ -164,6 +167,7 @@ import UIKit
         engine.isRightToLeft = isRightToLeft
         engine.isCardMode = isCardMode
         engine.comicBackground = comicBackground
+        engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
     }
 
     func makeCoordinator() -> Coordinator {

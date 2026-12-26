@@ -28,6 +28,24 @@ final class ComicBackgroundColorTests: XCTestCase {
         XCTAssertEqual(ComicBackgroundColor.white.interfaceStyle, .light)
         XCTAssertEqual(ComicBackgroundColor.offWhite.interfaceStyle, .light)
         XCTAssertEqual(ComicBackgroundColor.black.interfaceStyle, .dark)
+
+        // 跟随系统按真实设备明暗解析，不受阅读器外框强制明暗影响。
+        XCTAssertEqual(ComicBackgroundColor.system.resolvedInterfaceStyle(systemIsDark: false), .light)
+        XCTAssertEqual(ComicBackgroundColor.system.resolvedInterfaceStyle(systemIsDark: true), .dark)
+        XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.system.resolvedColor(systemIsDark: false)), 1, accuracy: 0.001)
+        XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.system.resolvedColor(systemIsDark: true)), 0, accuracy: 0.001)
+        XCTAssertEqual(ComicBackgroundColor.black.resolvedInterfaceStyle(systemIsDark: false), .dark)
+        XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.white.resolvedColor(systemIsDark: true)), 1, accuracy: 0.001)
+        // 手动选择的背景与系统明暗解耦，不会被设备夜间模式改写。
+        for isDark in [false, true] {
+            XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.white.resolvedColor(systemIsDark: isDark)), 1, accuracy: 0.001)
+            XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.offWhite.resolvedColor(systemIsDark: isDark)), 0.95, accuracy: 0.001)
+            XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.black.resolvedColor(systemIsDark: isDark)), 0, accuracy: 0.001)
+        }
+        XCTAssertNotEqual(
+            ComicBackgroundColor.system.secondaryTextColor(systemIsDark: false),
+            ComicBackgroundColor.system.secondaryTextColor(systemIsDark: true)
+        )
     }
 
     @MainActor

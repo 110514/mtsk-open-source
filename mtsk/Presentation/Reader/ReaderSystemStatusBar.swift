@@ -117,6 +117,8 @@ private struct ReaderSystemStatusBarModifier: ViewModifier {
     var isFullPlayerPresented = false
     var menuVisible = false
     var backgroundColor: Color?
+    /// 调用方已解析出的外框明暗；nil 时沿用环境明暗。
+    var resolvedColorScheme: ColorScheme?
     @Environment(\.colorScheme) private var inheritedScheme
     @AppStorage("r_statusBarStatus") private var storedMode = 0
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
@@ -127,7 +129,7 @@ private struct ReaderSystemStatusBarModifier: ViewModifier {
             storedVisibility: storedVisibility,
             menuVisible: menuVisible,
             backgroundColor: backgroundColor,
-            inheritedScheme: inheritedScheme
+            inheritedScheme: resolvedColorScheme ?? inheritedScheme
         )
         content.preference(key: ReaderSystemStatusBarPreference.self, value: isExiting ? nil : .init(
             hidden: resolved.hidden, colorScheme: resolved.colorScheme,
@@ -155,10 +157,20 @@ private struct ReaderSystemColorSchemeKey: EnvironmentKey {
     static let defaultValue: ColorScheme? = nil
 }
 
+private struct AppRootColorSchemeKey: EnvironmentKey {
+    static let defaultValue: ColorScheme? = nil
+}
+
 extension EnvironmentValues {
     var readerSystemColorScheme: ColorScheme? {
         get { self[ReaderSystemColorSchemeKey.self] }
         set { self[ReaderSystemColorSchemeKey.self] = newValue }
+    }
+
+    /// 根外观固定为日间/夜间或固定色主题时的方案；nil 表示自适应主题应跟随真实系统明暗。
+    var appRootColorScheme: ColorScheme? {
+        get { self[AppRootColorSchemeKey.self] }
+        set { self[AppRootColorSchemeKey.self] = newValue }
     }
 }
 
@@ -178,6 +190,7 @@ private struct ReaderSystemStatusBarHost: ViewModifier {
         // full-screen player inherit the device scheme for its own presentation.
         content
             .environment(\.colorScheme, followsSystem ? inheritedScheme : (defaultColorScheme ?? contentScheme ?? inheritedScheme))
+            .environment(\.appRootColorScheme, defaultColorScheme)
             .environment(\.readerSystemColorScheme, systemScheme)
             .statusBar(hidden: !followsSystem && readerAppearance?.hidden == true)
             .preferredColorScheme(followsSystem ? nil : (readerAppearance?.colorScheme ?? defaultColorScheme))
@@ -373,11 +386,12 @@ extension View {
 
     func readerSystemStatusBar(
         isExiting: Bool = false, followsSystemAppearance: Bool = false, isFullPlayerPresented: Bool = false,
-        menuVisible: Bool = false, backgroundColor: Color? = nil
+        menuVisible: Bool = false, backgroundColor: Color? = nil, resolvedColorScheme: ColorScheme? = nil
     ) -> some View {
         modifier(ReaderSystemStatusBarModifier(isExiting: isExiting, followsSystemAppearance: followsSystemAppearance,
                                                isFullPlayerPresented: isFullPlayerPresented,
-                                               menuVisible: menuVisible, backgroundColor: backgroundColor))
+                                               menuVisible: menuVisible, backgroundColor: backgroundColor,
+                                               resolvedColorScheme: resolvedColorScheme))
     }
 
     func readerSystemStatusBarHost(defaultColorScheme: ColorScheme?, isFullPlayerPresented: Bool = false) -> some View {

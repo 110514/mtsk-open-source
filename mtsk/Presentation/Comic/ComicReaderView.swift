@@ -24,6 +24,8 @@ import UIKit
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var inheritedColorScheme
+    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
+    @Environment(\.appRootColorScheme) private var appRootColorScheme
 
     /// 书名（参考顶栏标题）。
     let bookTitle: String
@@ -183,9 +185,12 @@ import UIKit
         .modifier(ReaderSafeAreaObserver(insets: $viewportSafeAreaInsets, hasMeasured: .constant(true)))
         .readerSystemStatusBar(
             isExiting: didRequestReaderExit,
+            followsSystemAppearance: samplesSystemAppearance,
             menuVisible: isChromeVisible || activePanel != nil,
-            backgroundColor: ReadingChromeStyle.background
+            backgroundColor: ReadingChromeStyle.background,
+            resolvedColorScheme: readerChromeColorScheme
         )
+        .environment(\.colorScheme, readerChromeColorScheme)
         .readerPersistentOverlaysHidden(readerPreferences.autoHideHomeIndicator && !isChromeVisible)
         .readerKeepScreenOn(readerPreferences.keepScreenOn, minutes: keepScreenOnMinutes)
         // 先收成容器：不然外层标识会盖掉子视图自己的（进度浮标被改名成 comic.session.*）。
@@ -225,6 +230,21 @@ import UIKit
 
     // MARK: - 内容引擎
 
+    /// 真实设备明暗：由阅读器宿主探针提供，独立于状态栏对外框的强制明暗。
+    private var deviceColorScheme: ColorScheme {
+        readerSystemColorScheme ?? inheritedColorScheme
+    }
+
+    /// 漫画外框明暗：经典皮肤固定深色；其余主题跟随 App 外观，App 跟随系统时随真实设备切换。
+    private var readerChromeColorScheme: ColorScheme {
+        AppSkinBehavior.active.comicForcesDarkScheme ? .dark : (appRootColorScheme ?? deviceColorScheme)
+    }
+
+    /// 自适应主题需要探针驱动外框跟随；固定外框时，仅「漫画背景」选择跟随系统才需要采样。
+    private var samplesSystemAppearance: Bool {
+        appRootColorScheme == nil || settings.comicBackground == .system
+    }
+
     /// 反转方向开关仅对平移与卡片生效。
     private var reversesPageTurnDirection: Bool {
         settings.pageTurn.supportsDirectionReversal && settings.reversePageTurnDirection
@@ -237,6 +257,7 @@ import UIKit
                 session: viewModel,
                 settings: settings,
                 isChromeVisible: $isChromeVisible,
+                comicBackgroundSystemIsDark: deviceColorScheme == .dark,
                 onTapCenter: toggleChrome,
                 onSwipeWhileChromeVisible: hideChrome,
                 onRequestChapter: { index in Task { await viewModel.loadScrollChapter(index) } }
@@ -249,6 +270,7 @@ import UIKit
                 isRightToLeft: reversesPageTurnDirection,
                 isCardMode: settings.pageTurn.isCard,
                 comicBackground: settings.comicBackground,
+                comicBackgroundSystemIsDark: deviceColorScheme == .dark,
                 onTapCenter: toggleChrome,
                 onSwipeWhileChromeVisible: hideChrome
             )
@@ -414,9 +436,9 @@ import UIKit
         )
     }
 
-    /// 经典皮肤下漫画 chrome 恒为深色（comicForcesDarkScheme）；纸墨皮肤跟随系统/App 明暗。
+    /// 经典皮肤下漫画 chrome 恒为深色（comicForcesDarkScheme）；其余主题随 App 外观与真实设备明暗切换。
     private var panelColorScheme: ColorScheme {
-        AppSkinBehavior.active.comicForcesDarkScheme ? .dark : inheritedColorScheme
+        readerChromeColorScheme
     }
 
     private func panelShell(for panel: ComicPanel) -> some View {

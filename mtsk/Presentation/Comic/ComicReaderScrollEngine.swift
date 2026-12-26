@@ -25,7 +25,9 @@ private final class NativeComicChapterFooter: UIControl {
         addSubview(label)
         spinner.hidesWhenStopped = true
         addSubview(spinner)
-        setTextColor(ComicBackgroundColor.system.secondaryTextColor)
+        setTextColor(ComicBackgroundColor.system.secondaryTextColor(
+            systemIsDark: UITraitCollection.current.userInterfaceStyle == .dark
+        ))
         isAccessibilityElement = true
         accessibilityIdentifier = "comic.nativeChapterFooter"
         setPhase(.idle)
@@ -542,6 +544,13 @@ final class ComicReaderScrollEngine: UIViewController {
     var comicBackground: ComicBackgroundColor = .system {
         didSet {
             guard oldValue != comicBackground, isViewLoaded else { return }
+            applyComicBackground()
+        }
+    }
+    /// 真实设备是否处于深色模式；仅「跟随系统」背景使用，独立于外框/状态栏的强制明暗。
+    var comicBackgroundSystemIsDark = false {
+        didSet {
+            guard oldValue != comicBackgroundSystemIsDark, isViewLoaded else { return }
             applyComicBackground()
         }
     }
@@ -1311,9 +1320,9 @@ extension ComicReaderScrollEngine: UITableViewDataSourcePrefetching {
 
 private extension ComicReaderScrollEngine {
     func applyComicBackground() {
-        comicBackground.apply(to: view)
-        comicBackground.apply(to: tableView)
-        nativeFooter.setTextColor(comicBackground.secondaryTextColor)
+        comicBackground.apply(to: view, systemIsDark: comicBackgroundSystemIsDark)
+        comicBackground.apply(to: tableView, systemIsDark: comicBackgroundSystemIsDark)
+        nativeFooter.setTextColor(comicBackground.secondaryTextColor(systemIsDark: comicBackgroundSystemIsDark))
     }
 
     func isCurrentImage(_ key: NSString, chapterIndex: Int, page: ComicPage, session: ComicReaderViewModel) -> Bool {
