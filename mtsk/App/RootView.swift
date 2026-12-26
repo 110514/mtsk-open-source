@@ -727,7 +727,7 @@ struct RootView: View {
                 case .announcement:
                     AnnouncementPage()
                 case .about:
-                    AboutPage(viewModel: makeMeViewModel())
+                    AboutPage()
                 case .shelfGroups:
                     let counts = shelfCounts
                     BookshelfGroupManagerView(
