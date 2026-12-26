@@ -7,7 +7,27 @@
 
 import SwiftUI
 
+/// 书籍列表保持懒加载。窄分屏和辅助字号使用单列，其他宽度由网格按实际提议宽度排版。
+struct AppBookFeedGrid<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.windowMetrics) private var window
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let minimum = AppWideLayout.feedColumnWidth(for: typeSize)
+        let sizing: GridItem.Size = window.width < minimum * 2
+            ? .flexible(minimum: 0)
+            : .adaptive(minimum: minimum)
+        LazyVGrid(columns: [GridItem(sizing, spacing: 0, alignment: .top)], spacing: 0) {
+            content()
+        }
+        .appReadableWidth(AppWideLayout.feedWidth)
+    }
+}
+
 struct AppBookFeedRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     static let dividerLeadingInset: CGFloat = AppSpacing.standard + AppBookCoverPreset.feedRow.size.width + AppSpacing.compact
 
     let item: SearchBookItem
@@ -15,7 +35,7 @@ struct AppBookFeedRow: View {
     var isInBookshelf: Bool = false
     var showsDescription: Bool = true
     var loadsCover: Bool = true
-    var onSelectOrigins: ((SearchBookItem) -> Void)? = nil
+    var showsOriginCount: Bool = true
 
     var body: some View {
         HStack(alignment: .top, spacing: AppSpacing.compact) {
@@ -28,53 +48,28 @@ struct AppBookFeedRow: View {
             )
 
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.bookName)
-                        .modifier(FeedRowTitleFont())
-                        .foregroundStyle(InkPaper.primaryStyle)
-                        .multilineTextAlignment(.leading)
-                        .modifier(AppTitleSafeRange(
-                            text: item.bookName,
-                            designSize: AppBookFeedRowAppearanceKind.active.usesDengxiaTitleStyle ? 17 : 16.5,
-                            weight: .semibold,
-                            preferredLines: 2,
-                            scaleFloor: 0.75
-                        ))
+                Text(item.bookName)
+                    .modifier(FeedRowTitleFont())
+                    .foregroundStyle(InkPaper.primaryStyle)
+                    .multilineTextAlignment(.leading)
+                    .modifier(AppTitleSafeRange(
+                        text: item.bookName,
+                        designSize: AppBookFeedRowAppearanceKind.active.usesDengxiaTitleStyle ? 17 : 16.5,
+                        weight: .semibold,
+                        preferredLines: 2,
+                        scaleFloor: typeSize.isAccessibilitySize ? 1 : 0.85
+                    ))
 
-                    if showsSourceName {
-                        badgePill(text: item.sourceName)
-                    }
-
-                    if item.originCount > 1 {
-                        badgePill(text: String(localized: "来自 \(item.originCount) 个源"))
-                            .onTapGesture {
-                                onSelectOrigins?(item)
-                            }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityHint("查看全部来源")
-                    }
-
-                    if isInBookshelf {
-                        switch AppBookFeedRowAppearanceKind.active {
-                        case .dengxia:
-                            Text("在书架")
-                                .appFont(size: 11)
-                                .foregroundStyle(InkPaper.accent)
-                        case .ink:
-                            Text("在书架")
-                                .appFont(size: 11, weight: .semibold)
-                                .foregroundStyle(InkPaper.accent)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule(style: .continuous).fill(InkPaper.accentSoft))
-                        case .classic:
-                            Text("在书架")
-                                .appFont(size: 11, weight: .medium)
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(AppPalette.selectionAccent)
-                                .clipShape(Capsule())
+                if isInBookshelf || showsSourceName || (showsOriginCount && item.originCount > 1) {
+                    HStack(spacing: AppSpacing.small) {
+                        if isInBookshelf {
+                            shelfBadge.fixedSize()
+                        }
+                        if showsSourceName {
+                            badgePill(text: item.sourceName)
+                        }
+                        if showsOriginCount, item.originCount > 1 {
+                            badgePill(text: String(localized: "来自 \(item.originCount) 个源"))
                         }
                     }
                 }
@@ -83,7 +78,7 @@ struct AppBookFeedRow: View {
                     Text(meta)
                         .appFont(size: 13)
                         .foregroundStyle(InkPaper.secondaryStyle)
-                        .lineLimit(1)
+                        .lineLimit(typeSize >= .xxLarge ? 2 : 1)
                 }
 
                 if showsDescription,
@@ -99,17 +94,41 @@ struct AppBookFeedRow: View {
                     Text(chapterText)
                         .appFont(size: 12.5)
                         .foregroundStyle(AppBookFeedRowAppearanceKind.active.chapterColor)
-                        .lineLimit(1)
+                        .lineLimit(typeSize >= .xxLarge ? 2 : 1)
                 }
             }
-            .padding(.vertical, 1)
-
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.leading)
         }
         .padding(.horizontal, AppSpacing.standard)
         .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilitySummary)
+    }
+
+    @ViewBuilder
+    private var shelfBadge: some View {
+        switch AppBookFeedRowAppearanceKind.active {
+        case .dengxia:
+            Text("在书架")
+                .appFont(size: 11)
+                .foregroundStyle(InkPaper.accent)
+        case .ink:
+            Text("在书架")
+                .appFont(size: 11, weight: .semibold)
+                .foregroundStyle(InkPaper.accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule(style: .continuous).fill(InkPaper.accentSoft))
+        case .classic:
+            Text("在书架")
+                .appFont(size: 11, weight: .medium)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(AppPalette.selectionAccent)
+                .clipShape(Capsule())
+        }
     }
 
     @ViewBuilder
@@ -141,7 +160,7 @@ struct AppBookFeedRow: View {
 
     private var metadataText: String? {
         var parts: [String] = []
-        // 这一行是单行的「作者 · 分类 · 状态 · 字数」，书源可能把多个值用换行拼进同一个字段，
+        // 这一行是「作者 · 分类 · 状态 · 字数」，书源可能把多个值用换行拼进同一个字段，
         // 不折叠的话渲染会停在第一个换行处，后面的分类和状态就看不见了。
         if let author = item.author?.nonEmptySingleLine {
             parts.append(author)
@@ -179,7 +198,7 @@ struct AppBookFeedRow: View {
         if showsSourceName {
             fragments.append(String(localized: "来源：\(item.sourceName)"))
         }
-        if item.originCount > 1 {
+        if showsOriginCount, item.originCount > 1 {
             fragments.append(String(localized: "来自 \(item.originCount) 个书源"))
         }
         if let chapterText {

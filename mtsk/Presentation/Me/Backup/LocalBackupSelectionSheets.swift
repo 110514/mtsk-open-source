@@ -122,8 +122,7 @@ private struct LocalBackupInventoryList: View {
                         .font(.footnote).foregroundStyle(Color.skin(.secondaryText))
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
         }
     }
 }
@@ -464,8 +463,7 @@ struct LocalBackupRestoreSheet: View {
                         .font(.footnote).foregroundStyle(Color.skin(.secondaryText))
                 }
             }
-            .appReadableListWidth()
-            .inkScrollBackground()
+            .appSettingsSurface()
             .background(
                 NavigationLink(
                     isActive: $isReviewPresented,
@@ -537,8 +535,7 @@ private struct LocalBackupRestoreReviewView: View {
                 footer: { Text("此处是预览，点击右上角「恢复」后才会写入本机数据。") }
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("确认恢复")
         .navigationBarTitleDisplayMode(.inline)

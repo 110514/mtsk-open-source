@@ -49,7 +49,7 @@ struct LocalBookshelfSection: View {
     }
 
     private var listColumns: [GridItem] {
-        ShelfCustomRowMetrics.columns(for: viewportWidth)
+        ShelfCustomRowMetrics.columns(for: viewportWidth, size: rowTypeSize)
     }
 
     private var displayedBooks: [LocalBook] {

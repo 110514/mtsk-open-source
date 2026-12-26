@@ -144,15 +144,16 @@ struct ContributorStrip: View {
             NavigationLink {
                 ContributorList(snapshot: snapshot)
             } label: {
-                HStack {
+                AppAdaptivePair {
                     Text("开源贡献者").font(.headline)
-                    Spacer()
+                } second: {
                     HStack(spacing: 4) {
                         Text("全部 \(snapshot.people.count) 人")
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                     }.font(.subheadline).foregroundStyle(AppPalette.accent)
                 }
-                .frame(minHeight: 44).padding(.horizontal, 16).contentShape(Rectangle())
+                .padding(.horizontal, AppSpacing.standard)
+                .appControlTarget()
             }
             .accessibilityIdentifier("about.contributors")
             ScrollView(.horizontal, showsIndicators: false) {
@@ -229,8 +230,11 @@ private struct ContributorList: View {
                     .font(.footnote).foregroundStyle(InkPaper.secondaryText).frame(minHeight: 44)
             }
             Text("也感谢每一位反馈问题、参与测试的读者。").font(.subheadline)
-            Link("参与贡献", destination: ContributorSnapshot.repository.appendingPathComponent("blob/main/CONTRIBUTING.md"))
-                .foregroundStyle(AppPalette.accent)
+            Link(destination: ContributorSnapshot.repository.appendingPathComponent("blob/main/CONTRIBUTING.md")) {
+                Text("参与贡献")
+                    .foregroundStyle(AppPalette.accent)
+                    .appControlTarget()
+            }
         }
         .navigationTitle("开源贡献者")
         .toolbar {
@@ -324,10 +328,14 @@ private struct ContributionChart: View {
                     NavigationLink {
                         ContributionHistory(snapshot: snapshot, day: day)
                     } label: {
-                        HStack { Text(day.date); Spacer(); Text("\(day.count) 次提交") }
+                        AppAdaptivePair {
+                            Text(day.date)
+                        } second: {
+                            Text("\(day.count) 次提交").monospacedDigit()
+                        }
                     }
                 }
-                .navigationTitle("每日提交").inkScrollBackground()
+                .navigationTitle("每日提交").appSettingsSurface()
             } label: {
                 HStack {
                     Text(snapshot.daily.first?.label ?? "")
@@ -337,24 +345,45 @@ private struct ContributionChart: View {
                     Spacer()
                     Text(snapshot.daily.last?.label ?? "")
                 }
-                .font(.caption).foregroundStyle(InkPaper.secondaryText).padding(.vertical, 8)
-                .contentShape(Rectangle())
+                .font(.caption).foregroundStyle(InkPaper.secondaryText)
+                .appControlTarget()
             }
+            .accessibilityLabel("每日提交")
+            .accessibilityIdentifier("contributions.days")
         }.padding(.horizontal, 18).padding(.bottom, 6)
     }
 }
 
 private struct ContributionTotals: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let snapshot: ContributorSnapshot
     let person: ContributorSnapshot.Person?
 
     var body: some View {
-        HStack(spacing: 0) {
-            total(pulls: false, count: person?.commits ?? snapshot.totalCommits)
-            Divider().frame(height: 38)
-            total(pulls: true, count: person?.merged ?? snapshot.totalMerged)
+        Group {
+            if typeSize >= .xxLarge {
+                VStack(spacing: AppSpacing.compact) {
+                    commits
+                    Divider().padding(.horizontal, AppSpacing.standard)
+                    merged
+                }
+            } else {
+                HStack(spacing: 0) {
+                    commits
+                    Divider().frame(height: 38)
+                    merged
+                }
+            }
         }
         .padding(.vertical, 14)
+    }
+
+    private var commits: some View {
+        total(pulls: false, count: person?.commits ?? snapshot.totalCommits)
+    }
+
+    private var merged: some View {
+        total(pulls: true, count: person?.merged ?? snapshot.totalMerged)
     }
 
     private func total(pulls: Bool, count: Int) -> some View {
@@ -435,9 +464,9 @@ private struct ContributorDetail: View {
     private var changes: some View {
         Button { showsInfo = true } label: {
             VStack(spacing: 10) {
-                HStack {
+                AppAdaptivePair {
                     Text("新增 +\(person.additions) 行").foregroundStyle(ContributionInk.added)
-                    Spacer()
+                } second: {
                     Text("删除 −\(person.deletions) 行").foregroundStyle(ContributionInk.removed)
                 }
                 .font(.footnote.weight(.medium)).monospacedDigit()
@@ -566,8 +595,10 @@ private struct ContributionHistory: View {
             let rows = entries
             let total = day?.count ?? (pulls ? person?.merged ?? snapshot.totalMerged : person?.commits ?? snapshot.totalCommits)
             if total == 0 {
-                Text(pulls ? "暂无已合并的 PR" : "当天没有提交").foregroundStyle(InkPaper.secondaryText)
-                    .padding(.top, 24)
+                let emptyMessage: LocalizedStringKey = pulls ? "暂无已合并的 PR" : (day == nil ? "暂无提交记录" : "当天没有提交")
+                Text(emptyMessage)
+                    .foregroundStyle(InkPaper.secondaryText)
+                    .padding(.top, AppSpacing.extraLarge)
             } else {
                 if rows.count < total {
                     Text("已缓存 \(rows.count) 条，共 \(total) 条。完整记录请前往 GitHub。")

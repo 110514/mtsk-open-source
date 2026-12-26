@@ -39210,6 +39210,28 @@
         }
       }
     },
+    "暂无提交记录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No commits yet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无提交记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暫無提交記錄"
+          }
+        }
+      }
+    },
     "暂无已合并的 PR" : {
       "localizations" : {
         "en" : {

@@ -592,10 +592,11 @@ struct HomeDockHeader<Trailing: View>: View {
             HStack(alignment: .center, spacing: 8) {
                 titleText
                     .foregroundStyle(InkPaper.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                trailing()
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.9)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: AppSpacing.xSmall)
+                trailing().layoutPriority(1)
             }
             .frame(minHeight: homeDockHeaderRowHeight)
 

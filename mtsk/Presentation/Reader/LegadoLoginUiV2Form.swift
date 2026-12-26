@@ -43,7 +43,7 @@ struct LegadoLoginUiV2Form: View {
                 Text("仅清除当前书源保存的登录资料和会话。")
             }
         }
-        .appReadableListWidth()
+        .appSettingsSurface()
         .task { await session.start() }
         .onChange(of: session.isClosed) { closed in
             if closed { onClosed() }

@@ -297,15 +297,19 @@ struct AboutPage: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon).font(.system(size: 19)).frame(width: 24).foregroundStyle(AppPalette.accent)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).fixedSize(horizontal: false, vertical: true)
-                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(InkPaper.secondaryText) }
+                AppAdaptivePair {
+                    VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
+                        Text(title)
+                        if let subtitle {
+                            Text(subtitle).font(.footnote).foregroundStyle(InkPaper.secondaryText)
+                        }
+                    }
+                } second: {
+                    if let detail {
+                        Text(detail).font(.subheadline).foregroundStyle(InkPaper.secondaryText)
+                    }
                 }
-                Spacer(minLength: 0)
-                if let detail {
-                    Text(detail).font(.subheadline).foregroundStyle(InkPaper.secondaryText)
-                        .multilineTextAlignment(.trailing).layoutPriority(-1)
-                }
+                .multilineTextAlignment(.leading)
                 AboutChevron(external: url != nil)
             }
             .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 54)

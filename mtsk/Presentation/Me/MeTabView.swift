@@ -272,32 +272,29 @@ struct MeTabView: View {
     }
 
     private var ttsSettingsRowLabel: some View {
-        HStack {
-            Text("听书设置").foregroundStyle(.primary).lineLimit(1)
-            Spacer()
-            Text(ttsProfiles.activeProfile.name).foregroundStyle(.secondary).lineLimit(1)
+        AppAdaptivePair {
+            Text("听书设置").foregroundStyle(.primary)
+        } second: {
+            Text(ttsProfiles.activeProfile.name).foregroundStyle(.secondary)
         }
+        .multilineTextAlignment(.leading)
     }
 
-    private func settingsRow(title: String, value: String? = nil, destination: MeDestination) -> some View {
+    private func settingsRow(title: String, destination: MeDestination) -> some View {
         Button {
             openDestination(destination)
         } label: {
-            HStack {
+            HStack(spacing: AppSpacing.compact) {
                 Text(title)
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer()
-                if let value, !value.isEmpty {
-                    Text(value)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppRowHighlightButtonStyle())
@@ -346,10 +343,10 @@ private struct MeTabChromeModifier: ViewModifier {
     @ViewBuilder
     private func applySurface<V: View>(_ view: V) -> some View {
         if transparentSurface {
-            let sized = view.frame(maxWidth: AppWideLayout.listWidth).frame(maxWidth: .infinity)
+            let sized = view.appReadableWidth(AppWideLayout.listWidth)
             if #available(iOS 16.0, *) { sized.scrollContentBackground(.hidden) } else { sized }
         } else {
-            view.appReadableListWidth().inkScrollBackground()
+            view.appSettingsSurface()
         }
     }
 
@@ -649,7 +646,7 @@ private struct ReaderSettingsPage: View {
                            action: { onOpenInteraction?() }, label: { readerInteractionRowLabel }, destination: { ReaderInteractionSettingsPage() })
             }
         }
-        .appReadableListWidth()
+        .appSettingsSurface()
         .sheet(item: $appearanceManagerMode) { mode in
             ReaderAppearanceManager(fontName: fontNameBinding, themeIndex: $themeIndex, mode: mode)
         }
@@ -678,7 +675,6 @@ private struct ReaderSettingsPage: View {
         )
         .onAppear { appearancePreferences.syncStandardPreferencesFromDefaults() }
         .onDisappear { themeSelectionTask?.cancel() }
-        .inkScrollBackground()
         .navigationTitle("文本阅读")
         .pageLifecycleLog("ReaderSettingsPage") {
             "fontSize=\(Int(appearancePreferences.fontSize)) lineSpacing=\(Int(appearancePreferences.lineSpacing)) headIndent=\(Int(appearancePreferences.headIndentCharacters))"
@@ -727,8 +723,7 @@ private struct SearchSettingsPage: View {
                 Text("先按书源权重，同权重时优先本机阅读过书籍较多的书源；不缩减搜索范围。此排序不使用其他用户的数据。")
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("搜索设置")
         .pageLifecycleLog("SearchSettingsPage") {
             "history=\(showSearchHistory) related=\(showSearchRel)"
@@ -778,8 +773,7 @@ private struct BookshelfSettingsPage: View {
                 Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新时间’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("书架设置")
         .pageLifecycleLog("BookshelfSettingsPage") {
             "autoRead=\(autoRead) sort=\(sortTypeRaw) update=\(updateTypeRaw) notify=\(notifyOnUpdate)"
@@ -824,8 +818,7 @@ private struct ComicReaderSettingsPage: View {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showScrollIndicator), isOn: $showScrollIndicator)
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("漫画阅读")
         .pageLifecycleLog("ComicReaderSettingsPage") {
             "fastScroll=\(fastScroll) showDivider=\(showDivider)"
@@ -937,8 +930,7 @@ private struct CacheManagementPage: View {
                 Text("将一次性清理临时缓存（封面、朗读音频）、离线下载（正文与漫画图片）以及搜索历史；正在使用的朗读音频会保留。")
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("存储与缓存")
         .task { await viewModel.loadSummary() }
         .alert(
@@ -975,9 +967,9 @@ private struct CacheManagementPage: View {
     }
 
     private func statRow(_ title: String, value: String) -> some View {
-        HStack {
+        AppAdaptivePair {
             Text(title)
-            Spacer()
+        } second: {
             Text(value)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()

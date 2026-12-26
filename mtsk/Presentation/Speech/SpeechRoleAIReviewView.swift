@@ -27,6 +27,7 @@ struct SpeechRoleAIReviewView: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .navigationTitle("待确认对白")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

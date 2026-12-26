@@ -106,9 +106,8 @@ struct PremiumPaywallView: View {
                      ? String(localized: Self.subscriptionTerms) : String(localized: "终身版为一次性购买，不会自动续费。购买由 App Store 处理。"))
             }
         }
-        .appReadableListWidth()
         .listStyle(.insetGrouped)
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("红笺墨语 Pro")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -173,9 +172,9 @@ struct PremiumPaywallView: View {
             Button {
                 Task { await store.purchase(product) }
             } label: {
-                HStack(spacing: 12) {
+                AppAdaptivePair {
                     productTitle(info.displayName, period: info.periodDescription, isSubscription: product.isSubscription)
-                    Spacer()
+                } second: {
                     if store.purchasingProductID == product.rawValue {
                         ProgressView()
                     } else {
@@ -188,14 +187,16 @@ struct PremiumPaywallView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .multilineTextAlignment(.leading)
+                .appControlTarget()
             }
             .disabled(store.purchasingProductID != nil || store.isRestoring)
             .accessibilityIdentifier("premium.buy.\(product.rawValue)")
         } else {
             // 商品没加载到时不是按钮：「重试」要能点，不能被禁用的购买按钮连带禁掉。
-            HStack(spacing: 12) {
+            AppAdaptivePair {
                 productTitle(Self.fallbackName(product), period: nil, isSubscription: product.isSubscription)
-                Spacer()
+            } second: {
                 priceStatus
             }
             .padding(.vertical, 2)

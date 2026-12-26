@@ -91,11 +91,11 @@ struct DiscoverSourcePickerView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .inkScrollBackground()
             .overlay(alignment: .trailing) {
                 sectionIndex(groups, proxy: proxy)
                     .padding(.trailing, 2)
             }
+            .appSettingsSurface()
             .onAppear {
                 guard !hasInitialScrolled else { return }
                 scrollToTarget(sourceID: locatableTargetAlias, proxy: proxy, animated: true)

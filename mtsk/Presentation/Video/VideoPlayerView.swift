@@ -279,7 +279,7 @@ struct VideoPlayerView: View {
     private func topBar(mode: VideoPlayerLayoutMode) -> some View {
         let fullscreen = mode.isFullscreen
         let landscape = mode.isLandscape
-        return HStack(spacing: 14) {
+        return HStack(spacing: AppSpacing.xSmall) {
             Button {
                 if fullscreen {
                     toggleFullscreen(currentlyFullscreen: true, landscape: landscape)
@@ -287,7 +287,7 @@ struct VideoPlayerView: View {
                     requestExit()
                 }
             } label: {
-                Image(systemName: "chevron.left").font(.system(size: 18, weight: .semibold)).frame(width: 32, height: 32)
+                Image(systemName: "chevron.backward").font(.system(size: 18, weight: .semibold)).appControlTarget()
             }
             .accessibilityLabel(fullscreen ? "退出全屏" : "返回")
             VStack(alignment: .leading, spacing: 1) {
@@ -299,7 +299,8 @@ struct VideoPlayerView: View {
             Spacer(minLength: 8)
             if surface.isPictureInPictureSupported {
                 Button { surface.togglePictureInPicture() } label: {
-                    Image(systemName: surface.isPictureInPictureActive ? "pip.exit" : "pip.enter").font(.system(size: 17))
+                    Image(systemName: surface.isPictureInPictureActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 17)).appControlTarget()
                 }
                 .disabled(!surface.isPictureInPicturePossible)
                 .opacity(surface.isPictureInPicturePossible ? 1 : 0.4)
@@ -316,7 +317,7 @@ struct VideoPlayerView: View {
                     Button { openWeb() } label: { Label("网页播放", systemImage: "safari") }
                 }
             } label: {
-                Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).frame(width: 30, height: 30)
+                Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).appControlTarget()
             }
             .accessibilityLabel("更多")
         }
@@ -368,6 +369,7 @@ struct VideoPlayerView: View {
                 .padding(.horizontal, 8)
                 .frame(height: 26)
                 .background(Capsule().strokeBorder(.white.opacity(0.6), lineWidth: 1))
+                .appControlTarget()
         }
         .accessibilityLabel("播放速度")
     }
@@ -396,18 +398,19 @@ struct VideoPlayerView: View {
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.75))
             if mode.showsBottomEpisodeButton, viewModel.hasMultipleEpisodes {
-                Button("选集") {
+                Button {
                     showsEpisodeDrawer = true
                     controlsVisible = false
+                } label: {
+                    Text("选集").appChromeFont(size: 14, weight: .semibold).appControlTarget()
                 }
-                .font(.system(size: 14, weight: .semibold))
             }
             Button {
                 toggleFullscreen(currentlyFullscreen: fullscreen, landscape: landscape)
             } label: {
                 Image(systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 30, height: 30)
+                    .appControlTarget()
             }
             .accessibilityLabel(fullscreen ? "退出全屏" : "全屏")
         }
@@ -490,6 +493,7 @@ struct VideoPlayerView: View {
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .background(Circle().fill(.black.opacity(0.35)))
+                .appControlTarget()
         }
         .accessibilityLabel(isLocked ? "解锁屏幕" : "锁定屏幕")
     }
@@ -575,7 +579,7 @@ struct VideoPlayerView: View {
                                     .font(.system(size: 14, weight: current ? .semibold : .regular))
                                     .foregroundStyle(current ? Color.accentColor : .white)
                                     .padding(.horizontal, 14)
-                                    .frame(height: 40)
+                                    .frame(minHeight: AppControlMetrics.minimumTouchTarget)
                                     .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(current ? 0.14 : 0.06)))
                                 }
                                 .id(episode.id)
@@ -725,7 +729,7 @@ private struct VideoScrubber: View {
             )
             .animation(.easeOut(duration: 0.15), value: isDragging)
         }
-        .frame(height: 28)
+        .frame(height: AppControlMetrics.minimumTouchTarget)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(VideoPlayerViewModel.timeText(current)) / \(VideoPlayerViewModel.timeText(duration))")
@@ -747,6 +751,7 @@ private struct VideoScrubber: View {
 // MARK: - 竖屏剧集面板
 
 private struct VideoEpisodePanel: View {
+    @ScaledMetric(relativeTo: .footnote) private var cellWidth: CGFloat = 76
     @ObservedObject var viewModel: VideoPlayerViewModel
 
     var body: some View {
@@ -771,14 +776,15 @@ private struct VideoEpisodePanel: View {
                             Text("共 \(viewModel.episodes.count) 集").font(.footnote).foregroundStyle(.secondary)
                             Spacer()
                         }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: cellWidth), spacing: 10)], spacing: 10) {
                             ForEach(viewModel.episodes, id: \.id) { episode in
                                 episodeCell(episode)
                             }
                         }
                     }
                 }
-                .padding(16)
+                .padding(AppSpacing.standard)
+                .appReadableWidth(AppWideLayout.listWidth)
             }
             .onAppear { reader.scrollTo(viewModel.currentChapter.id, anchor: .center) }
             .onChange(of: viewModel.episodes.count) { _ in reader.scrollTo(viewModel.currentChapter.id, anchor: .center) }
@@ -792,12 +798,12 @@ private struct VideoEpisodePanel: View {
         } label: {
             HStack(spacing: 4) {
                 if current { Image(systemName: "waveform").font(.system(size: 10, weight: .bold)) }
-                Text(viewModel.episodeLabel(episode)).lineLimit(1).minimumScaleFactor(0.8)
+                Text(viewModel.episodeLabel(episode)).lineLimit(2).minimumScaleFactor(0.9)
             }
-            .font(.system(size: 13, weight: current ? .semibold : .regular))
+            .appFont(size: 13, weight: current ? .semibold : .regular)
             .foregroundStyle(current ? Color.accentColor : .primary)
             .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 40)
+            .frame(maxWidth: .infinity, minHeight: AppControlMetrics.minimumTouchTarget)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(current ? Color.accentColor.opacity(0.12) : Color(uiColor: .secondarySystemBackground))

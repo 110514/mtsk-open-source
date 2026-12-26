@@ -247,6 +247,7 @@ struct ThemeWorkshopView: View {
                     Text("复制后可在电脑上粘贴给 AI。修改后将 JSON 存为 UTF-8 文件，传回手机导入。更换 id 可保留原件。")
                 }
             }
+            .appSettingsSurface()
             .navigationTitle(draft.originalID == nil ? "创作主题" : "编辑主题")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
