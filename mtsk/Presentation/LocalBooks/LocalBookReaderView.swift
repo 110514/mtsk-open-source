@@ -377,6 +377,19 @@ struct LocalBookReaderView: View {
                             ? ReaderPageInfoText.chapterPage(pageIndex: chapter, totalPages: max(chapterCount, 1))
                             : ReaderPageInfoText.chapterPage(pageIndex: visiblePage, totalPages: max(visiblePageCount, 1))
                         let bookProgressText = String(format: "%.1f%%", min(max(bookProgress, 0), 1) * 100)
+                        let bookPageText: String? = usesPageControls
+                            ? ReaderBookPageNumber.text(
+                                chapterIndex: chapter,
+                                pageIndex: 0,
+                                knownChapterPageCounts: [chapter: 1],
+                                totalChapterCount: max(chapterCount, 1)
+                            )
+                            : ReaderBookPageNumber.text(
+                                chapterIndex: chapter,
+                                pageIndex: visiblePage,
+                                knownChapterPageCounts: [chapter: max(visiblePageCount, 1)],
+                                totalChapterCount: max(chapterCount, 1)
+                            )
                         let snapshot = ReaderPageInfoSnapshot(
                             clockText: ReaderPageInfoText.clock(context.date),
                             batteryLevel: UIDevice.current.batteryLevel >= 0 ? UIDevice.current.batteryLevel : nil
@@ -401,6 +414,7 @@ struct LocalBookReaderView: View {
                                 totalPages: max(usesPageControls ? chapterCount : visiblePageCount, 1)
                             ),
                             bookTitle: book.title,
+                            bookPageText: bookPageText,
                             isChapterFirstPage: (usesPageControls ? chapter : visiblePage) == 0
                         )
                     }
@@ -1462,7 +1476,9 @@ struct LocalBookReaderView: View {
             currentPageNumber: visiblePage + 1,
             totalPageCount: max(visiblePageCount, 1),
             bookProgress: bookProgress,
-            bookTitle: book.title
+            bookTitle: book.title,
+            chapterIndex: chapter,
+            chapterCount: max(chapterCount, 1)
         )
         typographyEditorSession = LocalTypographyEditorSession(
             context: context,

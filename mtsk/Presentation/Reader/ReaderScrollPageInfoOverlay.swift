@@ -4,7 +4,7 @@
 //
 //  连续滚动模式与排版实时预览共用的 SwiftUI 页眉/页脚覆盖层。
 //  与 UIKit 分页内核（MTSKReadPageViewController）共用同一套 ReaderViewportLayout、
-//  ReaderPageHeaderStyle、ReaderPageFooterStyle 与 ReaderPageFooterLayoutMetrics，
+//  ReaderPageHeaderStyle、ReaderPageFooterStyle 与 ReaderPageBarLayoutSolver，
 //  确保分页、滚动和预览 1:1 一致。
 //
 
@@ -13,7 +13,6 @@ import UIKit
 
 struct ReaderScrollPageInfoOverlay: View {
     let chapterTitle: String
-    let progressText: String
     let visibility: ReaderPageInfoVisibility
     let widgetInsets: ReaderPageWidgetInsets
     let snapshot: ReaderPageInfoSnapshot
@@ -28,50 +27,10 @@ struct ReaderScrollPageInfoOverlay: View {
     let chapterPageText: String
     let chapterProgressText: String
     let bookProgressText: String
-    /// 全书页码文案（异步估算就绪后才有值；nil 时该模块不显示）。
+    /// 全书页码文案（估算就绪后才有值；nil 时该模块不显示）。
     let bookPageText: String?
     /// 当前页是否章节首页：决定书名模块显示与首页隐藏章节标题。
     let isChapterFirstPage: Bool
-
-    init(
-        chapterTitle: String,
-        progressText: String,
-        visibility: ReaderPageInfoVisibility,
-        widgetInsets: ReaderPageWidgetInsets,
-        snapshot: ReaderPageInfoSnapshot,
-        safeAreaInsets: UIEdgeInsets,
-        fontSize: CGFloat = 20,
-        textColor: Color,
-        viewportLayout: ReaderViewportLayout? = nil,
-        ignoresSafeArea: Bool = true,
-        showsAccessibilityIdentifiers: Bool = true,
-        bookTitle: String = "",
-        chapterPageText: String = "",
-        chapterProgressText: String = "",
-        bookProgressText: String = "",
-        bookPageText: String? = nil,
-        isChapterFirstPage: Bool = true
-    ) {
-        self.chapterTitle = chapterTitle
-        self.progressText = progressText
-        self.visibility = visibility
-        self.widgetInsets = widgetInsets
-        self.snapshot = snapshot
-        self.safeAreaInsets = safeAreaInsets
-        self.fontSize = fontSize
-        self.textColor = textColor
-        self.viewportLayout = viewportLayout
-        self.ignoresSafeArea = ignoresSafeArea
-        self.showsAccessibilityIdentifiers = showsAccessibilityIdentifiers
-        self.bookTitle = bookTitle
-        // 旧调用只传合并后的 progressText 时，回退给「章节页码」模块，保持默认外观不变
-        self.chapterPageText = (chapterPageText.isEmpty && bookProgressText.isEmpty && !progressText.isEmpty)
-            ? progressText : chapterPageText
-        self.chapterProgressText = chapterProgressText
-        self.bookProgressText = bookProgressText
-        self.bookPageText = bookPageText
-        self.isChapterFirstPage = isChapterFirstPage
-    }
 
     init(
         chapterTitle: String,
@@ -91,30 +50,22 @@ struct ReaderScrollPageInfoOverlay: View {
         bookPageText: String? = nil,
         isChapterFirstPage: Bool = true
     ) {
-        let formattedProgress = ReaderPageInfoText.progress(
-            chapterPageText: chapterPageText,
-            bookProgressText: bookProgressText,
-            visibility: visibility
-        )
-        self.init(
-            chapterTitle: chapterTitle,
-            progressText: formattedProgress,
-            visibility: visibility,
-            widgetInsets: widgetInsets,
-            snapshot: snapshot,
-            safeAreaInsets: safeAreaInsets,
-            fontSize: fontSize,
-            textColor: textColor,
-            viewportLayout: viewportLayout,
-            ignoresSafeArea: ignoresSafeArea,
-            showsAccessibilityIdentifiers: showsAccessibilityIdentifiers,
-            bookTitle: bookTitle,
-            chapterPageText: chapterPageText,
-            chapterProgressText: chapterProgressText,
-            bookProgressText: bookProgressText,
-            bookPageText: bookPageText,
-            isChapterFirstPage: isChapterFirstPage
-        )
+        self.chapterTitle = chapterTitle
+        self.chapterPageText = chapterPageText
+        self.bookProgressText = bookProgressText
+        self.visibility = visibility
+        self.widgetInsets = widgetInsets
+        self.snapshot = snapshot
+        self.safeAreaInsets = safeAreaInsets
+        self.fontSize = fontSize
+        self.textColor = textColor
+        self.viewportLayout = viewportLayout
+        self.ignoresSafeArea = ignoresSafeArea
+        self.showsAccessibilityIdentifiers = showsAccessibilityIdentifiers
+        self.chapterProgressText = chapterProgressText
+        self.bookTitle = bookTitle
+        self.bookPageText = bookPageText
+        self.isChapterFirstPage = isChapterFirstPage
     }
 
     var body: some View {
@@ -144,7 +95,7 @@ struct ReaderScrollPageInfoOverlay: View {
             )
             let bars = visibility.pageInfoBars
             ZStack(alignment: .topLeading) {
-                if (!bars.headerIsEmpty || visibility.showChapterTitle), layout.title.width > 0 {
+                if !bars.headerIsEmpty, layout.title.width > 0, layout.title.height > 0 {
                     moduleBar(kind: .header, rect: layout.title)
                         .offset(x: layout.title.minX, y: layout.title.minY)
                 }
@@ -184,10 +135,12 @@ struct ReaderScrollPageInfoOverlay: View {
             styleFontSize: CGFloat(styleSize),
             styleFontWeight: styleWeight
         )
+        // 栏矩形按真实栏高预留（含上下内边距）；内容按求解行高在栏内垂直居中。
+        let verticalInset = max(0, (rect.height - result.rowHeight) / 2)
         return ZStack(alignment: .topLeading) {
             ForEach(Array((result.leading + result.trailing).enumerated()), id: \.offset) { _, placed in
                 placedView(placed, font: result.font, isHeader: isHeader)
-                    .offset(x: placed.frame.minX, y: placed.frame.minY)
+                    .offset(x: placed.frame.minX, y: verticalInset + placed.frame.minY)
             }
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)

@@ -94,7 +94,7 @@ enum ReaderAppearanceManagerMode: String, Identifiable {
 struct ReaderAppearanceManager: View {
     @Binding var fontName: String
     let preferences: ReaderPreferencesStore
-    /// 当前生效明暗：导入纯色主题时只落到对应模式的主题槽。
+    /// 当前生效明暗：导入 / 选择纯色主题时按它分流（同色调写入对应模式主题槽，另一明暗作为日夜共用的纯色壁纸）。
     let isDark: Bool
     var mode: ReaderAppearanceManagerMode = .fonts
     @ObservedObject private var library = ReaderAppearanceLibrary.shared

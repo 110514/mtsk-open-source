@@ -170,13 +170,241 @@ final class ReaderAppearanceSeparationTests: XCTestCase {
         XCTAssertEqual(resolved.palette.storageIndex, 2)
         XCTAssertNil(resolved.wallpaper)
 
-        // 夜间模式下选择日间主题不生效，也不会把明暗模式切回日间。
-        let rejected = try await library.selectColorTheme(try palette(3, isDark: false), for: store, systemScheme: .light)
-        XCTAssertFalse(rejected)
-        let afterRejected = store.activeAppearanceSelection
-        XCTAssertEqual(afterRejected.mode, .night)
-        XCTAssertEqual(afterRejected.nightThemeIndex, 2)
-        XCTAssertEqual(afterRejected.dayThemeIndex, 3)
+        // 夜间模式下选择日间纯色主题：日 / 夜壁纸互通，作为日夜共用的纯色壁纸按当前模式（夜间）浓度适配，
+        // 不切回日间、也不篡改两套主题槽。
+        let crossTone = try await library.selectColorTheme(try palette(3, isDark: false), for: store, systemScheme: .light)
+        XCTAssertTrue(crossTone)
+        let afterCrossTone = store.activeAppearanceSelection
+        XCTAssertEqual(afterCrossTone.mode, .night)
+        XCTAssertEqual(afterCrossTone.nightThemeIndex, 2)
+        XCTAssertEqual(afterCrossTone.dayThemeIndex, 3)
+        XCTAssertEqual(afterCrossTone.wallpaperIndex, 3)
+        let crossResolved = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertTrue(crossResolved.isDark)
+        XCTAssertEqual(crossResolved.palette.storageIndex, 2)
+        XCTAssertEqual(crossResolved.wallpaper?.storageIndex, 3)
+        XCTAssertEqual(crossResolved.wallpaper?.isSolidColor, true)
+        XCTAssertEqual(crossResolved.wallpaperOpacity, ReaderWallpaper.lightNightOpacity)
+        XCTAssertNil(crossResolved.option.customBundledImageName)
+        XCTAssertNil(crossResolved.option.customImageFileName)
+        Self.assertColor(
+            crossResolved.option.fallbackBackgroundColor,
+            equals: Self.composite(try palette(3).baseColor, over: try palette(2).baseColor, opacity: ReaderWallpaper.lightNightOpacity)
+        )
+        XCTAssertEqual(crossResolved.option.textColor, try palette(2).textColor)
+
+        // 再选回同色调主题：只改本次模式主题槽并清空纯色壁纸。
+        let backToSameTone = try await library.selectColorTheme(try palette(21, isDark: true), for: store, systemScheme: .light)
+        XCTAssertTrue(backToSameTone)
+        XCTAssertEqual(store.activeAppearanceSelection.nightThemeIndex, 21)
+        XCTAssertEqual(store.activeAppearanceSelection.dayThemeIndex, 3)
+        XCTAssertNil(store.activeAppearanceSelection.wallpaperIndex)
+    }
+
+    func testDayModeUsesNightPureColorAsSharedSolidWallpaperAndKeepsBothModeSlots() async throws {
+        let store = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        store.setAppearanceMode(.day)
+        let darkTheme = try palette(2, isDark: true)
+
+        let applied = try await library.selectColorTheme(darkTheme, for: store, systemScheme: .light)
+        XCTAssertTrue(applied)
+        let selection = store.activeAppearanceSelection
+        XCTAssertEqual(selection.mode, .day)
+        XCTAssertEqual(selection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(selection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(selection.wallpaperIndex, 2)
+
+        let day = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertFalse(day.isDark)
+        XCTAssertEqual(day.palette.storageIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(day.wallpaper?.storageIndex, 2)
+        XCTAssertEqual(day.wallpaper?.isSolidColor, true)
+        XCTAssertEqual(day.wallpaperOpacity, ReaderWallpaper.darkDayOpacity)
+        Self.assertColor(
+            day.option.fallbackBackgroundColor,
+            equals: Self.composite(darkTheme.baseColor, over: day.palette.baseColor, opacity: ReaderWallpaper.darkDayOpacity)
+        )
+
+        // 切到夜间后同一张纯色壁纸原样铺满，文字仍取夜间模式配色主题。
+        library.toggleNight(for: store, current: day.option, followsSystem: true)
+        let night = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertEqual(store.activeAppearanceMode, .night)
+        XCTAssertTrue(night.isDark)
+        XCTAssertEqual(night.wallpaper?.storageIndex, 2)
+        XCTAssertEqual(night.wallpaperOpacity, ReaderWallpaper.darkNightOpacity)
+        Self.assertColor(night.option.fallbackBackgroundColor, equals: darkTheme.baseColor)
+        XCTAssertEqual(night.option.textColor, night.palette.textColor)
+    }
+
+    func testFollowSystemKeepsCrossTonePureColorWallpaperAcrossAutomaticSwitches() async throws {
+        let store = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        XCTAssertEqual(store.activeAppearanceMode, .system)
+
+        // 跟随系统、当前浅色：选择夜间纯色「夜间」，作为共用纯色壁纸保存。
+        let nightTheme = try palette(11, isDark: true)
+        XCTAssertTrue(try await library.selectColorTheme(nightTheme, for: store, systemScheme: .light))
+        XCTAssertEqual(store.activeAppearanceSelection.wallpaperIndex, 11)
+
+        let light = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertFalse(light.isDark)
+        XCTAssertEqual(light.palette.storageIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(light.wallpaper?.storageIndex, 11)
+        XCTAssertEqual(light.wallpaperOpacity, ReaderWallpaper.darkDayOpacity)
+
+        // 手机切到深色：同一张壁纸保留，由淡化变为原样，两套主题槽各自生效。
+        let dark = library.readingAppearance(for: store, systemScheme: .dark)
+        XCTAssertTrue(dark.isDark)
+        XCTAssertEqual(dark.palette.storageIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(dark.wallpaper?.storageIndex, 11)
+        XCTAssertEqual(dark.wallpaperOpacity, ReaderWallpaper.darkNightOpacity)
+        Self.assertColor(dark.option.fallbackBackgroundColor, equals: nightTheme.baseColor)
+
+        // 深色下再选日间纯色「白色」：同样作为共用纯色壁纸，夜间压暗显示。
+        let whiteTheme = try palette(0, isDark: false)
+        XCTAssertTrue(try await library.selectColorTheme(whiteTheme, for: store, systemScheme: .dark))
+        XCTAssertEqual(store.activeAppearanceSelection.wallpaperIndex, 0)
+        XCTAssertEqual(store.activeAppearanceSelection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(store.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        let whiteAtNight = library.readingAppearance(for: store, systemScheme: .dark)
+        XCTAssertTrue(whiteAtNight.isDark)
+        XCTAssertEqual(whiteAtNight.wallpaperOpacity, ReaderWallpaper.lightNightOpacity)
+        Self.assertColor(
+            whiteAtNight.option.fallbackBackgroundColor,
+            equals: Self.composite(whiteTheme.baseColor, over: whiteAtNight.palette.baseColor, opacity: ReaderWallpaper.lightNightOpacity)
+        )
+
+        // 手机切回浅色：白色纯色壁纸原样铺满。
+        let whiteInDay = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertFalse(whiteInDay.isDark)
+        XCTAssertEqual(whiteInDay.wallpaper?.storageIndex, 0)
+        XCTAssertEqual(whiteInDay.wallpaperOpacity, ReaderWallpaper.lightDayOpacity)
+        Self.assertColor(whiteInDay.option.fallbackBackgroundColor, equals: whiteTheme.baseColor)
+
+        // 列表在两套明暗下都列出全部纯色壁纸。
+        XCTAssertEqual(library.colorThemes.count, library.colorThemes(for: false).count + library.colorThemes(for: true).count)
+        XCTAssertTrue(library.wallpapers.contains { $0.storageIndex == 11 && $0.isSolidColor })
+        XCTAssertTrue(library.wallpapers.contains { $0.storageIndex == 0 && $0.isSolidColor })
+    }
+
+    func testProfileCrossTonePureColorSelectionWritesSharedWallpaperSlot() async throws {
+        let store = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        store.bindBookAppearance(to: ReaderBookAppearanceScope(bookID: "book-a", systemIsDark: true))
+        var draft = try await store.editGlobalAppearance(using: library, systemIsDark: true)
+        draft.globalProfile.enabled = true
+        draft.globalProfile.mode = .system
+        draft.globalProfile.day.themeIndex = 3
+        draft.globalProfile.night.themeIndex = 2
+        draft.globalProfile.wallpaperIndex = nil
+        try await store.saveBookAppearance(draft, using: library)
+
+        // 夜间（跟随系统深色）下选择日间纯色「白色」：写方案共用壁纸槽，不改两个变体的配色主题。
+        XCTAssertTrue(try await library.selectColorTheme(try palette(0, isDark: false), for: store, systemScheme: .dark))
+        let selection = store.activeAppearanceSelection
+        XCTAssertEqual(selection.mode, .system)
+        XCTAssertEqual(selection.dayThemeIndex, 3)
+        XCTAssertEqual(selection.nightThemeIndex, 2)
+        XCTAssertEqual(selection.wallpaperIndex, 0)
+        let dark = library.readingAppearance(for: store, systemScheme: .dark)
+        XCTAssertTrue(dark.isDark)
+        XCTAssertEqual(dark.palette.storageIndex, 2)
+        XCTAssertEqual(dark.wallpaper?.storageIndex, 0)
+        XCTAssertEqual(dark.wallpaperOpacity, ReaderWallpaper.lightNightOpacity)
+
+        // 同一方案切回浅色仍是这张纯色壁纸，原样铺满并使用日间配色主题。
+        store.bindBookAppearance(to: ReaderBookAppearanceScope(bookID: "book-a", systemIsDark: false))
+        let light = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertFalse(light.isDark)
+        XCTAssertEqual(light.palette.storageIndex, 3)
+        XCTAssertEqual(light.wallpaper?.storageIndex, 0)
+        XCTAssertEqual(light.wallpaperOpacity, ReaderWallpaper.lightDayOpacity)
+
+        let stored = try XCTUnwrap(ReaderPreferencesStore.decodeAppearanceProfile(
+            defaults: defaults,
+            key: ReaderPreferencesStore.globalAppearanceStorageKey
+        ))
+        XCTAssertEqual(stored.day.themeIndex, 3)
+        XCTAssertEqual(stored.night.themeIndex, 2)
+        XCTAssertEqual(stored.wallpaperIndex, 0)
+    }
+
+    func testCustomPureColorThemeSelectedCrossToneBecomesSolidWallpaperAndClearsOnDelete() async throws {
+        let store = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        store.setAppearanceMode(.night)
+        let imported = try await library.addTheme(
+            title: "自定义日间纯色",
+            imageData: nil,
+            background: "F4EFE4",
+            text: "222222",
+            secondary: "666666"
+        )
+        let customPalette = try XCTUnwrap(library.colorThemes.first(where: { $0.storageIndex == imported.storageIndex }))
+        XCTAssertEqual(library.customThemeTarget(for: imported), .colorTheme(customPalette))
+
+        XCTAssertTrue(try await library.selectColorTheme(customPalette, for: store, systemScheme: .light))
+        let selection = store.activeAppearanceSelection
+        XCTAssertEqual(selection.mode, .night)
+        XCTAssertEqual(selection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+        XCTAssertEqual(selection.dayThemeIndex, ReaderColorTheme.dayFallbackIndex)
+        XCTAssertEqual(selection.wallpaperIndex, imported.storageIndex)
+        XCTAssertEqual(defaults.integer(forKey: ReaderPreferencesStore.nightThemeIndexStorageKey), ReaderColorTheme.nightFallbackIndex)
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.nightThemeCustomIDStorageKey))
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, imported.storageIndex)
+        XCTAssertEqual(defaults.string(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey), imported.id.uuidString)
+
+        let resolved = library.readingAppearance(for: store, systemScheme: .light)
+        XCTAssertTrue(resolved.isDark)
+        XCTAssertEqual(resolved.wallpaper?.storageIndex, imported.storageIndex)
+        XCTAssertEqual(resolved.wallpaper?.isSolidColor, true)
+        XCTAssertEqual(resolved.wallpaperOpacity, ReaderWallpaper.lightNightOpacity)
+
+        let report = library.themeReferences(for: imported, selectedIndex: store.themeIndex)
+        XCTAssertTrue(report.usesDefaultWallpaper)
+        XCTAssertTrue(report.isReferenced)
+        try library.deleteThemeClearingReferences(imported)
+        XCTAssertNil(store.activeAppearanceSelection.wallpaperIndex)
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey))
+        XCTAssertNil(defaults.object(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey))
+        XCTAssertEqual(store.activeAppearanceSelection.nightThemeIndex, ReaderColorTheme.nightFallbackIndex)
+    }
+
+    func testBackupRestoreReconcilesCustomPureColorSolidWallpaperByID() async throws {
+        _ = try await library.addTheme(
+            title: "设备占位纯色",
+            imageData: nil,
+            background: "EEF2F5",
+            text: "222222",
+            secondary: "666666"
+        )
+        let imported = try await library.addTheme(
+            title: "自定义纯色壁纸",
+            imageData: nil,
+            background: "F4EFE4",
+            text: "222222",
+            secondary: "666666"
+        )
+        XCTAssertEqual(imported.storageIndex, -2)
+
+        // 另一设备备份里该自定义纯色主题占用了 -1：恢复时按 UUID 重新匹配到本机 -2。
+        defaults.set(-1, forKey: ReaderPreferencesStore.wallpaperIndexStorageKey)
+        defaults.set(imported.id.uuidString, forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey)
+        let result = ReaderPreferencesStore.reconcileStandardAppearanceForRestore(
+            in: defaults,
+            using: library,
+            incomingKeys: [
+                ReaderPreferencesStore.wallpaperIndexStorageKey,
+                ReaderPreferencesStore.wallpaperCustomIDStorageKey,
+                ReaderPreferencesStore.wallpaperVersionStorageKey
+            ]
+        )
+        XCTAssertFalse(result.wallpaperFellBack)
+        XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.wallpaperIndexStorageKey) as? Int, -2)
+        XCTAssertEqual(defaults.string(forKey: ReaderPreferencesStore.wallpaperCustomIDStorageKey), imported.id.uuidString)
+        let restored = library.readingAppearance(
+            for: ReaderPreferencesStore(defaults: defaults, premiumGate: nil),
+            systemScheme: .dark
+        )
+        XCTAssertEqual(restored.wallpaper?.storageIndex, -2)
+        XCTAssertEqual(restored.wallpaper?.isSolidColor, true)
     }
 
     // MARK: - 旧数据迁移
@@ -909,11 +1137,59 @@ final class ReaderAppearanceSeparationTests: XCTestCase {
         let nextThemeIndex: Int
     }
 
+    private struct RGB: Equatable {
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+    }
+
+    private static func rgb(_ color: Color) -> RGB {
+        let c = rgba(color)
+        return RGB(r: c.r, g: c.g, b: c.b)
+    }
+
+    /// 与实现相同的「top 以 opacity 叠在 base 上」混合，用于断言纯色壁纸的组合底色。
+    private static func composite(_ top: Color, over base: Color, opacity: Double) -> RGB {
+        let t = rgb(top)
+        let b = rgb(base)
+        let o = CGFloat(opacity)
+        return RGB(
+            r: t.r * o + b.r * (1 - o),
+            g: t.g * o + b.g * (1 - o),
+            b: t.b * o + b.b * (1 - o)
+        )
+    }
+
+    private static func assertColor(
+        _ color: Color,
+        equals expected: RGB,
+        accuracy: CGFloat = 0.002,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let actual = rgb(color)
+        XCTAssertEqual(actual.r, expected.r, accuracy: accuracy, "r \(actual) != \(expected)", file: file, line: line)
+        XCTAssertEqual(actual.g, expected.g, accuracy: accuracy, "g \(actual) != \(expected)", file: file, line: line)
+        XCTAssertEqual(actual.b, expected.b, accuracy: accuracy, "b \(actual) != \(expected)", file: file, line: line)
+    }
+
+    private static func assertColor(
+        _ color: Color,
+        equals expected: Color,
+        accuracy: CGFloat = 0.002,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        assertColor(color, equals: rgb(expected), accuracy: accuracy, file: file, line: line)
+    }
+
     // MARK: - 可读性
 
     func testAllBuiltInPaletteWallpaperModeCombinationsMeetBodyContrast() throws {
         let papers = library.wallpapers.filter { !$0.isCustom }
         XCTAssertFalse(papers.isEmpty)
+        XCTAssertTrue(papers.contains { $0.isSolidColor })
+        XCTAssertTrue(papers.contains { !$0.isSolidColor })
         for isDark in [false, true] {
             let palettes = library.colorThemes(for: isDark)
             XCTAssertFalse(palettes.isEmpty)
@@ -955,19 +1231,26 @@ final class ReaderAppearanceSeparationTests: XCTestCase {
         return (0, 0, 0, 1)
     }
 
-    /// 以内置纸张的实测平均亮度近似壁纸色调，按解析后的浓度叠到配色主题底色上。
+    /// 以内置纸张的实测平均亮度近似图片壁纸色调、以纯色壁纸自身底色为色调，按解析后的浓度叠到配色主题底色上。
     private static func compositedBackground(
         option: ReaderThemeOption,
         wallpaper: ReaderWallpaper,
         isDark: Bool
     ) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let base = rgba(option.fallbackBackgroundColor)
-        let tone: CGFloat = wallpaper.isLightTone ? (237.8 / 255) : (25.2 / 255)
+        let tone: (r: CGFloat, g: CGFloat, b: CGFloat)
+        if let solid = wallpaper.solidColor {
+            let c = rgba(solid)
+            tone = (c.r, c.g, c.b)
+        } else {
+            let value: CGFloat = wallpaper.isLightTone ? (237.8 / 255) : (25.2 / 255)
+            tone = (value, value, value)
+        }
         let opacity = CGFloat(wallpaper.opacity(isDark: isDark))
         return (
-            base.r + opacity * (tone - base.r),
-            base.g + opacity * (tone - base.g),
-            base.b + opacity * (tone - base.b)
+            base.r + opacity * (tone.r - base.r),
+            base.g + opacity * (tone.g - base.g),
+            base.b + opacity * (tone.b - base.b)
         )
     }
 

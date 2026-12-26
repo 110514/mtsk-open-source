@@ -41,7 +41,11 @@ public struct ReaderPageHeaderStyle: Equatable, Hashable, Codable, Sendable {
         .systemFont(ofSize: fontSize, weight: ReaderFontWeightResolver.uiFontWeight(for: fontWeight))
     }
 
-    var height: CGFloat { max(ReaderPageLayout.titleHeight, ceil(font.lineHeight)) }
+    var height: CGFloat { singleLineHeight }
+
+    /// 单行真实页眉高度：与页脚 `ReaderPageFooterStyle.singleLineHeight` 同一上下内边距口径
+    /// （文字行高 + 4pt，最低 18pt），页眉栏内容在该高度内垂直居中绘制。
+    public var singleLineHeight: CGFloat { max(18, ceil(font.lineHeight) + 4) }
 }
 
 /// 页脚字号与字重独立于正文和页眉；共享给分页、滚动、预览与正文保护区。
@@ -51,7 +55,6 @@ public struct ReaderPageFooterStyle: Equatable, Hashable, Codable, Sendable {
     public static let defaultFontSize: Double = 11
     public static let defaultFontWeight: Double = 0
     public static let baselineBatterySize = CGSize(width: 20, height: 9)
-    public static let baselineBatteryNubSize = CGSize(width: 1.5, height: 4.2)
 
     public let fontSize: Double
     public let fontWeight: Double
@@ -81,461 +84,9 @@ public struct ReaderPageFooterStyle: Equatable, Hashable, Codable, Sendable {
         .systemFont(ofSize: fontSize, weight: ReaderFontWeightResolver.uiFontWeight(for: fontWeight))
     }
 
-    public func font(scaledBy factor: CGFloat) -> UIFont {
-        let clampedScale = factor.isFinite ? max(0, min(1, factor)) : 1
-        let resolvedSize = max(9, CGFloat(fontSize) * clampedScale)
-        return .systemFont(ofSize: resolvedSize, weight: ReaderFontWeightResolver.uiFontWeight(for: fontWeight))
-    }
-
+    /// 单行真实页脚高度（文字行高 + 4pt，最低 18pt），与页眉 `ReaderPageHeaderStyle.singleLineHeight` 同口径。
     public var singleLineHeight: CGFloat {
         max(18, ceil(font.lineHeight) + 4)
-    }
-
-    public static func batteryScale(forFontSize size: CGFloat) -> CGFloat {
-        guard size.isFinite, size > 0 else { return 1 }
-        return max(0.82, size / CGFloat(defaultFontSize))
-    }
-
-    public static func batterySize(forFontSize size: CGFloat) -> CGSize {
-        let scale = batteryScale(forFontSize: size)
-        return CGSize(
-            width: baselineBatterySize.width * scale,
-            height: baselineBatterySize.height * scale
-        )
-    }
-
-    public static func batteryNubSize(forFontSize size: CGFloat) -> CGSize {
-        let scale = batteryScale(forFontSize: size)
-        return CGSize(
-            width: baselineBatteryNubSize.width * scale,
-            height: baselineBatteryNubSize.height * scale
-        )
-    }
-
-    public var batteryScale: CGFloat {
-        Self.batteryScale(forFontSize: CGFloat(fontSize))
-    }
-
-    public var batterySize: CGSize {
-        Self.batterySize(forFontSize: CGFloat(fontSize))
-    }
-
-    public var batteryNubSize: CGSize {
-        Self.batteryNubSize(forFontSize: CGFloat(fontSize))
-    }
-}
-
-/// 页脚自适应排版结果。
-/// 分页、滚动、预览和正文保护区共用同一套排布规则：
-/// 1. 单行标准间距（项间距 6pt，左右最小间隔 12pt，原字号）
-/// 2. 单行压缩间距（项间距 3pt，左右最小间隔 6pt，原字号）
-/// 3. 单行略微缩放字号（最低 0.85 且不低于 9pt）+ 压缩间距
-/// 4. 左右同时存在且仍放不下时分两行（首行左侧左对齐、次行右侧右对齐），并重新计算总高度。
-public struct ReaderPageFooterLayoutMetrics: Equatable, Sendable {
-    public static let standardItemSpacing: CGFloat = 6
-    public static let compressedItemSpacing: CGFloat = 3
-    public static let standardGroupGap: CGFloat = 12
-    public static let compressedGroupGap: CGFloat = 6
-    public static let minimumFontScale: CGFloat = 0.85
-    public static let minimumFontSize: CGFloat = 9
-    public static let twoRowSpacing: CGFloat = 2
-
-    public let lineCount: Int
-    public let rowHeight: CGFloat
-    public let rowSpacing: CGFloat
-    public let totalHeight: CGFloat
-    public let itemSpacing: CGFloat
-    public let minGroupGap: CGFloat
-    public let fontScale: CGFloat
-    public let leadingFontScale: CGFloat
-    public let trailingFontScale: CGFloat
-    public let resolvedFontSize: CGFloat
-    public let leadingFontSize: CGFloat
-    public let trailingFontSize: CGFloat
-    public let batterySize: CGSize
-    public let batteryScale: CGFloat
-    public let timeWidth: CGFloat
-    public let batteryLevelWidth: CGFloat
-    public let progressWidth: CGFloat
-    public let leadingWidth: CGFloat
-    public let trailingWidth: CGFloat
-    public let hasLeading: Bool
-    public let hasTrailing: Bool
-    public let style: ReaderPageFooterStyle
-
-    public var resolvedFont: UIFont {
-        .systemFont(ofSize: resolvedFontSize, weight: ReaderFontWeightResolver.uiFontWeight(for: style.fontWeight))
-    }
-
-    public var leadingFont: UIFont {
-        .systemFont(ofSize: leadingFontSize, weight: ReaderFontWeightResolver.uiFontWeight(for: style.fontWeight))
-    }
-
-    public var trailingFont: UIFont {
-        .systemFont(ofSize: trailingFontSize, weight: ReaderFontWeightResolver.uiFontWeight(for: style.fontWeight))
-    }
-
-    public static func empty(style: ReaderPageFooterStyle = ReaderPageFooterStyle()) -> ReaderPageFooterLayoutMetrics {
-        ReaderPageFooterLayoutMetrics(
-            lineCount: 0,
-            rowHeight: 0,
-            rowSpacing: 0,
-            totalHeight: 0,
-            itemSpacing: 0,
-            minGroupGap: 0,
-            fontScale: 1,
-            leadingFontScale: 1,
-            trailingFontScale: 1,
-            resolvedFontSize: CGFloat(style.fontSize),
-            leadingFontSize: CGFloat(style.fontSize),
-            trailingFontSize: CGFloat(style.fontSize),
-            batterySize: .zero,
-            batteryScale: style.batteryScale,
-            timeWidth: 0,
-            batteryLevelWidth: 0,
-            progressWidth: 0,
-            leadingWidth: 0,
-            trailingWidth: 0,
-            hasLeading: false,
-            hasTrailing: false,
-            style: style
-        )
-    }
-
-    public static func solve(
-        availableWidth: CGFloat,
-        timeText: String?,
-        showsBattery: Bool,
-        batteryLevelText: String?,
-        progressText: String?,
-        style: ReaderPageFooterStyle,
-        maximumHeight: CGFloat? = nil
-    ) -> ReaderPageFooterLayoutMetrics {
-        let time = (timeText?.isEmpty == false) ? timeText : nil
-        let batteryText = (batteryLevelText?.isEmpty == false) ? batteryLevelText : nil
-        let progress = (progressText?.isEmpty == false) ? progressText : nil
-        let hasLeading = (time != nil) || showsBattery || (batteryText != nil)
-        let hasTrailing = (progress != nil)
-
-        guard hasLeading || hasTrailing else {
-            return .empty(style: style)
-        }
-
-        let maxHeightLimit: CGFloat?
-        if let rawMaxHeight = maximumHeight, rawMaxHeight.isFinite {
-            guard rawMaxHeight > 0 else {
-                return .empty(style: style)
-            }
-            maxHeightLimit = rawMaxHeight
-        } else {
-            maxHeightLimit = nil
-        }
-
-        let safeWidth = availableWidth.isFinite ? max(0, availableWidth) : CGFloat.greatestFiniteMagnitude
-        let baseFontSize = CGFloat(style.fontSize)
-        let weight = ReaderFontWeightResolver.uiFontWeight(for: style.fontWeight)
-        let singleRowMinScale = min(1, max(minimumFontScale, minimumFontSize / max(baseFontSize, 1)))
-        let hardMinScale = min(1, minimumFontSize / max(baseFontSize, 1))
-        let minimumTwoRowHeight: CGFloat = 18 * 2 + twoRowSpacing
-
-        func measureText(_ string: String?, fontSize: CGFloat) -> CGFloat {
-            guard let string, !string.isEmpty else { return 0 }
-            let font = UIFont.systemFont(ofSize: fontSize, weight: weight)
-            return ceil((string as NSString).size(withAttributes: [.font: font]).width)
-        }
-
-        func naturalRowHeight(forFontSize fontSize: CGFloat) -> CGFloat {
-            let font = UIFont.systemFont(ofSize: fontSize, weight: weight)
-            return max(18, ceil(font.lineHeight) + 4)
-        }
-
-        func clampedFontSize(from preferredSize: CGFloat, maxRowHeight: CGFloat?) -> CGFloat {
-            guard let maxRowHeight else { return preferredSize }
-            func fits(_ size: CGFloat) -> Bool {
-                let font = UIFont.systemFont(ofSize: size, weight: weight)
-                let needed = maxRowHeight >= 18 ? max(18, ceil(font.lineHeight) + 4) : ceil(font.lineHeight)
-                return needed <= maxRowHeight
-            }
-            if fits(preferredSize) { return preferredSize }
-            if !fits(minimumFontSize) { return minimumFontSize }
-            var lo = minimumFontSize
-            var hi = preferredSize
-            for _ in 0..<8 {
-                let mid = (lo + hi) * 0.5
-                if fits(mid) { lo = mid } else { hi = mid }
-            }
-            return floor(lo * 2) / 2
-        }
-
-        func measureLeading(
-            fontSize: CGFloat,
-            itemSpacing: CGFloat,
-            maxRowHeight: CGFloat? = nil
-        ) -> (timeW: CGFloat, batterySize: CGSize, batteryScale: CGFloat, batteryTextW: CGFloat, totalW: CGFloat) {
-            let timeW = measureText(time, fontSize: fontSize)
-            var bScale = ReaderPageFooterStyle.batteryScale(forFontSize: fontSize)
-            var bSize = showsBattery ? ReaderPageFooterStyle.batterySize(forFontSize: fontSize) : .zero
-            if showsBattery, let maxRowHeight, maxRowHeight > 0, bSize.height > maxRowHeight, bSize.height > 0 {
-                let ratio = maxRowHeight / bSize.height
-                bScale *= ratio
-                bSize = CGSize(width: bSize.width * ratio, height: maxRowHeight)
-            }
-            let batteryTextW = measureText(batteryText, fontSize: fontSize)
-            var count = 0
-            var width: CGFloat = 0
-            if time != nil { width += timeW; count += 1 }
-            if showsBattery { width += bSize.width; count += 1 }
-            if batteryText != nil { width += batteryTextW; count += 1 }
-            if count > 1 {
-                width += itemSpacing * CGFloat(count - 1)
-            }
-            return (timeW, bSize, bScale, batteryTextW, width)
-        }
-
-        func singleRowMetrics(scale: CGFloat, itemSpacing: CGFloat, minGroupGap: CGFloat) -> (metrics: ReaderPageFooterLayoutMetrics, requiredWidth: CGFloat) {
-            let rawFontSize = max(minimumFontSize, baseFontSize * scale)
-            let fontSize = clampedFontSize(from: rawFontSize, maxRowHeight: maxHeightLimit)
-            let resolvedScale = baseFontSize > 0 ? min(1, fontSize / baseFontSize) : scale
-            let rawRowHeight = naturalRowHeight(forFontSize: fontSize)
-            let rowHeight = maxHeightLimit.map { min(rawRowHeight, $0) } ?? rawRowHeight
-            let leading = measureLeading(fontSize: fontSize, itemSpacing: itemSpacing, maxRowHeight: rowHeight)
-            let trailingW = measureText(progress, fontSize: fontSize)
-            let requiredWidth: CGFloat
-            if hasLeading && hasTrailing {
-                requiredWidth = leading.totalW + minGroupGap + trailingW
-            } else {
-                requiredWidth = leading.totalW + trailingW
-            }
-            let metrics = ReaderPageFooterLayoutMetrics(
-                lineCount: 1,
-                rowHeight: rowHeight,
-                rowSpacing: 0,
-                totalHeight: rowHeight,
-                itemSpacing: itemSpacing,
-                minGroupGap: minGroupGap,
-                fontScale: resolvedScale,
-                leadingFontScale: resolvedScale,
-                trailingFontScale: resolvedScale,
-                resolvedFontSize: fontSize,
-                leadingFontSize: fontSize,
-                trailingFontSize: fontSize,
-                batterySize: leading.batterySize,
-                batteryScale: leading.batteryScale,
-                timeWidth: leading.timeW,
-                batteryLevelWidth: leading.batteryTextW,
-                progressWidth: trailingW,
-                leadingWidth: leading.totalW,
-                trailingWidth: trailingW,
-                hasLeading: hasLeading,
-                hasTrailing: hasTrailing,
-                style: style
-            )
-            return (metrics, requiredWidth)
-        }
-
-        // Priority 1: Single row, standard spacing, full font size.
-        let p1 = singleRowMetrics(scale: 1, itemSpacing: standardItemSpacing, minGroupGap: standardGroupGap)
-        if p1.requiredWidth <= safeWidth {
-            return p1.metrics
-        }
-
-        // Priority 2: Single row, compressed spacing, full font size.
-        let p2 = singleRowMetrics(scale: 1, itemSpacing: compressedItemSpacing, minGroupGap: compressedGroupGap)
-        if p2.requiredWidth <= safeWidth {
-            return p2.metrics
-        }
-
-        // Priority 3: Single row, slightly scaled font (down to 0.85, floor 9pt), compressed spacing.
-        if singleRowMinScale < 1, p2.requiredWidth > 0 {
-            let estimatedScale = min(1, max(singleRowMinScale, (safeWidth / p2.requiredWidth) * 0.98))
-            let candidate = singleRowMetrics(scale: estimatedScale, itemSpacing: compressedItemSpacing, minGroupGap: compressedGroupGap)
-            if candidate.requiredWidth <= safeWidth {
-                return candidate.metrics
-            }
-            let floored = singleRowMetrics(scale: singleRowMinScale, itemSpacing: compressedItemSpacing, minGroupGap: compressedGroupGap)
-            if floored.requiredWidth <= safeWidth {
-                return floored.metrics
-            }
-        }
-
-        // Priority 4: If both leading and trailing exist and still exceed availableWidth, split into 2 rows
-        // when maximumHeight permits two rows; otherwise stay on a single height-constrained row so drawn
-        // items never clip outside or overlap the body canvas.
-        let allowsTwoRows = maxHeightLimit.map { $0 >= minimumTwoRowHeight } ?? true
-        if hasLeading && hasTrailing && allowsTwoRows {
-            let maxRowHeight = maxHeightLimit.map { max(18, floor(($0 - twoRowSpacing) / 2)) }
-            let rowCapFontSize = clampedFontSize(from: baseFontSize, maxRowHeight: maxRowHeight)
-
-            // Solve leading row (row 1, left-aligned)
-            var leadingSpacing = standardItemSpacing
-            var leadingFontSize = rowCapFontSize
-            var leading = measureLeading(fontSize: leadingFontSize, itemSpacing: leadingSpacing, maxRowHeight: maxRowHeight)
-            if leading.totalW > safeWidth {
-                leadingSpacing = compressedItemSpacing
-                leading = measureLeading(fontSize: leadingFontSize, itemSpacing: leadingSpacing, maxRowHeight: maxRowHeight)
-            }
-            if leading.totalW > safeWidth, hardMinScale < 1, leading.totalW > 0 {
-                let candidateScale = min(1, max(hardMinScale, (safeWidth / leading.totalW) * 0.98))
-                let candidateSize = min(rowCapFontSize, max(minimumFontSize, baseFontSize * candidateScale))
-                let candidateLeading = measureLeading(fontSize: candidateSize, itemSpacing: leadingSpacing, maxRowHeight: maxRowHeight)
-                if candidateLeading.totalW <= safeWidth {
-                    leadingFontSize = candidateSize
-                    leading = candidateLeading
-                } else {
-                    leadingFontSize = min(rowCapFontSize, max(minimumFontSize, baseFontSize * hardMinScale))
-                    leading = measureLeading(fontSize: leadingFontSize, itemSpacing: leadingSpacing, maxRowHeight: maxRowHeight)
-                }
-            }
-            let leadingScale = baseFontSize > 0 ? min(1, leadingFontSize / baseFontSize) : 1
-
-            // Solve trailing row (row 2, right-aligned)
-            var trailingFontSize = rowCapFontSize
-            var trailingW = measureText(progress, fontSize: trailingFontSize)
-            if trailingW > safeWidth, hardMinScale < 1, trailingW > 0 {
-                let candidateScale = min(1, max(hardMinScale, (safeWidth / trailingW) * 0.98))
-                let candidateSize = min(rowCapFontSize, max(minimumFontSize, baseFontSize * candidateScale))
-                let candidateTrailing = measureText(progress, fontSize: candidateSize)
-                if candidateTrailing <= safeWidth {
-                    trailingFontSize = candidateSize
-                    trailingW = candidateTrailing
-                } else {
-                    trailingFontSize = min(rowCapFontSize, max(minimumFontSize, baseFontSize * hardMinScale))
-                    trailingW = measureText(progress, fontSize: trailingFontSize)
-                }
-            }
-            let trailingScale = baseFontSize > 0 ? min(1, trailingFontSize / baseFontSize) : 1
-
-            let leadingFont = UIFont.systemFont(ofSize: leadingFontSize, weight: weight)
-            let trailingFont = UIFont.systemFont(ofSize: trailingFontSize, weight: weight)
-            let rawRowHeight = max(18, ceil(max(leadingFont.lineHeight, trailingFont.lineHeight)) + 4)
-            let rowHeight = maxRowHeight.map { min(rawRowHeight, $0) } ?? rawRowHeight
-            let rowSpacing = twoRowSpacing
-            let rawTotalHeight = rowHeight * 2 + rowSpacing
-            let totalHeight = maxHeightLimit.map { min(rawTotalHeight, $0) } ?? rawTotalHeight
-
-            return ReaderPageFooterLayoutMetrics(
-                lineCount: 2,
-                rowHeight: rowHeight,
-                rowSpacing: rowSpacing,
-                totalHeight: totalHeight,
-                itemSpacing: leadingSpacing,
-                minGroupGap: 0,
-                fontScale: min(leadingScale, trailingScale),
-                leadingFontScale: leadingScale,
-                trailingFontScale: trailingScale,
-                resolvedFontSize: min(leadingFontSize, trailingFontSize),
-                leadingFontSize: leadingFontSize,
-                trailingFontSize: trailingFontSize,
-                batterySize: leading.batterySize,
-                batteryScale: leading.batteryScale,
-                timeWidth: leading.timeW,
-                batteryLevelWidth: leading.batteryTextW,
-                progressWidth: trailingW,
-                leadingWidth: leading.totalW,
-                trailingWidth: trailingW,
-                hasLeading: true,
-                hasTrailing: true,
-                style: style
-            )
-        }
-
-        // Only one side exists or maximumHeight disallows 2 rows: stay single row at hardMinScale (floor 9pt).
-        let clamped = singleRowMetrics(scale: hardMinScale, itemSpacing: compressedItemSpacing, minGroupGap: compressedGroupGap)
-        return clamped.metrics
-    }
-
-    /// 保守样本求解：用于正文保护区与视口预留高度，覆盖 12 小时制 AM/PM 时钟、100% 电量与四位页码，
-    /// 确保窄屏+大字号+全开时提前留出充足行高，且不会因样本缩字而低于短文案的实际行高；页脚全关时返回 0。
-    public static func conservativeSample(
-        for visibility: ReaderPageInfoVisibility,
-        availableWidth: CGFloat,
-        snapshot: ReaderPageInfoSnapshot? = nil,
-        sampleProgressText: String? = nil
-    ) -> ReaderPageFooterLayoutMetrics {
-        guard visibility.showsFooter else {
-            return .empty(style: visibility.footerStyle)
-        }
-        let timeText: String?
-        if visibility.showTime {
-            if let clock = snapshot?.clockText, !clock.isEmpty {
-                timeText = clock
-            } else {
-                timeText = "12:59 PM"
-            }
-        } else {
-            timeText = nil
-        }
-
-        let batteryKnown = snapshot == nil || snapshot?.batteryLevel != nil
-        let showsBattery = visibility.showBattery && batteryKnown
-        let batteryLevelText: String?
-        if visibility.showBatteryLevel, batteryKnown {
-            if let level = snapshot?.batteryLevel {
-                batteryLevelText = ReaderPageInfoText.batteryLevel(level)
-            } else {
-                batteryLevelText = "100%"
-            }
-        } else {
-            batteryLevelText = nil
-        }
-
-        let progressText: String?
-        if let sampleProgressText {
-            progressText = sampleProgressText.isEmpty ? nil : sampleProgressText
-        } else {
-            let formatted = ReaderPageInfoText.progress(
-                chapterPageText: "9999/9999",
-                bookProgressText: "99.9%",
-                visibility: visibility
-            )
-            progressText = formatted.isEmpty ? nil : formatted
-        }
-
-        let solved = solve(
-            availableWidth: availableWidth,
-            timeText: timeText,
-            showsBattery: showsBattery,
-            batteryLevelText: batteryLevelText,
-            progressText: progressText,
-            style: visibility.footerStyle
-        )
-        guard solved.lineCount > 0 else { return solved }
-
-        // Reserve at least full unscaled singleLineHeight per row so a shorter real string
-        // (which doesn't scale down) never exceeds the reserved footer height.
-        let reservedRowHeight = max(solved.rowHeight, visibility.footerStyle.singleLineHeight)
-        let reservedTotalHeight = solved.lineCount == 2
-            ? reservedRowHeight * 2 + solved.rowSpacing
-            : reservedRowHeight
-        guard abs(reservedRowHeight - solved.rowHeight) > 0.01
-            || abs(reservedTotalHeight - solved.totalHeight) > 0.01 else {
-            return solved
-        }
-
-        return ReaderPageFooterLayoutMetrics(
-            lineCount: solved.lineCount,
-            rowHeight: reservedRowHeight,
-            rowSpacing: solved.rowSpacing,
-            totalHeight: reservedTotalHeight,
-            itemSpacing: solved.itemSpacing,
-            minGroupGap: solved.minGroupGap,
-            fontScale: solved.fontScale,
-            leadingFontScale: solved.leadingFontScale,
-            trailingFontScale: solved.trailingFontScale,
-            resolvedFontSize: solved.resolvedFontSize,
-            leadingFontSize: solved.leadingFontSize,
-            trailingFontSize: solved.trailingFontSize,
-            batterySize: solved.batterySize,
-            batteryScale: solved.batteryScale,
-            timeWidth: solved.timeWidth,
-            batteryLevelWidth: solved.batteryLevelWidth,
-            progressWidth: solved.progressWidth,
-            leadingWidth: solved.leadingWidth,
-            trailingWidth: solved.trailingWidth,
-            hasLeading: solved.hasLeading,
-            hasTrailing: solved.hasTrailing,
-            style: solved.style
-        )
     }
 }
 
@@ -697,6 +248,11 @@ public struct ReaderPageInfoBars: Codable, Equatable, Hashable, Sendable {
     public var headerIsEmpty: Bool { headerLeading.isEmpty && headerTrailing.isEmpty }
     public var footerIsEmpty: Bool { footerLeading.isEmpty && footerTrailing.isEmpty }
 
+    /// 页眉任意一侧是否包含指定模块。
+    public func headerContains(_ kind: ReaderPageInfoModuleKind) -> Bool {
+        headerLeading.contains(kind) || headerTrailing.contains(kind)
+    }
+
     /// 旧版外观/配置键使用的 6 个布尔值，始终由槽位内容推导，保持与旧代码兼容。
     public var legacyFlags: (
         showChapterTitle: Bool,
@@ -730,42 +286,68 @@ public struct ReaderPageInfoBars: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public extension ReaderPageInfoBars {
+    /// 按旧版开关语义开启 / 关闭单个模块：章节标题与书名归页眉左；时间 / 电池图标 / 电量归页脚左；
+    /// 章节页码 / 章节进度 / 全书页码 / 全书进度归页脚右；开启时先清掉页眉两侧同种模块再追加到归属槽位。
+    mutating func setLegacyModuleEnabled(_ kind: ReaderPageInfoModuleKind, _ isOn: Bool) {
+        switch kind {
+        case .bookTitle, .chapterTitle:
+            headerLeading.removeAll { $0 == kind }
+            headerTrailing.removeAll { $0 == kind }
+            if isOn { headerLeading.append(kind) }
+        case .time, .batteryIcon, .batteryLevel:
+            footerLeading.removeAll { $0 == kind }
+            if isOn { footerLeading.append(kind) }
+        case .chapterPage, .chapterProgress, .bookPage, .bookProgress:
+            footerTrailing.removeAll { $0 == kind }
+            if isOn { footerTrailing.append(kind) }
+        }
+        self = normalized()
+    }
+}
+
 /// 某一栏（页眉或页脚）在指定页面上实际会显示的模块。
-/// 规则：书名仅在章节首页显示；同一栏存在书名时，章节首页隐藏章节标题，保证首页只出现书名。
+/// 规则：书名仅在章节首页显示；**同一侧**同时存在书名与章节标题时，章节首页只显示书名、
+/// 其余页显示章节标题。左右两侧互相独立——左侧有书名不会影响右侧放置的章节标题。
 public enum ReaderPageInfoModuleResolver {
+    /// - Parameter suppressesChapterTitleForHeading: 章首页实际显示章首大标题时为 true：
+    ///   整栏没有任何书名模块时隐藏章节标题，避免与正文大标题重复（与分页页眉规则一致）。
     public static func visibleKinds(
         leading: [ReaderPageInfoModuleKind],
         trailing: [ReaderPageInfoModuleKind],
         isChapterFirstPage: Bool,
         hasBatteryLevel: Bool,
-        hasBookPage: Bool
+        hasBookPage: Bool,
+        suppressesChapterTitleForHeading: Bool = false
     ) -> (leading: [ReaderPageInfoModuleKind], trailing: [ReaderPageInfoModuleKind]) {
-        let hasBookTitle = (leading + trailing).contains(.bookTitle)
-        func isVisible(_ kind: ReaderPageInfoModuleKind) -> Bool {
+        let barHasBookTitle = leading.contains(.bookTitle) || trailing.contains(.bookTitle)
+        let hidesChapterTitleForHeading = isChapterFirstPage
+            && suppressesChapterTitleForHeading
+            && !barHasBookTitle
+        func isVisible(_ kind: ReaderPageInfoModuleKind, sideHasBookTitle: Bool) -> Bool {
             switch kind {
             case .bookTitle: return isChapterFirstPage
-            case .chapterTitle: return !(isChapterFirstPage && hasBookTitle)
+            case .chapterTitle: return !(isChapterFirstPage && (sideHasBookTitle || hidesChapterTitleForHeading))
             case .batteryIcon, .batteryLevel: return hasBatteryLevel
             case .bookPage: return hasBookPage
             default: return true
             }
         }
-        return (leading.filter(isVisible), trailing.filter(isVisible))
+        let leadingHasBookTitle = leading.contains(.bookTitle)
+        let trailingHasBookTitle = trailing.contains(.bookTitle)
+        return (
+            leading.filter { isVisible($0, sideHasBookTitle: leadingHasBookTitle) },
+            trailing.filter { isVisible($0, sideHasBookTitle: trailingHasBookTitle) }
+        )
     }
 }
 
-/// 页内信息可见性。保留旧版 6 个开关以兼容现有渲染与配置键；
-/// 新代码应通过 `pageInfoBars`（四槽位模块）读取或写入页眉/页脚内容。
+/// 页内信息可见性。以四槽位模块 `pageInfoBars` 为唯一真相；
+/// 旧版 6 个开关保留为只读计算属性（由槽位推导），仅用于兼容旧调用与旧配置键，不再单独存储。
 public struct ReaderPageInfoVisibility: Equatable, Hashable, Sendable {
-    public var showChapterTitle: Bool
-    public var showChapterProgress: Bool
-    public var showBookProgress: Bool
-    public var showTime: Bool
-    public var showBattery: Bool
-    public var showBatteryLevel: Bool
     public var headerStyle: ReaderPageHeaderStyle
     public var footerStyle: ReaderPageFooterStyle
-    /// 四槽位模块配置。旧调用未传时由上面 6 个开关自动推导。
+    /// 四槽位模块配置：页眉 / 页脚显示内容的唯一状态来源。
     public var pageInfoBars: ReaderPageInfoBars
 
     public init(
@@ -779,12 +361,6 @@ public struct ReaderPageInfoVisibility: Equatable, Hashable, Sendable {
         footerStyle: ReaderPageFooterStyle = ReaderPageFooterStyle(),
         pageInfoBars: ReaderPageInfoBars? = nil
     ) {
-        self.showChapterTitle = showChapterTitle
-        self.showChapterProgress = showChapterProgress
-        self.showBookProgress = showBookProgress
-        self.showTime = showTime
-        self.showBattery = showBattery
-        self.showBatteryLevel = showBatteryLevel
         self.headerStyle = headerStyle
         self.footerStyle = footerStyle
         self.pageInfoBars = (pageInfoBars ?? ReaderPageInfoBars(
@@ -797,26 +373,39 @@ public struct ReaderPageInfoVisibility: Equatable, Hashable, Sendable {
         )).normalized()
     }
 
-    /// 页脚左侧（时间 / 电池图标 / 电量）是否有任何一项要显示。
-    public var showsFooterLeadingItems: Bool {
-        showTime || showBattery || showBatteryLevel
-    }
+    /// 旧版兼容：页眉槽位里是否含「章节标题」模块。
+    public var showChapterTitle: Bool { pageInfoBars.legacyFlags.showChapterTitle }
+    /// 旧版兼容：页脚槽位里是否含「章节页码」模块。
+    public var showChapterProgress: Bool { pageInfoBars.legacyFlags.showChapterProgress }
+    /// 旧版兼容：页脚槽位里是否含「全书进度」模块。
+    public var showBookProgress: Bool { pageInfoBars.legacyFlags.showBookProgress }
+    /// 旧版兼容：页脚槽位里是否含「时间」模块。
+    public var showTime: Bool { pageInfoBars.legacyFlags.showTime }
+    /// 旧版兼容：页脚槽位里是否含「电池图标」模块。
+    public var showBattery: Bool { pageInfoBars.legacyFlags.showBattery }
+    /// 旧版兼容：页脚槽位里是否含「电量」模块。
+    public var showBatteryLevel: Bool { pageInfoBars.legacyFlags.showBatteryLevel }
 
-    /// 页脚右侧（章节页进度 / 全书百分比）是否有任何一项要显示。
-    public var showsFooterProgress: Bool {
-        showChapterProgress || showBookProgress
-    }
+    /// 页脚左侧是否有模块。
+    public var showsFooterLeadingItems: Bool { !pageInfoBars.footerLeading.isEmpty }
+
+    /// 页脚右侧是否有模块。
+    public var showsFooterProgress: Bool { !pageInfoBars.footerTrailing.isEmpty }
 
     /// 页脚整体是否有内容。全空时整个 footer 不占位、不渲染。
-    public var showsFooter: Bool {
-        if !pageInfoBars.footerIsEmpty { return true }
-        return showsFooterLeadingItems || showsFooterProgress
-    }
+    public var showsFooter: Bool { !pageInfoBars.footerIsEmpty }
 
     /// 页眉整体是否有内容（任一槽位有模块即保留占位）。
-    public var showsHeader: Bool {
-        if !pageInfoBars.headerIsEmpty { return true }
-        return showChapterTitle
+    public var showsHeader: Bool { !pageInfoBars.headerIsEmpty }
+
+    /// 预览页去重 / 遮挡临时隐藏：返回移除页眉两侧「章节标题」模块后的副本。
+    public func hidingHeaderChapterTitle() -> ReaderPageInfoVisibility {
+        var next = pageInfoBars
+        next.headerLeading.removeAll { $0 == .chapterTitle }
+        next.headerTrailing.removeAll { $0 == .chapterTitle }
+        var copy = self
+        copy.pageInfoBars = next.normalized()
+        return copy
     }
 }
 
@@ -870,7 +459,9 @@ public struct ReaderPageWidgetInsets: Equatable, Hashable, Sendable {
 /// Shared dimensions for the chapter title and its separation from the body.
 enum ReaderPageLayout {
     static let titleHeight: CGFloat = 16
-    static let titleToBodySpacing: CGFloat = 8
+    /// 页眉与下方内容（章首大标题 / 正文）之间的基础留白；页眉按真实栏高（含上下内边距）
+    /// 预留后，预览与阅读页的内容不再紧贴页眉下缘。
+    static let titleToBodySpacing: CGFloat = 12
 }
 
 /// 页内信息里随时间变化的部分：时钟与电量。
@@ -910,29 +501,6 @@ enum ReaderPageInfoOwner {
 
 /// 页内信息文案合成。抽成纯函数以便单测覆盖开关组合。
 enum ReaderPageInfoText {
-    /// 章节页进度与全书进度之间的分隔符。
-    static let separator = " · "
-
-    /// 页脚右侧进度文案。
-    ///
-    /// 两个开关都关闭时返回空串——这里**不做任何兜底回退**。此前
-    /// `progressDisplayText` 在空串时强制回落成 `chapterPageProgressText`，
-    /// 导致「显示章节页进度」关掉后页数依然出现。
-    static func progress(
-        chapterPageText: String,
-        bookProgressText: String,
-        visibility: ReaderPageInfoVisibility
-    ) -> String {
-        var parts: [String] = []
-        if visibility.showChapterProgress, !chapterPageText.isEmpty {
-            parts.append(chapterPageText)
-        }
-        if visibility.showBookProgress, !bookProgressText.isEmpty {
-            parts.append(bookProgressText)
-        }
-        return parts.joined(separator: separator)
-    }
-
     /// 章节页进度文案，例："6/32"。
     static func chapterPage(pageIndex: Int, totalPages: Int) -> String {
         "\(max(pageIndex + 1, 1))/\(max(totalPages, 1))"
@@ -1014,5 +582,54 @@ enum ReaderPageInfoText {
 
     static func clock(_ date: Date) -> String {
         clockFormatter.string(from: date)
+    }
+}
+
+/// 全书页码估算。
+///
+/// 全书总页数需要每章都排版后才能精确得到，而阅读器只会预排版当前章与相邻章，
+/// 因此这里采用统一口径：
+/// - 已知章节（当前章 + 已预排版的相邻章）使用真实页数；
+/// - 未排版章节按已知章节的平均页数估算。
+///
+/// 分页、连续滚动与排版预览共用这一份估算，保证三层显示的全书页码一致。
+enum ReaderBookPageNumber {
+    /// 返回当前页的全书页序（从 1 开始）与估算的全书总页数；当前章尚未分页时返回 nil（模块不显示）。
+    static func estimate(
+        chapterIndex: Int,
+        pageIndex: Int,
+        knownChapterPageCounts: [Int: Int],
+        totalChapterCount: Int
+    ) -> (ordinal: Int, totalPages: Int)? {
+        let chapterCount = max(totalChapterCount, 1)
+        guard chapterIndex >= 0, chapterIndex < chapterCount else { return nil }
+        let known = knownChapterPageCounts.filter { $0.key >= 0 && $0.key < chapterCount && $0.value > 0 }
+        guard let currentChapterPages = known[chapterIndex] else { return nil }
+
+        let averagePages = max(1, Int((Double(known.values.reduce(0, +)) / Double(known.count)).rounded()))
+        func pages(inChapter index: Int) -> Int {
+            known[index] ?? averagePages
+        }
+        let pagesBefore = (0..<chapterIndex).reduce(0) { $0 + pages(inChapter: $1) }
+        let clampedPageIndex = min(max(pageIndex, 0), currentChapterPages - 1)
+        let ordinal = pagesBefore + clampedPageIndex + 1
+        let totalPages = (0..<chapterCount).reduce(0) { $0 + pages(inChapter: $1) }
+        return (ordinal, max(totalPages, ordinal))
+    }
+
+    /// 直接生成「全书页码」模块文案；估算未就绪时返回 nil。
+    static func text(
+        chapterIndex: Int,
+        pageIndex: Int,
+        knownChapterPageCounts: [Int: Int],
+        totalChapterCount: Int
+    ) -> String? {
+        guard let resolved = estimate(
+            chapterIndex: chapterIndex,
+            pageIndex: pageIndex,
+            knownChapterPageCounts: knownChapterPageCounts,
+            totalChapterCount: totalChapterCount
+        ) else { return nil }
+        return ReaderPageInfoText.bookPage(ordinal: resolved.ordinal, totalPages: resolved.totalPages)
     }
 }

@@ -239,42 +239,63 @@ struct ReaderViewportLayout: Equatable {
         resolvedFooterBottom(value, safeAreaBottom: safeAreaBottom) - safeAreaBottom
     }
 
-    /// Dynamic footer height computed from `ReaderPageFooterLayoutMetrics`.
-    /// Returns 0 when `!visibility.showsFooter`, 18pt at default 11pt single-row,
-    /// and 2-row height on narrow screens with large fonts.
+    /// 页脚真实高度：与页眉共用 `ReaderPageBarMetrics`（按槽位实际模块与样式求解），
+    /// 预留高度与 `ReaderPageBarLayoutSolver` 实际绘制行高一致；页脚全空时返回 0（不占位）。
     static func resolvedFooterHeight(
         for visibility: ReaderPageInfoVisibility,
-        availableWidth: CGFloat,
-        snapshot: ReaderPageInfoSnapshot? = nil,
-        sampleProgressText: String? = nil
+        availableWidth: CGFloat
     ) -> CGFloat {
-        guard visibility.showsFooter else { return 0 }
-        return ReaderPageFooterLayoutMetrics.conservativeSample(
-            for: visibility,
+        let bars = visibility.pageInfoBars
+        guard !bars.footerIsEmpty else { return 0 }
+        return ReaderPageBarMetrics.height(
+            leading: bars.footerLeading,
+            trailing: bars.footerTrailing,
             availableWidth: availableWidth,
-            snapshot: snapshot,
-            sampleProgressText: sampleProgressText
-        ).totalHeight
+            fontSize: CGFloat(visibility.footerStyle.fontSize),
+            fontWeight: visibility.footerStyle.fontWeight
+        )
+    }
+
+    /// 页眉真实高度：与页脚一样按槽位里的实际模块与样式求解，不再只按字号行高估算。
+    /// 与旧版 `headerStyle.height` 一致始终返回可用的栏高（即使页眉为空也保留矩形高度，
+    /// 是否占用正文空间由 `protectedInsets` 的 `showsHeader` 决定）。
+    static func resolvedHeaderHeight(
+        for visibility: ReaderPageInfoVisibility,
+        availableWidth: CGFloat = .greatestFiniteMagnitude
+    ) -> CGFloat {
+        let bars = visibility.pageInfoBars
+        let barHeight = ReaderPageBarMetrics.height(
+            leading: bars.headerLeading,
+            trailing: bars.headerTrailing,
+            availableWidth: availableWidth,
+            fontSize: CGFloat(visibility.headerStyle.fontSize),
+            fontWeight: visibility.headerStyle.fontWeight
+        )
+        return barHeight > 0 ? barHeight : visibility.headerStyle.singleLineHeight
     }
 
     /// Space the body always keeps clear of the status bar, home indicator and
     /// the page title/footer widgets. 上边距/下边距 are added on top of this.
     static func protectedInsets(safeAreaInsets: UIEdgeInsets, widgetInsets: ReaderPageWidgetInsets,
                                 visibility: ReaderPageInfoVisibility, isScroll: Bool,
-                                availableFooterWidth: CGFloat? = nil) -> (top: CGFloat, bottom: CGFloat) {
+                                availableFooterWidth: CGFloat? = nil,
+                                availableHeaderWidth: CGFloat? = nil) -> (top: CGFloat, bottom: CGFloat) {
         let titleTop = resolvedTitleTop(widgetInsets.titleTop, safeAreaTop: safeAreaInsets.top)
         let footerBottom = resolvedFooterBottom(widgetInsets.bottom, safeAreaBottom: safeAreaInsets.bottom)
         var top = safeAreaInsets.top + 8
         var bottom = safeAreaInsets.bottom + 8
-        // 模块化页眉：任意页眉模块（含仅书名）都需要为页眉预留顶部空间。
-        if !visibility.pageInfoBars.headerIsEmpty || visibility.showChapterTitle {
-            top = max(top, titleTop + visibility.headerStyle.height + ReaderPageLayout.titleToBodySpacing + widgetInsets.titleBottom)
+        // 模块化页眉：任意页眉模块（含仅书名）都按真实页眉高度预留顶部空间。
+        if visibility.showsHeader {
+            let headerHeight = availableHeaderWidth.map {
+                resolvedHeaderHeight(for: visibility, availableWidth: $0)
+            } ?? resolvedHeaderHeight(for: visibility)
+            top = max(top, titleTop + headerHeight + ReaderPageLayout.titleToBodySpacing + widgetInsets.titleBottom)
         }
         // Scroll mode has SwiftUI-owned widgets in the same absolute positions.
         if visibility.showsFooter {
             let dynamicFooterHeight = availableFooterWidth.map {
                 resolvedFooterHeight(for: visibility, availableWidth: $0)
-            } ?? visibility.footerStyle.singleLineHeight
+            } ?? resolvedFooterHeight(for: visibility, availableWidth: .greatestFiniteMagnitude)
             if dynamicFooterHeight > 0 {
                 bottom = max(bottom, footerBottom + dynamicFooterHeight + 8 + widgetInsets.top)
             }
@@ -380,8 +401,9 @@ struct ReaderViewportLayout: Equatable {
         let titleWidth = max(0, bounds.width - titleLeft - titleRight)
 
         let dynamicFooterHeight = Self.resolvedFooterHeight(for: visibility, availableWidth: footerWidth)
+        let dynamicHeaderHeight = Self.resolvedHeaderHeight(for: visibility, availableWidth: titleWidth)
         title = CGRect(x: bounds.minX + titleLeft, y: bounds.minY + titleTop,
-                       width: titleWidth, height: visibility.headerStyle.height)
+                       width: titleWidth, height: dynamicHeaderHeight)
         footer = CGRect(x: bounds.minX + widgetLeft, y: bounds.maxY - footerBottom - dynamicFooterHeight,
                         width: footerWidth, height: dynamicFooterHeight)
         // Margins are extra body whitespace after protecting the safe area and
@@ -389,7 +411,8 @@ struct ReaderViewportLayout: Equatable {
         // values inert on notched devices until they exceeded the whole inset.
         let protected = Self.protectedInsets(safeAreaInsets: safeAreaInsets, widgetInsets: widgetInsets,
                                              visibility: visibility, isScroll: isScroll,
-                                             availableFooterWidth: footerWidth)
+                                             availableFooterWidth: footerWidth,
+                                             availableHeaderWidth: titleWidth)
         let protectedTop = protected.top
         let protectedBottom = protected.bottom
         let safeTopMargin = topMargin.isFinite ? topMargin : 0
@@ -415,7 +438,7 @@ struct ReaderViewportLayout: Equatable {
             Self.chapterHeadingTopBaseline(safeAreaTop: safeAreaInsets.top)
         )
         // 章首页大标题原先与页眉同高；页眉可见时（如首页显示书名）改为从页眉下方开始，避免相互遮挡。
-        let hasHeaderArea = !visibility.pageInfoBars.headerIsEmpty || visibility.showChapterTitle
+        let hasHeaderArea = visibility.showsHeader
         let resolvedHeadingBaseline = hasHeaderArea
             ? min(bounds.maxY, max(rawHeadingBaseline, title.maxY + ReaderPageLayout.titleToBodySpacing))
             : rawHeadingBaseline

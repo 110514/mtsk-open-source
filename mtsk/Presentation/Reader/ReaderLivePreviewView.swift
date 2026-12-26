@@ -239,6 +239,8 @@ struct ReaderPreviewViewportGeometryKey: Equatable, Hashable, Sendable {
     let showBatteryLabel: Bool
     let headerFontSize: Double
     let footerFontSize: Double
+    /// 页眉 / 页脚四槽位模块：决定栏的真实高度与显示内容，变化时需要重新计算视口布局。
+    let pageInfoBars: ReaderPageInfoBars
     let allowsDoubleColumn: Bool
     let turnPageType: Int
     let focusMode: ReaderPreviewFocusMode
@@ -275,6 +277,7 @@ struct ReaderPreviewViewportGeometryKey: Equatable, Hashable, Sendable {
         self.showBatteryLabel = draft.showBatteryLabel
         self.headerFontSize = draft.headerFontSize
         self.footerFontSize = draft.footerFontSize
+        self.pageInfoBars = draft.pageInfoBars
         self.allowsDoubleColumn = context.allowsDoubleColumn
         self.turnPageType = context.turnPageType
         self.focusMode = focusMode
@@ -496,16 +499,36 @@ struct ReaderLivePreviewView: View {
 
         if isFullscreen {
             guard !isScrollMode else { return (visibility, hasHeading) }
+            // 全屏预览按真实阅读页规则解析页眉模块：
+            // - 书名仅在章首页显示；
+            // - 同侧有书名时章首页只显示书名，其余页显示章节标题；
+            // - 整栏没有书名且章首页实际显示章首大标题时，隐藏章节标题避免与正文大标题重复。
             var effective = visibility
-            effective.showChapterTitle = pageModel.shouldShowHeaderChapterTitle(
-                visibility: visibility,
-                maxHeadingHeight: max(viewportLayout.columnSize.height, 0)
-            )
+            var bars = visibility.pageInfoBars
+            let isFirstPage = pageModel.pageIndex == 0
+            let barHasBookTitle = bars.headerContains(.bookTitle)
+            let hidesChapterTitleForHeading = isFirstPage && hasHeading && !barHasBookTitle
+            func visibleOnThisPage(_ kinds: [ReaderPageInfoModuleKind]) -> [ReaderPageInfoModuleKind] {
+                let sideHasBookTitle = kinds.contains(.bookTitle)
+                return kinds.filter { kind in
+                    switch kind {
+                    case .bookTitle:
+                        return isFirstPage
+                    case .chapterTitle:
+                        return !(isFirstPage && (sideHasBookTitle || hidesChapterTitleForHeading))
+                    default:
+                        return true
+                    }
+                }
+            }
+            bars.headerLeading = visibleOnThisPage(bars.headerLeading)
+            bars.headerTrailing = visibleOnThisPage(bars.headerTrailing)
+            effective.pageInfoBars = bars
             return (effective, hasHeading)
         }
 
         let headerText = pageModel.chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasValidHeader = visibility.showChapterTitle
+        let hasValidHeader = visibility.pageInfoBars.headerContains(.chapterTitle)
             && !headerText.isEmpty
             && viewportLayout.title.width > 0
             && viewportLayout.title.height > 0
@@ -526,9 +549,7 @@ struct ReaderLivePreviewView: View {
         if activeSection == .header {
             return (visibility, false)
         }
-        var effective = visibility
-        effective.showChapterTitle = false
-        return (effective, true)
+        return (visibility.hidingHeaderChapterTitle(), true)
     }
 
     static func actualSizeTitleDefaultTopY(layout: ReaderViewportLayout, topSpacing: CGFloat?) -> CGFloat {
@@ -619,6 +640,8 @@ struct ReaderLivePreviewView: View {
                         displayTotalPages: resolvedPage.totalPages,
                         bookProgress: context.bookProgress,
                         bookTitle: context.bookTitle,
+                        chapterIndex: context.chapterIndex,
+                        chapterCount: context.chapterCount,
                         isScrollMode: context.turnPageType == 3,
                         isFullscreen: isFullscreen,
                         activeSection: activeSection,
@@ -1162,6 +1185,9 @@ private struct MTSKPreviewPageCanvasView: View {
     let displayTotalPages: Int
     let bookProgress: Double
     let bookTitle: String
+    /// 当前预览页所在章节序号与全书章节数：用于「全书页码」模块估算。
+    let chapterIndex: Int
+    let chapterCount: Int
     let isScrollMode: Bool
     let isFullscreen: Bool
     let activeSection: ReaderTypographySection
@@ -1183,6 +1209,16 @@ private struct MTSKPreviewPageCanvasView: View {
     private var bookProgressText: String {
         let clamped = min(max(bookProgress.isFinite ? bookProgress : 0, 0), 1)
         return clamped.formatted(.percent.precision(.fractionLength(1)))
+    }
+
+    /// 全书页码：当前章使用真实页数，其余章节按已知章节平均页数估算（与阅读页同一口径）。
+    private var bookPageText: String? {
+        ReaderBookPageNumber.text(
+            chapterIndex: chapterIndex,
+            pageIndex: displayPageIndex,
+            knownChapterPageCounts: [chapterIndex: max(displayTotalPages, 1)],
+            totalChapterCount: max(chapterCount, 1)
+        )
     }
 
     var body: some View {
@@ -1234,6 +1270,7 @@ private struct MTSKPreviewPageCanvasView: View {
                 showsAccessibilityIdentifiers: false,
                 chapterProgressText: chapterProgressText,
                 bookTitle: bookTitle,
+                bookPageText: bookPageText,
                 isChapterFirstPage: displayPageIndex == 0
             )
             .frame(width: referenceSize.width, height: referenceSize.height)

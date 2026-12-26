@@ -232,7 +232,6 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
     var titleWordSpacing: Double
     var titleAlignmentRaw: Int
 
-    var showChapterTitle: Bool
     var headerFontSize: Double
     var headerFontWeight: Double
     var widgetTitleTop: Double
@@ -243,11 +242,6 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
     var headerHorizontalFollowsBody: Bool
     var headerVerticalFollowsBody: Bool
 
-    var showChapterProgress: Bool
-    var showBookProgress: Bool
-    var showTime: Bool
-    var showBatteryView: Bool
-    var showBatteryLabel: Bool
     var footerFontSize: Double
     var footerFontWeight: Double
     var widgetBottom: Double
@@ -255,8 +249,35 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
     var widgetRight: Double
     var footerHorizontalFollowsBody: Bool
     var footerVerticalFollowsBody: Bool
-    /// 页眉 / 页脚四槽位模块配置；旧快照无此字段时由上面 6 个开关迁移。
+    /// 页眉 / 页脚四槽位模块配置：页眉 / 页脚内容的唯一状态来源；旧快照无此字段时由 6 个旧开关迁移。
     var pageInfoBars: ReaderPageInfoBars
+
+    /// 旧版 6 个兼容开关：均为由 `pageInfoBars` 推导的计算属性（读写直接映射槽位），
+    /// 仅用于旧调用与旧配置文件的兼容读写。
+    var showChapterTitle: Bool {
+        get { pageInfoBars.legacyFlags.showChapterTitle }
+        set { pageInfoBars.setLegacyModuleEnabled(.chapterTitle, newValue) }
+    }
+    var showChapterProgress: Bool {
+        get { pageInfoBars.legacyFlags.showChapterProgress }
+        set { pageInfoBars.setLegacyModuleEnabled(.chapterPage, newValue) }
+    }
+    var showBookProgress: Bool {
+        get { pageInfoBars.legacyFlags.showBookProgress }
+        set { pageInfoBars.setLegacyModuleEnabled(.bookProgress, newValue) }
+    }
+    var showTime: Bool {
+        get { pageInfoBars.legacyFlags.showTime }
+        set { pageInfoBars.setLegacyModuleEnabled(.time, newValue) }
+    }
+    var showBatteryView: Bool {
+        get { pageInfoBars.legacyFlags.showBattery }
+        set { pageInfoBars.setLegacyModuleEnabled(.batteryIcon, newValue) }
+    }
+    var showBatteryLabel: Bool {
+        get { pageInfoBars.legacyFlags.showBatteryLevel }
+        set { pageInfoBars.setLegacyModuleEnabled(.batteryLevel, newValue) }
+    }
 
     init(
         fontSize: Double = 20,
@@ -319,7 +340,6 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
         self.titleBottomSpacing = titleBottomSpacing
         self.titleWordSpacing = titleWordSpacing
         self.titleAlignmentRaw = titleAlignmentRaw
-        self.showChapterTitle = showChapterTitle
         self.headerFontSize = headerFontSize
         self.headerFontWeight = headerFontWeight
         self.widgetTitleTop = widgetTitleTop
@@ -329,11 +349,6 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
         self.widgetTop = widgetTop
         self.headerHorizontalFollowsBody = headerHorizontalFollowsBody
         self.headerVerticalFollowsBody = headerVerticalFollowsBody
-        self.showChapterProgress = showChapterProgress
-        self.showBookProgress = showBookProgress
-        self.showTime = showTime
-        self.showBatteryView = showBatteryView
-        self.showBatteryLabel = showBatteryLabel
         self.footerFontSize = footerFontSize
         self.footerFontWeight = footerFontWeight
         self.widgetBottom = widgetBottom
@@ -341,7 +356,7 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
         self.widgetRight = widgetRight
         self.footerHorizontalFollowsBody = footerHorizontalFollowsBody
         self.footerVerticalFollowsBody = footerVerticalFollowsBody
-        let resolvedBars = (pageInfoBars ?? ReaderPageInfoBars(
+        self.pageInfoBars = (pageInfoBars ?? ReaderPageInfoBars(
             legacyShowingChapterTitle: showChapterTitle,
             showTime: showTime,
             showBatteryView: showBatteryView,
@@ -349,16 +364,6 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
             showChapterProgress: showChapterProgress,
             showBookProgress: showBookProgress
         )).normalized()
-        self.pageInfoBars = resolvedBars
-        if pageInfoBars != nil {
-            let flags = resolvedBars.legacyFlags
-            self.showChapterTitle = flags.showChapterTitle
-            self.showTime = flags.showTime
-            self.showBatteryView = flags.showBattery
-            self.showBatteryLabel = flags.showBatteryLevel
-            self.showChapterProgress = flags.showChapterProgress
-            self.showBookProgress = flags.showBookProgress
-        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -412,22 +417,23 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
-        fontSize = try container.decode(Double.self, forKey: .fontSize)
-        fontWeight = try container.decode(Double.self, forKey: .fontWeight)
-        lineSpacing = try container.decode(Double.self, forKey: .lineSpacing)
-        paragraphSpacing = try container.decode(Double.self, forKey: .paragraphSpacing)
-        wordSpacing = try container.decode(Double.self, forKey: .wordSpacing)
-        headIndentCharacters = try container.decode(Double.self, forKey: .headIndentCharacters)
-        alignmentRaw = try container.decode(Int.self, forKey: .alignmentRaw)
-        horizontalPadding = try container.decode(Double.self, forKey: .horizontalPadding)
-        topMargin = try container.decode(Double.self, forKey: .topMargin)
-        bottomMargin = try container.decode(Double.self, forKey: .bottomMargin)
-        typesetStyleRaw = try container.decode(Int.self, forKey: .typesetStyleRaw)
-        titleFontSizeOffset = try container.decode(Double.self, forKey: .titleFontSizeOffset)
-        titleFontWeight = try container.decode(Double.self, forKey: .titleFontWeight)
-        titleLineSpacing = try container.decode(Double.self, forKey: .titleLineSpacing)
-        titleTopSpacing = try container.decodeIfPresent(Double.self, forKey: .titleTopSpacing)
+        let fontSize = try container.decode(Double.self, forKey: .fontSize)
+        let fontWeight = try container.decode(Double.self, forKey: .fontWeight)
+        let lineSpacing = try container.decode(Double.self, forKey: .lineSpacing)
+        let paragraphSpacing = try container.decode(Double.self, forKey: .paragraphSpacing)
+        let wordSpacing = try container.decode(Double.self, forKey: .wordSpacing)
+        let headIndentCharacters = try container.decode(Double.self, forKey: .headIndentCharacters)
+        let alignmentRaw = try container.decode(Int.self, forKey: .alignmentRaw)
+        let horizontalPadding = try container.decode(Double.self, forKey: .horizontalPadding)
+        let topMargin = try container.decode(Double.self, forKey: .topMargin)
+        let bottomMargin = try container.decode(Double.self, forKey: .bottomMargin)
+        let typesetStyleRaw = try container.decode(Int.self, forKey: .typesetStyleRaw)
+        let titleFontSizeOffset = try container.decode(Double.self, forKey: .titleFontSizeOffset)
+        let titleFontWeight = try container.decode(Double.self, forKey: .titleFontWeight)
+        let titleLineSpacing = try container.decode(Double.self, forKey: .titleLineSpacing)
+        let titleTopSpacing = try container.decodeIfPresent(Double.self, forKey: .titleTopSpacing)
             ?? ReaderTypographyLimits.defaultTitleTopSpacing
+        let titleBottomSpacing: Double
         if let explicitBottom = try container.decodeIfPresent(Double.self, forKey: .titleBottomSpacing) {
             titleBottomSpacing = explicitBottom
         } else if let legacy = try legacyContainer.decodeIfPresent(Double.self, forKey: .titleParagraphSpacing) {
@@ -435,51 +441,89 @@ struct ReaderLayoutSnapshot: Codable, Equatable, Hashable, Sendable {
         } else {
             titleBottomSpacing = ReaderTypographyLimits.defaultTitleBottomSpacing
         }
-        titleWordSpacing = try container.decode(Double.self, forKey: .titleWordSpacing)
-        titleAlignmentRaw = try container.decode(Int.self, forKey: .titleAlignmentRaw)
-        showChapterTitle = try container.decode(Bool.self, forKey: .showChapterTitle)
-        headerFontSize = try container.decode(Double.self, forKey: .headerFontSize)
-        headerFontWeight = try container.decode(Double.self, forKey: .headerFontWeight)
-        widgetTitleTop = try container.decode(Double.self, forKey: .widgetTitleTop)
-        widgetTitleLeft = try container.decode(Double.self, forKey: .widgetTitleLeft)
-        widgetTitleRight = try container.decodeIfPresent(Double.self, forKey: .widgetTitleRight) ?? widgetTitleLeft
-        widgetTitleBottom = try container.decodeIfPresent(Double.self, forKey: .widgetTitleBottom) ?? 0
-        widgetTop = try container.decodeIfPresent(Double.self, forKey: .widgetTop) ?? 0
-        headerHorizontalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .headerHorizontalFollowsBody) ?? true
-        headerVerticalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)
+        let titleWordSpacing = try container.decode(Double.self, forKey: .titleWordSpacing)
+        let titleAlignmentRaw = try container.decode(Int.self, forKey: .titleAlignmentRaw)
+        // 旧版 6 个开关：仅在快照没有 pageInfoBars 时作为迁移来源；存在槽位配置时以槽位为准。
+        let legacyShowChapterTitle = try container.decode(Bool.self, forKey: .showChapterTitle)
+        let headerFontSize = try container.decode(Double.self, forKey: .headerFontSize)
+        let headerFontWeight = try container.decode(Double.self, forKey: .headerFontWeight)
+        let widgetTitleTop = try container.decode(Double.self, forKey: .widgetTitleTop)
+        let widgetTitleLeft = try container.decode(Double.self, forKey: .widgetTitleLeft)
+        let widgetTitleRight = try container.decodeIfPresent(Double.self, forKey: .widgetTitleRight) ?? widgetTitleLeft
+        let widgetTitleBottom = try container.decodeIfPresent(Double.self, forKey: .widgetTitleBottom) ?? 0
+        let widgetTop = try container.decodeIfPresent(Double.self, forKey: .widgetTop) ?? 0
+        let headerHorizontalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .headerHorizontalFollowsBody) ?? true
+        let headerVerticalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)
             ?? (abs(widgetTitleTop - topMargin) < 0.01 && abs(widgetTitleBottom - bottomMargin) < 0.01)
-        showChapterProgress = try container.decode(Bool.self, forKey: .showChapterProgress)
-        showBookProgress = try container.decode(Bool.self, forKey: .showBookProgress)
-        showTime = try container.decode(Bool.self, forKey: .showTime)
-        showBatteryView = try container.decode(Bool.self, forKey: .showBatteryView)
-        showBatteryLabel = try container.decode(Bool.self, forKey: .showBatteryLabel)
-        footerFontSize = try container.decode(Double.self, forKey: .footerFontSize)
-        footerFontWeight = try container.decode(Double.self, forKey: .footerFontWeight)
-        widgetBottom = try container.decode(Double.self, forKey: .widgetBottom)
-        widgetLeft = try container.decode(Double.self, forKey: .widgetLeft)
-        widgetRight = try container.decode(Double.self, forKey: .widgetRight)
-        footerHorizontalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .footerHorizontalFollowsBody) ?? true
-        footerVerticalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)
+        let legacyShowChapterProgress = try container.decode(Bool.self, forKey: .showChapterProgress)
+        let legacyShowBookProgress = try container.decode(Bool.self, forKey: .showBookProgress)
+        let legacyShowTime = try container.decode(Bool.self, forKey: .showTime)
+        let legacyShowBatteryView = try container.decode(Bool.self, forKey: .showBatteryView)
+        let legacyShowBatteryLabel = try container.decode(Bool.self, forKey: .showBatteryLabel)
+        let footerFontSize = try container.decode(Double.self, forKey: .footerFontSize)
+        let footerFontWeight = try container.decode(Double.self, forKey: .footerFontWeight)
+        let widgetBottom = try container.decode(Double.self, forKey: .widgetBottom)
+        let widgetLeft = try container.decode(Double.self, forKey: .widgetLeft)
+        let widgetRight = try container.decode(Double.self, forKey: .widgetRight)
+        let footerHorizontalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .footerHorizontalFollowsBody) ?? true
+        let footerVerticalFollowsBody = try container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)
             ?? (abs(widgetTop - topMargin) < 0.01 && abs(widgetBottom - bottomMargin) < 0.01)
+        let pageInfoBars: ReaderPageInfoBars
         if let decodedBars = try? container.decodeIfPresent(ReaderPageInfoBars.self, forKey: .pageInfoBars) {
             pageInfoBars = decodedBars.normalized()
         } else {
             pageInfoBars = ReaderPageInfoBars(
-                legacyShowingChapterTitle: showChapterTitle,
-                showTime: showTime,
-                showBatteryView: showBatteryView,
-                showBatteryLabel: showBatteryLabel,
-                showChapterProgress: showChapterProgress,
-                showBookProgress: showBookProgress
+                legacyShowingChapterTitle: legacyShowChapterTitle,
+                showTime: legacyShowTime,
+                showBatteryView: legacyShowBatteryView,
+                showBatteryLabel: legacyShowBatteryLabel,
+                showChapterProgress: legacyShowChapterProgress,
+                showBookProgress: legacyShowBookProgress
             )
         }
-        let pageInfoFlags = pageInfoBars.legacyFlags
-        showChapterTitle = pageInfoFlags.showChapterTitle
-        showTime = pageInfoFlags.showTime
-        showBatteryView = pageInfoFlags.showBattery
-        showBatteryLabel = pageInfoFlags.showBatteryLevel
-        showChapterProgress = pageInfoFlags.showChapterProgress
-        showBookProgress = pageInfoFlags.showBookProgress
+        self.init(
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            lineSpacing: lineSpacing,
+            paragraphSpacing: paragraphSpacing,
+            wordSpacing: wordSpacing,
+            headIndentCharacters: headIndentCharacters,
+            alignmentRaw: alignmentRaw,
+            horizontalPadding: horizontalPadding,
+            topMargin: topMargin,
+            bottomMargin: bottomMargin,
+            typesetStyleRaw: typesetStyleRaw,
+            titleFontSizeOffset: titleFontSizeOffset,
+            titleFontWeight: titleFontWeight,
+            titleLineSpacing: titleLineSpacing,
+            titleTopSpacing: titleTopSpacing,
+            titleBottomSpacing: titleBottomSpacing,
+            titleWordSpacing: titleWordSpacing,
+            titleAlignmentRaw: titleAlignmentRaw,
+            showChapterTitle: legacyShowChapterTitle,
+            headerFontSize: headerFontSize,
+            headerFontWeight: headerFontWeight,
+            widgetTitleTop: widgetTitleTop,
+            widgetTitleLeft: widgetTitleLeft,
+            widgetTitleRight: widgetTitleRight,
+            widgetTitleBottom: widgetTitleBottom,
+            widgetTop: widgetTop,
+            headerHorizontalFollowsBody: headerHorizontalFollowsBody,
+            headerVerticalFollowsBody: headerVerticalFollowsBody,
+            showChapterProgress: legacyShowChapterProgress,
+            showBookProgress: legacyShowBookProgress,
+            showTime: legacyShowTime,
+            showBatteryView: legacyShowBatteryView,
+            showBatteryLabel: legacyShowBatteryLabel,
+            footerFontSize: footerFontSize,
+            footerFontWeight: footerFontWeight,
+            widgetBottom: widgetBottom,
+            widgetLeft: widgetLeft,
+            widgetRight: widgetRight,
+            footerHorizontalFollowsBody: footerHorizontalFollowsBody,
+            footerVerticalFollowsBody: footerVerticalFollowsBody,
+            pageInfoBars: pageInfoBars
+        )
     }
 
     func encode(to encoder: Encoder) throws {

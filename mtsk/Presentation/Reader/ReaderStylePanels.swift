@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// 所有皮肤共享的「主题与背景」面板：顶部切换 日间 / 夜间 / 跟随系统；
-/// 下方「纯色」只列当前生效明暗的配色主题，「纸张 / 我的图片」是独立于明暗的壁纸。
+/// 下方「纯色」列出全部配色主题（当前生效明暗的一组在前，另一明暗的一组随后，另有「纸张 / 我的图片」独立壁纸）。
+/// 日 / 夜两组壁纸互通：另一明暗的纯色主题作为纯色壁纸落入日夜共用壁纸槽，按当前模式浓度适配后预览与生效。
 struct ReaderThemePanel: View {
     @ObservedObject var appearance: ReaderAppearanceLibrary
     @ObservedObject var preferences: ReaderPreferencesStore
@@ -45,7 +46,7 @@ struct ReaderThemePanel: View {
             ReaderBackgroundGrid(
                 selectedColorThemeIndex: selectedWallpaperIndex == nil ? activePaletteIndex : nil,
                 selectedWallpaperIndex: selectedWallpaperIndex,
-                colorThemes: colorThemeItems(isDark: isDark),
+                colorThemes: colorThemeItems(paletteIndex: rawPaletteIndex, isDark: isDark),
                 papers: wallpaperItems(paletteIndex: rawPaletteIndex, isDark: isDark, custom: false),
                 imported: wallpaperItems(paletteIndex: rawPaletteIndex, isDark: isDark, custom: true),
                 onSelectColorTheme: onSelectColorTheme,
@@ -66,15 +67,28 @@ struct ReaderThemePanel: View {
         )
     }
 
-    private func colorThemeItems(isDark: Bool) -> [ReaderBackgroundGrid.Item] {
-        appearance.colorThemes(for: isDark).map { theme in
+    /// 纯色页列出全部配色主题：当前生效明暗在前（选中即写入该模式主题槽，原样预览），
+    /// 另一明暗随后（选中即成为日夜共用的纯色壁纸，预览按当前模式浓度叠在配色底色上）。
+    private func colorThemeItems(paletteIndex: Int, isDark: Bool) -> [ReaderBackgroundGrid.Item] {
+        let ordered = appearance.colorThemes(for: isDark) + appearance.colorThemes(for: !isDark)
+        return ordered.map { theme in
+            let option: ReaderThemeOption
+            if theme.isDark == isDark {
+                option = theme.option
+            } else {
+                option = appearance.previewAppearance(
+                    paletteIndex: paletteIndex,
+                    wallpaper: ReaderWallpaper(solidColorTheme: theme),
+                    isDark: isDark
+                ).option
+            }
             let imported = theme.isCustom
                 ? appearance.themes.first(where: { $0.storageIndex == theme.storageIndex })
                 : nil
             return ReaderBackgroundGrid.Item(
                 id: "color-\(theme.storageIndex)",
                 storageIndex: theme.storageIndex,
-                option: theme.option,
+                option: option,
                 title: theme.title,
                 requiresPro: theme.requiresPro,
                 kind: .colorTheme(theme),
@@ -84,7 +98,7 @@ struct ReaderThemePanel: View {
     }
 
     private func wallpaperItems(paletteIndex: Int, isDark: Bool, custom: Bool) -> [ReaderBackgroundGrid.Item] {
-        appearance.wallpapers.filter { $0.isCustom == custom }.map { wallpaper in
+        appearance.imageWallpapers(custom: custom).map { wallpaper in
             let preview = appearance.previewAppearance(
                 paletteIndex: paletteIndex,
                 wallpaper: wallpaper,

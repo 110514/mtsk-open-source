@@ -1887,16 +1887,33 @@ private struct ReaderScreen: View {
     private var compactStatusOverlay: some View {
         ReaderScrollPageInfoOverlay(
             chapterTitle: ReaderInlineMedia.displayTitle(contentTitle: "", chapterTitle: visibleChapterTitle),
-            progressText: progressDisplayText,
+            chapterPageText: chapterPageProgressText,
+            bookProgressText: bookProgressText,
             visibility: pageInfoVisibility,
             widgetInsets: widgetInsets,
             snapshot: pageInfoSnapshot,
             safeAreaInsets: activeWindowSafeAreaInsets,
             fontSize: CGFloat(fontSize),
             textColor: readerSubTextColor.opacity(0.62),
-            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
+            chapterProgressText: ReaderPageInfoText.chapterProgress(
+                pageIndex: currentPage,
+                totalPages: max(totalPages, 1)
+            ),
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
+            bookPageText: bookPageText,
+            isChapterFirstPage: currentPage == 0
         )
         .transition(.opacity)
+    }
+
+    /// 全书页码文案：当前章用真实页数，未排版章节按平均页数估算（与分页内核同一口径）。
+    private var bookPageText: String? {
+        ReaderBookPageNumber.text(
+            chapterIndex: visibleChapterIndex,
+            pageIndex: currentPage,
+            knownChapterPageCounts: [visibleChapterIndex: max(totalPages, 1)],
+            totalChapterCount: max(viewModel.chapters.count, 1)
+        )
     }
 
     private var dynamicFooterClearance: CGFloat {
@@ -1908,9 +1925,7 @@ private struct ReaderScreen: View {
         )
         let footerHeight = ReaderViewportLayout.resolvedFooterHeight(
             for: pageInfoVisibility,
-            availableWidth: footerWidth,
-            snapshot: pageInfoSnapshot,
-            sampleProgressText: progressDisplayText
+            availableWidth: footerWidth
         )
         return max(safeBottom + 16, footerBottom + footerHeight + 12)
     }
@@ -4361,16 +4376,6 @@ private struct ReaderScreen: View {
         }
     }
 
-    private var progressDisplayText: String {
-        // 与 UIKit 阅读页脚共用同一套合成规则：两个开关都关闭时返回空串，
-        // 不做任何兜底回退（旧版在这里强制回落成章节页数，是重复显示的根因之一）。
-        ReaderPageInfoText.progress(
-            chapterPageText: chapterPageProgressText,
-            bookProgressText: bookProgressText,
-            visibility: pageInfoVisibility
-        )
-    }
-
     private var chapterPageProgressText: String {
         "\(max(currentPage + 1, 1))/\(max(totalPages, 1))"
     }
@@ -5586,7 +5591,9 @@ private struct ReaderScreen: View {
             currentPageNumber: currentPage + 1,
             totalPageCount: max(totalPages, 1),
             bookProgress: currentToolbarProgress,
-            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
+            chapterIndex: visibleChapterIndex,
+            chapterCount: max(viewModel.chapters.count, 1)
         )
         typographyEditorSession = TypographyEditorSession(
             context: context,
@@ -5923,8 +5930,6 @@ private struct ReaderScreen: View {
         ReaderReturnToSpeechCapsule(
             widgetInsets: widgetInsets,
             visibility: pageInfoVisibility,
-            snapshot: pageInfoSnapshot,
-            sampleProgressText: progressDisplayText,
             onReturn: returnToReadAloudPosition,
             onListenFromHere: listenFromCurrentPage
         )

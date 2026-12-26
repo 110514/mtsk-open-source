@@ -179,6 +179,26 @@ enum ReaderAppearanceColor {
         return red * 0.2126 + green * 0.7152 + blue * 0.0722 < 0.4
     }
 
+    /// 把 `top` 以 `opacity` 叠在不透明的 `bottom` 上（与 `blend(_:over:opacity:)` 对图片的混合一致），返回不透明结果。
+    static func composite(_ top: Color, over bottom: Color, opacity: Double) -> Color {
+        func components(_ color: UIColor) -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if color.getRed(&r, green: &g, blue: &b, alpha: &a) { return (r, g, b, a) }
+            var white: CGFloat = 0
+            if color.getWhite(&white, alpha: &a) { return (white, white, white, a) }
+            return (0, 0, 0, 1)
+        }
+        let topColor = components(UIColor(top))
+        let bottomColor = components(UIColor(bottom))
+        let alpha = CGFloat(min(max(opacity, 0), 1)) * topColor.a
+        return Color(uiColor: UIColor(
+            red: topColor.r * alpha + bottomColor.r * (1 - alpha),
+            green: topColor.g * alpha + bottomColor.g * (1 - alpha),
+            blue: topColor.b * alpha + bottomColor.b * (1 - alpha),
+            alpha: 1
+        ))
+    }
+
     static func hex(_ color: UIColor, over background: UIColor? = nil) -> String {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         color.getRed(&r, green: &g, blue: &b, alpha: &a)
@@ -345,12 +365,20 @@ final class ReaderAppearanceLibrary: ObservableObject {
         colorThemes.filter { $0.isDark == isDark }
     }
 
-    /// 全部壁纸：内置纸张 + 导入的图片壁纸（含「我的图片」与带图的 XMS 主题）。
+    /// 全部日夜共用壁纸：纯色配色主题（作为纯色壁纸，按色调与当前模式浓度适配）+ 内置纸张 + 导入的图片壁纸
+    /// （含「我的图片」与带图的 XMS 主题）。日 / 夜两种模式都列出同一份，可互相选用。
     var wallpapers: [ReaderWallpaper] {
-        ReaderWallpaper.builtIns + themes.compactMap { theme in
-            guard theme.imageFileName != nil || theme.bundledImageName != nil else { return nil }
-            return ReaderWallpaper(imported: theme, isLightTone: isLightTone(for: theme))
-        }
+        colorThemes.map { ReaderWallpaper(solidColorTheme: $0) }
+            + ReaderWallpaper.builtIns
+            + themes.compactMap { theme in
+                guard theme.imageFileName != nil || theme.bundledImageName != nil else { return nil }
+                return ReaderWallpaper(imported: theme, isLightTone: isLightTone(for: theme))
+            }
+    }
+
+    /// 图片壁纸（纸张与我的图片）：按是否自定义分栏，不含纯色壁纸。
+    func imageWallpapers(custom: Bool) -> [ReaderWallpaper] {
+        wallpapers.filter { $0.isCustom == custom && !$0.isSolidColor }
     }
 
     func colorTheme(for index: Int, isDark: Bool) -> ReaderColorTheme? {
@@ -532,8 +560,10 @@ final class ReaderAppearanceLibrary: ObservableObject {
         readingAppearance(for: preferences, systemScheme: systemScheme).option
     }
 
-    /// 选择当前生效明暗下的一款纯色配色主题：只改该模式的主题槽，并把壁纸清空（纯色外观）。
-    /// 不改明暗模式、不改另一模式的主题槽。返回是否生效。
+    /// 选择一款纯色配色主题：
+    /// - 与该模式生效明暗一致：只改该模式的主题槽并清空壁纸（纯色外观）；
+    /// - 与生效明暗相反（日间选夜间纯色 / 夜间选日间纯色）：作为纯色壁纸写入日夜共用的壁纸槽，
+    ///   按当前模式浓度叠在配色底色上（浅色夜间压暗、深色日间淡化），不改明暗模式与两套主题槽。
     @discardableResult
     func selectColorTheme(_ theme: ReaderColorTheme, for preferences: ReaderPreferencesStore,
                           systemScheme: ColorScheme?) async throws -> Bool {
@@ -542,12 +572,17 @@ final class ReaderAppearanceLibrary: ObservableObject {
         let selection = preferences.activeAppearanceSelection
         let isDark = preferences.bookAppearanceIsDark
             ?? Self.resolvedIsDark(mode: selection.mode, systemScheme: systemScheme)
-        guard theme.isDark == isDark else { return false }
-        let applied = preferences.applyColorThemeSelection(
-            index: theme.storageIndex,
-            isDark: isDark,
-            customID: theme.isCustom ? theme.customThemeID : nil
-        )
+        if theme.isDark == isDark {
+            let applied = preferences.applyColorThemeSelection(
+                index: theme.storageIndex,
+                isDark: isDark,
+                customID: theme.isCustom ? theme.customThemeID : nil
+            )
+            if applied { preferences.recordQuickThemeUse(theme.storageIndex) }
+            return applied
+        }
+        let solid = ReaderWallpaper(solidColorTheme: theme)
+        let applied = try await selectWallpaper(solid, for: preferences)
         if applied { preferences.recordQuickThemeUse(theme.storageIndex) }
         return applied
     }
@@ -593,7 +628,9 @@ final class ReaderAppearanceLibrary: ObservableObject {
     }
 
     func customThemeTarget(for theme: ReaderImportedTheme) -> CustomThemeTarget {
-        if let wallpaper = wallpapers.first(where: { $0.storageIndex == theme.storageIndex }) {
+        // 带图的导入主题归图片壁纸；纯色导入主题（不含图片）归配色主题，再由 `selectColorTheme` 按当前明暗分流。
+        if theme.imageFileName != nil || theme.bundledImageName != nil,
+           let wallpaper = wallpapers.first(where: { $0.storageIndex == theme.storageIndex && !$0.isSolidColor }) {
             return .wallpaper(wallpaper)
         }
         if let palette = colorTheme(forAnyBrightness: theme.storageIndex) {
@@ -602,7 +639,8 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return .none
     }
 
-    /// 把导入 / 选中的自定义主题落到正确槽位：带图片的作为独立壁纸，纯色的作为当前明暗的配色主题；
+    /// 把导入 / 选中的自定义主题落到正确槽位：带图片的作为独立壁纸；
+    /// 纯色的交给 `selectColorTheme` 按当前明暗分流（同色调写主题槽，另一明暗作为纯色壁纸）。
     /// 两者都不会改写明暗模式。自定义壁纸与配色主题管理页、阅读器背景面板共用。
     @discardableResult
     func applyImportedTheme(

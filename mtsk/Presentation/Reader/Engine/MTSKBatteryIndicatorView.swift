@@ -13,7 +13,7 @@ final class MTSKBatteryIndicatorView: UIView {
     /// 默认基准图标尺寸（含电极），与 11pt 页脚字号对齐。
     static let indicatorSize = ReaderPageFooterStyle.baselineBatterySize
 
-    /// 动态目标尺寸，随 `ReaderPageFooterStyle.batterySize` 或自适应缩放结果变化。
+    /// 动态目标尺寸，由 `ReaderPageBarLayoutSolver` 按字号求解出的电池图标尺寸写入。
     var targetSize: CGSize = MTSKBatteryIndicatorView.indicatorSize {
         didSet {
             guard oldValue != targetSize else { return }

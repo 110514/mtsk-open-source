@@ -111,8 +111,11 @@ extension ReaderColorTheme {
     }
 }
 
-/// 壁纸：只决定背景图，不带明暗与文字颜色。
-/// 在日间 / 夜间模式下通过呈现浓度适配可读性：浅纸夜间压暗、深纸日间淡化。
+/// 壁纸：日间 / 夜间共用，日 / 夜两组壁纸互通。
+/// 有两种形态：
+/// - 图片壁纸（纸张 / 我的图片）：只决定背景图，通过与当前模式匹配的呈现浓度适配可读性（浅纸夜间压暗、深纸日间淡化）；
+/// - 纯色壁纸（由纯色配色主题的底色作为壁纸）：不给文字色与明暗；与当前模式同色调时原样铺满，
+///   另一模式的纯色主题（日间用夜间纯色、夜间用日间纯色）按同一浓度规则适配。
 struct ReaderWallpaper: Identifiable, Equatable {
     let id: String
     let title: String
@@ -121,6 +124,8 @@ struct ReaderWallpaper: Identifiable, Equatable {
     let assetName: String?
     /// 「我的图片」落盘文件名。
     let customFileName: String?
+    /// 纯色壁纸的底色；图片壁纸为 nil。
+    let solidColor: Color?
     let style: ReaderBackgroundStyle
     /// 壁纸自身色调：true 为浅色，false 为深色。
     let isLightTone: Bool
@@ -128,6 +133,8 @@ struct ReaderWallpaper: Identifiable, Equatable {
     let requiresPro: Bool
     /// 自定义壁纸的 UUID 字符串；内置壁纸为 nil。
     let customThemeID: String?
+
+    var isSolidColor: Bool { solidColor != nil }
 
     /// 浅色壁纸日间原样、夜间压暗到约三成，叠在夜间主题深底色上仍能看清浅色正文。
     static let lightDayOpacity = 1.0
@@ -152,6 +159,7 @@ struct ReaderWallpaper: Identifiable, Equatable {
         self.storageIndex = option.storageIndex
         self.assetName = assetName
         self.customFileName = nil
+        self.solidColor = nil
         self.style = option.backgroundStyle ?? .fill
         self.isLightTone = !option.isDark
         self.isCustom = false
@@ -165,11 +173,27 @@ struct ReaderWallpaper: Identifiable, Equatable {
         self.storageIndex = theme.storageIndex
         self.assetName = theme.bundledImageName
         self.customFileName = theme.imageFileName
+        self.solidColor = nil
         self.style = theme.style
         self.isLightTone = isLightTone
         self.isCustom = true
         self.requiresPro = true
         self.customThemeID = theme.id.uuidString
+    }
+
+    /// 纯色壁纸：把一款配色主题的底色当作与明暗无关的背景色，色调取主题自身明暗。
+    init(solidColorTheme theme: ReaderColorTheme) {
+        self.id = theme.id
+        self.title = theme.title
+        self.storageIndex = theme.storageIndex
+        self.assetName = nil
+        self.customFileName = nil
+        self.solidColor = theme.baseColor
+        self.style = .fill
+        self.isLightTone = !theme.isDark
+        self.isCustom = theme.isCustom
+        self.requiresPro = theme.requiresPro
+        self.customThemeID = theme.customThemeID
     }
 }
 
@@ -221,9 +245,32 @@ struct ReaderResolvedAppearance: Equatable {
     }
 
     /// 兼容现有渲染管线的组合外观：配色字段来自配色主题，图片 / 浓度来自壁纸。
-    /// 无壁纸时等价于配色主题本身（id / storageIndex 与配色主题一致）。
+    /// 无壁纸时等价于配色主题本身（id / storageIndex 与配色主题一致）；
+    /// 纯色壁纸把按当前模式浓度混合后的底色写入 `fallbackBackgroundColor`，不携带图片。
     var option: ReaderThemeOption {
         guard let wallpaper else { return palette.option }
+        if let solidColor = wallpaper.solidColor {
+            let background = ReaderAppearanceColor.composite(
+                solidColor,
+                over: palette.baseColor,
+                opacity: wallpaper.opacity(isDark: isDark)
+            )
+            return ReaderThemeOption(
+                id: "\(palette.id)@\(wallpaper.id)",
+                title: "\(palette.title)·\(wallpaper.title)",
+                textColor: palette.textColor,
+                subTextColor: palette.subTextColor,
+                fallbackBackgroundColor: background,
+                isDark: isDark,
+                storageIndex: palette.storageIndex,
+                shouldTileImage: false,
+                customImageFileName: nil,
+                customBundledImageName: nil,
+                backgroundStyle: .fill,
+                isCustom: palette.isCustom || wallpaper.isCustom,
+                imageOpacity: nil
+            )
+        }
         return ReaderThemeOption(
             id: "\(palette.id)@\(wallpaper.id)",
             title: "\(palette.title)·\(wallpaper.title)",

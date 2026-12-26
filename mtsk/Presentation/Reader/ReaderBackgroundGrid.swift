@@ -3,8 +3,9 @@ import UniformTypeIdentifiers
 
 /// 阅读器的「主题与背景」面板内容：纯色 / 纸张 / 我的图片三栏，每格是一张 3:4 小纸样，
 /// 中间一个「文」字用当前生效配色主题的正文颜色写，选中的描一圈陶土色。
-/// - 纯色页只列当前生效明暗的配色主题；选择后只改该模式的主题槽并清空壁纸。
-/// - 纸张 / 我的图片是独立壁纸：任何明暗都列出，预览按当前模式浓度叠图；选择只改壁纸。
+/// - 纯色页列出全部配色主题（当前生效明暗在前，另一明暗随后）；
+///   同色调主题写入当前模式主题槽并清空壁纸，另一明暗主题作为日夜共用的纯色壁纸写入壁纸槽并按当前模式浓度适配。
+/// - 纸张 / 我的图片是独立于明暗的壁纸：任何明暗都列出，预览按当前模式浓度叠图；选择只改壁纸。
 /// - 「我的图片」支持直接点「添加」导入（相册 / 文件）及长按缩略图删除。
 struct ReaderBackgroundGrid: View {
     struct Item: Identifiable {
@@ -160,6 +161,8 @@ struct ReaderBackgroundGrid: View {
     private func isSelected(_ item: Item) -> Bool {
         switch item.kind {
         case .colorTheme(let theme):
+            // 同色调走当前模式主题槽（无壁纸时按配色主题比对）；另一明暗走日夜共用壁纸槽（与壁纸索引比对）。
+            if selectedWallpaperIndex == theme.storageIndex { return true }
             return selectedWallpaperIndex == nil && selectedColorThemeIndex == theme.storageIndex
         case .wallpaper(let wallpaper):
             return selectedWallpaperIndex == wallpaper.storageIndex

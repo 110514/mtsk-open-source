@@ -891,7 +891,7 @@ final class ReaderVerticalWidgetMarginTests: XCTestCase {
 
     // MARK: - Return-to-Speech Capsule Positioning
 
-    func testReturnToSpeechCapsuleMatchesSingleRowFollowsBodyAndTwoRowFooter() {
+    func testReturnToSpeechCapsuleMatchesSingleRowFollowsBodyAndLargeFontFooter() {
         let visibility = ReaderPageInfoVisibility(
             showChapterTitle: true,
             showChapterProgress: true,
@@ -963,7 +963,7 @@ final class ReaderVerticalWidgetMarginTests: XCTestCase {
         )
         XCTAssertEqual(followedPadding - baselinePadding, 18, accuracy: 0.01)
 
-        // 3. Narrow width + large footer font triggers two-row footer and raises capsule center.
+        // 3. Narrow width + large footer font: the real bar row height grows and raises capsule center.
         let largeFooterVisibility = ReaderPageInfoVisibility(
             showChapterTitle: true,
             showChapterProgress: true,
@@ -974,16 +974,16 @@ final class ReaderVerticalWidgetMarginTests: XCTestCase {
             footerStyle: ReaderPageFooterStyle(fontSize: 18, fontWeight: 0)
         )
         let narrowInsets = ReaderPageWidgetInsets(left: 40, right: 40, bottom: 0)
-        let twoRowWidth = ReaderViewportLayout.resolvedFooterWidth(containerWidth: 260, widgetInsets: narrowInsets)
-        let twoRowHeight = ReaderViewportLayout.resolvedFooterHeight(for: largeFooterVisibility, availableWidth: twoRowWidth)
-        XCTAssertGreaterThan(twoRowHeight, notchedHeight)
-        let twoRowPadding = ReaderReturnToSpeechCapsule.bottomPadding(
+        let largeFontWidth = ReaderViewportLayout.resolvedFooterWidth(containerWidth: 260, widgetInsets: narrowInsets)
+        let largeFontHeight = ReaderViewportLayout.resolvedFooterHeight(for: largeFooterVisibility, availableWidth: largeFontWidth)
+        XCTAssertGreaterThan(largeFontHeight, notchedHeight)
+        let largeFontPadding = ReaderReturnToSpeechCapsule.bottomPadding(
             containerWidth: 260,
             safeAreaBottom: 34,
             widgetInsets: narrowInsets,
             visibility: largeFooterVisibility
         )
-        XCTAssertGreaterThan(twoRowPadding, baselinePadding)
+        XCTAssertGreaterThan(largeFontPadding, baselinePadding)
 
         // 4. Hidden footer falls back to standard footerHeight and stays >= 2.
         let hiddenFooter = ReaderPageInfoVisibility(

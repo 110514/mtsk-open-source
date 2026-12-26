@@ -60,14 +60,16 @@ enum ReaderPageBarLayoutSolver {
         chapterProgressText: String,
         bookProgressText: String,
         bookPageText: String?,
-        snapshot: ReaderPageInfoSnapshot
+        snapshot: ReaderPageInfoSnapshot,
+        suppressesChapterTitleForHeading: Bool = false
     ) -> (leading: [ReaderPageBarResolvedModule], trailing: [ReaderPageBarResolvedModule]) {
         let visible = ReaderPageInfoModuleResolver.visibleKinds(
             leading: leading,
             trailing: trailing,
             isChapterFirstPage: isChapterFirstPage,
             hasBatteryLevel: snapshot.batteryLevel != nil,
-            hasBookPage: bookPageText != nil
+            hasBookPage: bookPageText != nil,
+            suppressesChapterTitleForHeading: suppressesChapterTitleForHeading
         )
         func build(_ kinds: [ReaderPageInfoModuleKind]) -> [ReaderPageBarResolvedModule] {
             var result: [ReaderPageBarResolvedModule] = []
@@ -295,6 +297,70 @@ enum ReaderPageBarLayoutSolver {
     }
 }
 
+/// 页眉 / 页脚栏的真实占位高度。
+///
+/// 与 `ReaderPageBarLayoutSolver` 共用同一套排版结果：按槽位里实际存在的模块与样式求出
+/// 绘制所需行高，再按与 `ReaderPageFooterStyle.singleLineHeight` 相同的口径加上下内边距
+/// （行高 + 4pt，最低 18pt）。栏内没有任何可显示模块时返回 0（不占位）。
+enum ReaderPageBarMetrics {
+    static let verticalPadding: CGFloat = 4
+    static let minimumHeight: CGFloat = 18
+
+    /// 保守样本文案：取较长文本，保证预留高度不小于真实内容。
+    static func sampleText(for kind: ReaderPageInfoModuleKind) -> String {
+        switch kind {
+        case .bookTitle: return "红笺旧事"
+        case .chapterTitle: return "第七章 山雨欲来"
+        case .time: return "23:59"
+        case .batteryIcon: return ""
+        case .batteryLevel: return "100%"
+        case .chapterPage: return "9999/9999"
+        case .chapterProgress: return "99.9%"
+        case .bookPage: return "9999/9999"
+        case .bookProgress: return "99.9%"
+        }
+    }
+
+    /// 一栏在所有页面状态（章首页 / 非章首页）下所需的最大真实高度。
+    static func height(
+        leading: [ReaderPageInfoModuleKind],
+        trailing: [ReaderPageInfoModuleKind],
+        availableWidth: CGFloat,
+        fontSize: CGFloat,
+        fontWeight: Double
+    ) -> CGFloat {
+        guard !leading.isEmpty || !trailing.isEmpty else { return 0 }
+        let snapshot = ReaderPageInfoSnapshot(clockText: sampleText(for: .time), batteryLevel: 1)
+        var rowHeights: [CGFloat] = []
+        for isChapterFirstPage in [true, false] {
+            let resolved = ReaderPageBarLayoutSolver.resolve(
+                leading: leading,
+                trailing: trailing,
+                isChapterFirstPage: isChapterFirstPage,
+                bookTitle: sampleText(for: .bookTitle),
+                chapterTitle: sampleText(for: .chapterTitle),
+                chapterPageText: sampleText(for: .chapterPage),
+                chapterProgressText: sampleText(for: .chapterProgress),
+                bookProgressText: sampleText(for: .bookProgress),
+                bookPageText: sampleText(for: .bookPage),
+                snapshot: snapshot
+            )
+            guard !resolved.leading.isEmpty || !resolved.trailing.isEmpty else { continue }
+            let result = ReaderPageBarLayoutSolver.layout(
+                leading: resolved.leading,
+                trailing: resolved.trailing,
+                availableWidth: availableWidth,
+                styleFontSize: fontSize,
+                styleFontWeight: fontWeight
+            )
+            guard !result.isEmpty else { continue }
+            rowHeights.append(result.rowHeight)
+        }
+        guard let maxRowHeight = rowHeights.max() else { return 0 }
+        return max(minimumHeight, maxRowHeight + verticalPadding)
+    }
+}
+
 /// UIKit 侧通用模块栏视图：按求解器结果绘制文字 / 分隔点 / 电池图标。
 /// 页眉与页脚各持有一个实例（挂在 `MTSKReadPageViewController` 上）。
 final class ReaderPageBarUIKitView: UIView {
@@ -326,7 +392,8 @@ final class ReaderPageBarUIKitView: UIView {
         var signature: [String] = [
             textColor.description,
             String(format: "%.2f", result.font.pointSize),
-            String(format: "%.2f", result.rowHeight)
+            String(format: "%.2f", result.rowHeight),
+            String(format: "%.2f", bounds.height)
         ]
         for (index, placed) in (result.leading + result.trailing).enumerated() {
             let batteryText = placed.kind == .batteryIcon
@@ -342,14 +409,17 @@ final class ReaderPageBarUIKitView: UIView {
         renderedSignature = signature
         subviews.forEach { $0.removeFromSuperview() }
 
+        // 栏视图高度按真实栏高预留（含上下内边距）；内容按行高在栏内垂直居中。
+        let verticalInset = max(0, (bounds.height - result.rowHeight) / 2)
         for placed in result.leading + result.trailing {
+            let frame = placed.frame.offsetBy(dx: 0, dy: verticalInset)
             if placed.kind == .batteryIcon {
                 guard let level = batteryLevel else { continue }
                 let indicator = MTSKBatteryIndicatorView()
                 indicator.level = max(0, min(1, level))
                 indicator.tint = textColor
-                indicator.targetSize = placed.frame.size
-                indicator.frame = placed.frame
+                indicator.targetSize = frame.size
+                indicator.frame = frame
                 addSubview(indicator)
             } else if let text = placed.text {
                 let label = UILabel()
@@ -357,7 +427,7 @@ final class ReaderPageBarUIKitView: UIView {
                 label.textColor = placed.kind == nil ? textColor.withAlphaComponent(0.55) : textColor
                 label.text = text
                 label.lineBreakMode = .byTruncatingTail
-                label.frame = placed.frame
+                label.frame = frame
                 if accessibilityTitleIdentifier, placed.kind == .chapterTitle {
                     label.accessibilityIdentifier = "reader.page.title"
                 }

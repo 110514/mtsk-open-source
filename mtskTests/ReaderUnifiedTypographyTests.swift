@@ -1204,8 +1204,9 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
     func testAdaptiveFooterLayoutMetricsAndViewportProtection() {
         let safeArea = UIEdgeInsets(top: 47, left: 0, bottom: 34, right: 0)
         let widgets = ReaderPageWidgetInsets(left: 20, right: 20, bottom: 13, titleLeft: 20, titleTop: 20)
+        let sampleSnapshot = ReaderPageInfoSnapshot(clockText: "09:41", batteryLevel: 0.88)
 
-        // 1. All footer toggles OFF -> lineCount == 0, totalHeight == 0, protectedInsets releases footer space
+        // 1. 页脚槽位全空 -> 不占位，protectedInsets 释放页脚空间
         let allOffVisibility = ReaderPageInfoVisibility(
             showChapterTitle: true,
             showChapterProgress: false,
@@ -1214,9 +1215,7 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
             showBattery: false,
             showBatteryLevel: false
         )
-        let allOffMetrics = ReaderPageFooterLayoutMetrics.conservativeSample(for: allOffVisibility, availableWidth: 320)
-        XCTAssertEqual(allOffMetrics.lineCount, 0)
-        XCTAssertEqual(allOffMetrics.totalHeight, 0)
+        XCTAssertEqual(ReaderViewportLayout.resolvedFooterHeight(for: allOffVisibility, availableWidth: 320), 0)
         let allOffProtected = ReaderViewportLayout.protectedInsets(
             safeAreaInsets: safeArea,
             widgetInsets: widgets,
@@ -1226,64 +1225,76 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
         )
         XCTAssertEqual(allOffProtected.bottom, safeArea.bottom + 8, accuracy: 0.01)
 
-        // 2. Left-only, right-only, all-on, and unknown battery
-        let leftOnly = ReaderPageFooterLayoutMetrics.solve(
-            availableWidth: 320,
-            timeText: "09:41",
-            showsBattery: false,
-            batteryLevelText: nil,
-            progressText: nil,
-            style: ReaderPageFooterStyle()
+        // 2. 左/右单侧、电量未知：显示内容由同一栏求解器决定，预留高度与真实栏高一致
+        var leftOnly = allOffVisibility
+        leftOnly.pageInfoBars.footerLeading = [.time]
+        XCTAssertEqual(
+            ReaderViewportLayout.resolvedFooterHeight(for: leftOnly, availableWidth: 320),
+            leftOnly.footerStyle.singleLineHeight,
+            accuracy: 0.01
         )
-        XCTAssertEqual(leftOnly.lineCount, 1)
-        XCTAssertTrue(leftOnly.hasLeading)
-        XCTAssertFalse(leftOnly.hasTrailing)
+        let leftResolved = ReaderPageBarLayoutSolver.resolve(
+            leading: [.time], trailing: [], isChapterFirstPage: false,
+            bookTitle: "", chapterTitle: "",
+            chapterPageText: "", chapterProgressText: "", bookProgressText: "",
+            bookPageText: nil, snapshot: sampleSnapshot
+        )
+        XCTAssertEqual(leftResolved.leading.map(\.kind), [.time])
+        XCTAssertTrue(leftResolved.trailing.isEmpty)
 
-        let rightOnly = ReaderPageFooterLayoutMetrics.solve(
-            availableWidth: 320,
-            timeText: nil,
-            showsBattery: false,
-            batteryLevelText: nil,
-            progressText: "6/32 · 45.2%",
-            style: ReaderPageFooterStyle()
+        var rightOnly = allOffVisibility
+        rightOnly.pageInfoBars.footerTrailing = [.chapterPage, .bookProgress]
+        let rightResolved = ReaderPageBarLayoutSolver.resolve(
+            leading: [], trailing: [.chapterPage, .bookProgress], isChapterFirstPage: false,
+            bookTitle: "", chapterTitle: "",
+            chapterPageText: "6/32", chapterProgressText: "", bookProgressText: "45.2%",
+            bookPageText: nil, snapshot: sampleSnapshot
         )
-        XCTAssertEqual(rightOnly.lineCount, 1)
-        XCTAssertFalse(rightOnly.hasLeading)
-        XCTAssertTrue(rightOnly.hasTrailing)
+        XCTAssertTrue(rightResolved.leading.isEmpty)
+        XCTAssertEqual(rightResolved.trailing.map(\.kind), [.chapterPage, nil, .bookProgress])
 
-        let batteryOnlyVisibility = ReaderPageInfoVisibility(
-            showChapterTitle: false,
-            showChapterProgress: false,
-            showBookProgress: false,
-            showTime: false,
-            showBattery: true,
-            showBatteryLevel: true
-        )
-        let unknownBatteryMetrics = ReaderPageFooterLayoutMetrics.conservativeSample(
-            for: batteryOnlyVisibility,
-            availableWidth: 320,
+        // 电量未知时电池图标与电量模块不参与排版
+        let unknownBatteryResolved = ReaderPageBarLayoutSolver.resolve(
+            leading: [.batteryIcon, .batteryLevel], trailing: [], isChapterFirstPage: false,
+            bookTitle: "", chapterTitle: "",
+            chapterPageText: "", chapterProgressText: "", bookProgressText: "",
+            bookPageText: nil,
             snapshot: ReaderPageInfoSnapshot(clockText: "09:41", batteryLevel: nil)
         )
-        XCTAssertEqual(unknownBatteryMetrics.lineCount, 0)
-        XCTAssertEqual(unknownBatteryMetrics.totalHeight, 0)
-        XCTAssertEqual(unknownBatteryMetrics.batterySize, .zero)
-        XCTAssertEqual(unknownBatteryMetrics.batteryLevelWidth, 0)
+        XCTAssertTrue(unknownBatteryResolved.leading.isEmpty)
 
-        // 3. Default 11pt -> singleLineHeight == 18
+        // 3. 默认 11pt -> 单行真实高度 18pt；全开单行与栏求解器行高一致
         let defaultStyle = ReaderPageFooterStyle()
         XCTAssertEqual(defaultStyle.singleLineHeight, 18)
-        let defaultAllOn = ReaderPageFooterLayoutMetrics.solve(
-            availableWidth: 350,
-            timeText: "09:41",
-            showsBattery: true,
-            batteryLevelText: "88%",
-            progressText: "12/48 · 64.5%",
-            style: defaultStyle
+        let defaultAllOn = ReaderPageInfoVisibility()
+        XCTAssertEqual(
+            ReaderViewportLayout.resolvedFooterHeight(for: defaultAllOn, availableWidth: 350),
+            18,
+            accuracy: 0.01
         )
-        XCTAssertEqual(defaultAllOn.lineCount, 1)
-        XCTAssertEqual(defaultAllOn.totalHeight, 18)
+        let defaultResolved = ReaderPageBarLayoutSolver.resolve(
+            leading: defaultAllOn.pageInfoBars.footerLeading,
+            trailing: defaultAllOn.pageInfoBars.footerTrailing,
+            isChapterFirstPage: false,
+            bookTitle: "", chapterTitle: "",
+            chapterPageText: "12/48", chapterProgressText: "64.5%", bookProgressText: "64.5%",
+            bookPageText: nil, snapshot: sampleSnapshot
+        )
+        let defaultLayout = ReaderPageBarLayoutSolver.layout(
+            leading: defaultResolved.leading,
+            trailing: defaultResolved.trailing,
+            availableWidth: 350,
+            styleFontSize: CGFloat(defaultStyle.fontSize),
+            styleFontWeight: defaultStyle.fontWeight
+        )
+        XCTAssertTrue(defaultLayout.hidden.isEmpty)
+        XCTAssertEqual(
+            ReaderViewportLayout.resolvedFooterHeight(for: defaultAllOn, availableWidth: 350),
+            defaultLayout.rowHeight + ReaderPageBarMetrics.verticalPadding,
+            accuracy: 0.01
+        )
 
-        // 4. Large 24pt font + all items ON + narrow width (220pt / 280pt) -> 2 rows, no overlap/overflow, body clear of footer
+        // 4. 24pt 大字号 + 全开 + 窄屏：栏求解器缩小字号并隐藏溢出项，预留高度 = 实绘行高 + 上下内边距，正文不与页脚相交
         let largeStyle = ReaderPageFooterStyle(fontSize: 24, fontWeight: 2)
         let allOnLargeVisibility = ReaderPageInfoVisibility(
             showChapterTitle: true,
@@ -1296,18 +1307,34 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
         )
 
         for narrowWidth: CGFloat in [220, 280] {
-            let solved = ReaderPageFooterLayoutMetrics.solve(
-                availableWidth: narrowWidth,
-                timeText: "23:59",
-                showsBattery: true,
-                batteryLevelText: "100%",
-                progressText: "99/99 · 99.9%",
-                style: largeStyle
+            let reservedHeight = ReaderViewportLayout.resolvedFooterHeight(
+                for: allOnLargeVisibility,
+                availableWidth: narrowWidth
             )
-            XCTAssertEqual(solved.lineCount, 2, "Expected 2 rows for 24pt all-on footer at width \(narrowWidth)")
-            XCTAssertGreaterThan(solved.totalHeight, largeStyle.singleLineHeight)
-            XCTAssertLessThanOrEqual(solved.leadingWidth, narrowWidth + 1)
-            XCTAssertLessThanOrEqual(solved.trailingWidth, narrowWidth + 1)
+            let resolved = ReaderPageBarLayoutSolver.resolve(
+                leading: allOnLargeVisibility.pageInfoBars.footerLeading,
+                trailing: allOnLargeVisibility.pageInfoBars.footerTrailing,
+                isChapterFirstPage: false,
+                bookTitle: "", chapterTitle: "",
+                chapterPageText: "9999/9999", chapterProgressText: "99.9%", bookProgressText: "99.9%",
+                bookPageText: nil,
+                snapshot: ReaderPageInfoSnapshot(clockText: "23:59", batteryLevel: 1)
+            )
+            let result = ReaderPageBarLayoutSolver.layout(
+                leading: resolved.leading,
+                trailing: resolved.trailing,
+                availableWidth: narrowWidth,
+                styleFontSize: CGFloat(largeStyle.fontSize),
+                styleFontWeight: largeStyle.fontWeight
+            )
+            XCTAssertFalse(result.isEmpty)
+            XCTAssertFalse(result.hidden.isEmpty, "24pt all-on footer should hide overflowing items at width \(narrowWidth)")
+            XCTAssertEqual(reservedHeight, result.rowHeight + ReaderPageBarMetrics.verticalPadding, accuracy: 0.01)
+            for placed in result.leading + result.trailing {
+                XCTAssertGreaterThanOrEqual(placed.frame.minX, -0.5)
+                XCTAssertLessThanOrEqual(placed.frame.maxX, narrowWidth + 0.5)
+                XCTAssertLessThanOrEqual(placed.frame.maxY, result.rowHeight + 0.5)
+            }
 
             let viewportBounds = CGRect(x: 0, y: 0, width: narrowWidth + 40, height: 660)
             let viewport = ReaderViewportLayout(
@@ -1322,7 +1349,7 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
                 fontSize: 20,
                 isScroll: false
             )
-            XCTAssertEqual(viewport.footer.height, solved.totalHeight, accuracy: 0.5)
+            XCTAssertEqual(viewport.footer.height, reservedHeight, accuracy: 0.01)
             XCTAssertLessThanOrEqual(viewport.body.maxY, viewport.footer.minY)
             XCTAssertFalse(viewport.body.intersects(viewport.footer))
         }
@@ -1716,21 +1743,32 @@ final class ReaderUnifiedTypographyTests: XCTestCase {
             XCTAssertGreaterThan(viewport.title.width, 0, "Title width must remain positive for \(testCase.label)")
             XCTAssertGreaterThan(viewport.footer.height, 0, "Footer height must remain positive for \(testCase.label)")
 
-            let solved = ReaderPageFooterLayoutMetrics.solve(
+            let footerResolved = ReaderPageBarLayoutSolver.resolve(
+                leading: allOnVisibility.pageInfoBars.footerLeading,
+                trailing: allOnVisibility.pageInfoBars.footerTrailing,
+                isChapterFirstPage: false,
+                bookTitle: "", chapterTitle: "",
+                chapterPageText: "9999/9999", chapterProgressText: "99.9%", bookProgressText: "99.9%",
+                bookPageText: "9999/9999",
+                snapshot: ReaderPageInfoSnapshot(clockText: "12:59 PM", batteryLevel: 1)
+            )
+            let footerResult = ReaderPageBarLayoutSolver.layout(
+                leading: footerResolved.leading,
+                trailing: footerResolved.trailing,
                 availableWidth: viewport.footer.width,
-                timeText: "12:59 PM",
-                showsBattery: true,
-                batteryLevelText: "100%",
-                progressText: "9999/9999 · 99.9%",
-                style: largeFooterStyle,
-                maximumHeight: viewport.footer.height
+                styleFontSize: CGFloat(largeFooterStyle.fontSize),
+                styleFontWeight: largeFooterStyle.fontWeight
             )
-            XCTAssertGreaterThan(solved.lineCount, 0, "Footer should lay out at least 1 row for \(testCase.label)")
+            XCTAssertFalse(footerResult.isEmpty, "Footer should lay out at least 1 row for \(testCase.label)")
             XCTAssertLessThanOrEqual(
-                solved.totalHeight,
+                footerResult.rowHeight + ReaderPageBarMetrics.verticalPadding,
                 viewport.footer.height + 0.01,
-                "Solved footer height must fit within reserved viewport.footer.height for \(testCase.label)"
+                "Real footer bar height must fit within reserved viewport.footer.height for \(testCase.label)"
             )
+            for placed in footerResult.leading + footerResult.trailing {
+                XCTAssertGreaterThanOrEqual(placed.frame.minX, -0.5, testCase.label)
+                XCTAssertLessThanOrEqual(placed.frame.maxX, viewport.footer.width + 0.5, testCase.label)
+            }
             XCTAssertFalse(
                 viewport.body.intersects(viewport.footer),
                 "Body must never intersect footer for \(testCase.label)"

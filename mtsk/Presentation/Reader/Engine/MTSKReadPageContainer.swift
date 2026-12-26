@@ -177,6 +177,28 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
     }
 
+    /// 全书页码估算所需的章节页数：当前章 + 已预排版的相邻章（章序号 -> 页数）。
+    /// 只刷新页内栏，不触发正文重排。
+    private var knownBookPageChapterCounts: [Int: Int] {
+        var counts: [Int: Int] = [:]
+        if !currentChapterPageModels.isEmpty {
+            counts[currentChapterIndex] = currentChapterPageModels.count
+        }
+        for (index, pages) in adjacentChapterPageModels where index != currentChapterIndex && !pages.isEmpty {
+            counts[index] = pages.count
+        }
+        return counts
+    }
+
+    private func publishBookPageChapterCounts() {
+        let counts = knownBookPageChapterCounts
+        forEachKnownPageVC { vc in
+            if vc.bookPageChapterPageCounts != counts {
+                vc.bookPageChapterPageCounts = counts
+            }
+        }
+    }
+
     /// 时钟与电量。由 SwiftUI 表层下发，容器只负责分发给页。
     public var pageInfoSnapshot = ReaderPageInfoSnapshot(clockText: "", batteryLevel: nil) {
         didSet {
@@ -768,6 +790,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func updateAdjacentPageSnapshot(_ pagesByChapter: [Int: [MTSKPageViewModel]]) {
         let previous = adjacentChapterPageModels
         self.adjacentChapterPageModels = pagesByChapter
+        publishBookPageChapterCounts()
         let boundaryChanged = [-1, 1].contains { direction in
             let index = currentChapterIndex + direction
             let atBoundary = direction < 0 ? currentPageIndex == 0
@@ -824,6 +847,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         let targetIndex = max(0, min(initialPageIndex, max(0, models.count - 1)))
         self.currentPageIndex = targetIndex
         self.adjacentChapterPageModels = self.adjacentChapterPageModels.filter { abs($0.key - chapterIndex) <= 1 }
+        publishBookPageChapterCounts()
 
         // 适时回收未挂载的过量缓存实例，保持内存轻量
         if idlePageVCPool.count > 6 {
@@ -1514,6 +1538,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         vc.pageInfoSnapshot = pageInfoSnapshot
         vc.totalChapterCount = totalChapterCount
         vc.bookTitle = bookTitle
+        vc.bookPageChapterPageCounts = knownBookPageChapterCounts
         vc.isDoubleColumn = model.isDoubleColumnSpread
         vc.pageModel = model
         #if DEBUG
@@ -1571,6 +1596,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             }
             currentChapterIndex = newChapterIndex
             currentPageIndex = pageIndex
+            publishBookPageChapterCounts()
         } else {
             currentPageIndex = pageIndex
         }

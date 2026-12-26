@@ -3,7 +3,7 @@
 //  mtsk
 //
 //  Ported from 香色闺阁 (TextRPageContainerPage).
-//  Individual page view controller with CoreText canvas, header/footer widgets,
+//  Individual page view controller with CoreText canvas, modular header/footer bars,
 //  and selection magnifier/cursors.
 //
 
@@ -77,16 +77,6 @@ public struct MTSKPageViewModel: Equatable {
         }
         return block.textHeight > 0
     }
-
-    /// 章节第一页实际显示章首大标题时隐藏页眉章节标题，避免重复；第二页起或无有效大标题时遵循原设置。
-    func shouldShowHeaderChapterTitle(
-        visibility: ReaderPageInfoVisibility,
-        maxHeadingHeight: CGFloat? = nil
-    ) -> Bool {
-        visibility.showChapterTitle
-            && !chapterTitle.isEmpty
-            && !displaysChapterHeading(maxHeadingHeight: maxHeadingHeight)
-    }
 }
 
 public protocol MTSKReadPageViewControllerDelegate: AnyObject {
@@ -107,7 +97,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     public weak var delegate: MTSKReadPageViewControllerDelegate?
     var onInlineAction: ((String, String, String, String) -> Void)?
     var inlineMediaViewFactory: ReaderInlineMediaViewFactory?
-    private let titleMediaButton = ReaderInlineMediaButton()
 
     public var pageModel: MTSKPageViewModel? {
         didSet {
@@ -151,7 +140,7 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         }
     }
 
-    /// 页内信息可见性。六个开关的唯一真相来源，与 SwiftUI 外层状态栏共用同一份配置。
+    /// 页内信息可见性（四槽位模块配置 `pageInfoBars` 是唯一状态来源），与 SwiftUI 外层状态栏共用同一份配置。
     public var pageInfoVisibility = ReaderPageInfoVisibility() {
         didSet {
             guard oldValue != pageInfoVisibility else { return }
@@ -173,6 +162,15 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     public var totalChapterCount: Int = 1 {
         didSet {
             guard oldValue != totalChapterCount else { return }
+            applyChromeContent()
+        }
+    }
+
+    /// 全书页码估算：已知章节的真实页数（章序号 -> 页数），由容器随当前章与相邻章分页结果下发。
+    /// 未列出的章节按已知章节平均页数估算，因此只刷新页内栏，不重新排版正文。
+    public var bookPageChapterPageCounts: [Int: Int] = [:] {
+        didSet {
+            guard oldValue != bookPageChapterPageCounts else { return }
             applyChromeContent()
         }
     }
@@ -203,7 +201,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
     // 视图组件
     private let backgroundImageView = UIImageView()
-    public let titleLabel = UILabel()
     /// 章首页正文顶部的大号标题（只在第一页出现）。
     private let chapterHeadingLabel = UILabel()
     public let textViewL = MTSKTextReadTV()
@@ -217,13 +214,8 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         }
     }
 
-    // 底部状态栏挂件
-    public let footerWidget = UIView()
-    public let timeLabel = UILabel()
-    public let progressLabel = UILabel()
-    public let batteryLabel = UILabel()
-    let batteryIndicator = MTSKBatteryIndicatorView()
-    /// 模块化页眉 / 页脚栏：按 `ReaderPageBarLayoutSolver` 排布左右槽位模块。
+    /// 模块化页眉 / 页脚栏：按 `ReaderPageBarLayoutSolver` 排布左右槽位模块，
+    /// 是分页模式下页内信息的唯一渲染控件。
     let headerBarView = ReaderPageBarUIKitView()
     let footerBarView = ReaderPageBarUIKitView()
 
@@ -276,20 +268,11 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         textViewL.speakingColor = speakingColor
         textViewR.speakingColor = speakingColor
 
-        // 顶部章节标题
-        titleLabel.font = pageInfoVisibility.headerStyle.font
-        titleLabel.accessibilityIdentifier = "reader.page.title"
-        view.addSubview(titleLabel)
-
+        // 章首大标题
         chapterHeadingLabel.numberOfLines = 0
         chapterHeadingLabel.accessibilityIdentifier = "reader.page.heading"
         chapterHeadingLabel.isHidden = true
         view.addSubview(chapterHeadingLabel)
-        view.addSubview(titleMediaButton)
-        titleMediaButton.onAction = { [weak self] action in
-            guard let self, let model = self.pageModel else { return }
-            self.onInlineAction?(action, model.sourceID, model.chapterURL, model.chapterTitle)
-        }
 
         // 正文画布
         textViewL.accessibilityIdentifier = "reader.canvas.left"
@@ -309,33 +292,7 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         view.addSubview(spineGutterView)
         updateSpineGutterAppearance()
 
-        // 底部挂件
-        footerWidget.backgroundColor = .clear
-        view.addSubview(footerWidget)
-
-        let footerFont = pageInfoVisibility.footerStyle.font
-        timeLabel.font = footerFont
-        timeLabel.lineBreakMode = .byTruncatingTail
-        footerWidget.addSubview(timeLabel)
-
-        progressLabel.font = footerFont
-        progressLabel.lineBreakMode = .byTruncatingTail
-        progressLabel.textAlignment = .right
-        // 分页模式下 SwiftUI 外层状态栏整体关闭，页内信息只此一份；UI 测试
-        // 依赖这个标识读取进度，所以由阅读内核的页脚继续提供。
-        progressLabel.accessibilityIdentifier = "reader.progress"
-        footerWidget.addSubview(progressLabel)
-
-        batteryLabel.font = footerFont
-        batteryLabel.lineBreakMode = .byTruncatingTail
-        footerWidget.addSubview(batteryLabel)
-
-        batteryIndicator.targetSize = pageInfoVisibility.footerStyle.batterySize
-        footerWidget.addSubview(batteryIndicator)
-
-        // 旧版固定页眉/页脚控件由模块化栏取代：实例保留以兼容旧引用，不再显示。
-        titleLabel.isHidden = true
-        footerWidget.isHidden = true
+        // 页眉 / 页脚模块化栏（UI 测试依赖栏内文本的 reader.page.title / reader.progress 标识）
         view.addSubview(headerBarView)
         view.addSubview(footerBarView)
 
@@ -359,22 +316,11 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
     private func applyThemeTextColor() {
         let color = themeSubTextColor ?? themeTextColor.withAlphaComponent(0.6)
-        titleLabel.textColor = color
         chapterHeadingLabel.textColor = themeTextColor
-        titleMediaButton.commentColor = color
         textViewL.inlineMediaColor = color
         textViewR.inlineMediaColor = color
-        timeLabel.textColor = color
-        progressLabel.textColor = color
-        batteryLabel.textColor = color
-        batteryIndicator.tint = color
         configureBars()
     }
-
-
-    /// 顶部标题与底部页脚的默认基准行高（实际布局以 `ReaderPageFooterLayoutMetrics` 为准）。
-    static let titleHeight = ReaderPageLayout.titleHeight
-    static let footerHeight: CGFloat = ReaderViewportLayout.footerHeight
 
     static let longPressSelectionDefaultsKey = "tr_useLongPress"
 
@@ -443,9 +389,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         let maxHeadingHeight = max(columnSize.height, 0)
 
         // 模块化页眉 / 页脚：位置沿用 viewportLayout 的 title / footer 矩形
-        titleLabel.isHidden = true
-        footerWidget.isHidden = true
-        titleMediaButton.isHidden = true
         headerBarView.frame = layout.title
         footerBarView.frame = layout.footer
         configureBars()
@@ -516,17 +459,13 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
     private func applyPageModel() {
         guard let model = pageModel else {
-            titleLabel.text = nil
-            titleLabel.isHidden = true
             chapterHeadingLabel.attributedText = nil
             chapterHeadingLabel.isHidden = true
-            titleMediaButton.media = nil
             textViewL.onInlineAction = nil
             textViewR.onInlineAction = nil
             textViewL.inlineMediaViewFactory = nil
             textViewR.inlineMediaViewFactory = nil
             stopInlineMedia()
-            progressLabel.text = nil
             textViewL.attributedString = nil
             textViewR.attributedString = nil
             applyChromeContent()
@@ -541,7 +480,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         }
         textViewL.inlineMediaViewFactory = mediaFactory
         textViewR.inlineMediaViewFactory = mediaFactory
-        titleMediaButton.media = ReaderInlineMedia.titleAttachment(model.titleMediaSource)
         textViewL.attributedString = model.attributedString
         if isDoubleColumn, let rightText = model.secondaryAttributedString {
             textViewR.attributedString = rightText
@@ -564,8 +502,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     /// 不做任何兜底回退。分页模式下 SwiftUI 外层状态栏已整体关闭，因此不会有
     /// 第二套 UI 与这里重复。
     private func applyChromeContent() {
-        titleLabel.isHidden = true
-        footerWidget.isHidden = true
         configureBars()
         viewIfLoaded?.setNeedsLayout()
     }
@@ -601,6 +537,17 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
             chapterCount: totalChapterCount
         )
         let isFirstPage = model.pageIndex == 0
+        var knownChapterPageCounts = bookPageChapterPageCounts
+        if (knownChapterPageCounts[model.chapterIndex] ?? 0) <= 0 {
+            // 容器尚未下发（例如单页独立使用）时，至少用当前页所属章节的真实页数兜底。
+            knownChapterPageCounts[model.chapterIndex] = model.totalPages
+        }
+        let bookPageText = ReaderBookPageNumber.text(
+            chapterIndex: model.chapterIndex,
+            pageIndex: model.pageIndex,
+            knownChapterPageCounts: knownChapterPageCounts,
+            totalChapterCount: totalChapterCount
+        )
         let maxHeadingHeight: CGFloat = viewportLayout.map { max($0.columnSize.height, 0) } ?? .greatestFiniteMagnitude
         let headingShown = model.displaysChapterHeading(maxHeadingHeight: maxHeadingHeight)
 
@@ -608,7 +555,8 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
             leading: [ReaderPageInfoModuleKind],
             trailing: [ReaderPageInfoModuleKind]
         ) -> (leading: [ReaderPageBarResolvedModule], trailing: [ReaderPageBarResolvedModule]) {
-            let raw = ReaderPageBarLayoutSolver.resolve(
+            // 章首页实际显示章首大标题时，整栏没有书名模块才隐藏章节标题（规则统一收敛在 Resolver）。
+            ReaderPageBarLayoutSolver.resolve(
                 leading: leading,
                 trailing: trailing,
                 isChapterFirstPage: isFirstPage,
@@ -617,18 +565,10 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
                 chapterPageText: chapterPageText,
                 chapterProgressText: chapterProgressText,
                 bookProgressText: bookProgressText,
-                bookPageText: nil,
-                snapshot: pageInfoSnapshot
+                bookPageText: bookPageText,
+                snapshot: pageInfoSnapshot,
+                suppressesChapterTitleForHeading: headingShown
             )
-            // 既有规则兼容：栏内没有「书名」模块时，章首页有效大标题可见则隐藏章节标题，避免重复
-            let hasBookTitle = (leading + trailing).contains(.bookTitle)
-            if isFirstPage, headingShown, !hasBookTitle {
-                return (
-                    raw.leading.filter { $0.kind != .chapterTitle },
-                    raw.trailing.filter { $0.kind != .chapterTitle }
-                )
-            }
-            return raw
         }
 
         let headerWidth = max(0, headerBarView.bounds.width > 0 ? headerBarView.bounds.width : (viewportLayout?.title.width ?? view.bounds.width))
@@ -666,146 +606,6 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
             accessibilityProgressIdentifier: true
         )
         footerBarView.isHidden = footerResult.isEmpty
-    }
-
-    private func applyHeaderTitleVisibility(maxHeadingHeight: CGFloat? = nil) {
-        let resolvedMaxHeading = maxHeadingHeight ?? viewportLayout.map { max($0.columnSize.height, 0) }
-        if let model = pageModel,
-           model.shouldShowHeaderChapterTitle(
-               visibility: pageInfoVisibility,
-               maxHeadingHeight: resolvedMaxHeading
-           ) {
-            titleLabel.text = model.chapterTitle
-            titleLabel.isHidden = false
-        } else {
-            titleLabel.text = nil
-            titleLabel.isHidden = true
-        }
-        titleMediaButton.isHidden = titleLabel.isHidden || titleMediaButton.media == nil
-    }
-
-    /// 按 `ReaderPageFooterLayoutMetrics` 自适应排布页脚（支持单行压缩、缩小字号及双行折行）。
-    /// 保证左右内容互不重叠、不裁切、不超出 `footerWidget.bounds`。
-    private func layoutFooterItems() {
-        let availableWidth = max(0, footerWidget.bounds.width)
-        let availableHeight = max(0, footerWidget.bounds.height)
-        guard !footerWidget.isHidden, availableWidth > 0, availableHeight > 0 else { return }
-
-        let metrics = ReaderPageFooterLayoutMetrics.solve(
-            availableWidth: availableWidth,
-            timeText: timeLabel.isHidden ? nil : timeLabel.text,
-            showsBattery: !batteryIndicator.isHidden,
-            batteryLevelText: batteryLabel.isHidden ? nil : batteryLabel.text,
-            progressText: progressLabel.isHidden ? nil : progressLabel.text,
-            style: pageInfoVisibility.footerStyle,
-            maximumHeight: availableHeight
-        )
-        guard metrics.lineCount > 0 else { return }
-
-        timeLabel.font = metrics.leadingFont
-        batteryLabel.font = metrics.leadingFont
-        progressLabel.font = metrics.trailingFont
-        batteryIndicator.targetSize = metrics.batterySize
-
-        let rowHeight = min(metrics.rowHeight, availableHeight)
-        let spacing = metrics.itemSpacing
-
-        if metrics.lineCount == 1 {
-            let rowY = max(0, (availableHeight - rowHeight) / 2)
-            let trailingReserved: CGFloat
-            if metrics.hasTrailing {
-                if metrics.hasLeading {
-                    let usable = max(0, availableWidth - metrics.minGroupGap)
-                    let desiredTotal = metrics.leadingWidth + metrics.progressWidth
-                    if desiredTotal > usable, desiredTotal > 0 {
-                        let trailingShare = min(metrics.progressWidth, max(usable * 0.45, usable - metrics.leadingWidth))
-                        trailingReserved = trailingShare + metrics.minGroupGap
-                    } else {
-                        trailingReserved = min(metrics.progressWidth, usable) + metrics.minGroupGap
-                    }
-                } else {
-                    trailingReserved = min(metrics.progressWidth, availableWidth)
-                }
-            } else {
-                trailingReserved = 0
-            }
-
-            let leadingLimit = max(0, availableWidth - trailingReserved)
-            var cursorX: CGFloat = 0
-            for item in [timeLabel, batteryIndicator, batteryLabel] as [UIView] where !item.isHidden {
-                if cursorX > 0 { cursorX += spacing }
-                let remaining = max(0, leadingLimit - cursorX)
-                if item === timeLabel {
-                    let width = min(metrics.timeWidth, remaining)
-                    timeLabel.frame = CGRect(x: cursorX, y: rowY, width: width, height: rowHeight)
-                } else if item === batteryIndicator {
-                    let width = min(metrics.batterySize.width, remaining)
-                    let height = min(metrics.batterySize.height, rowHeight)
-                    batteryIndicator.frame = CGRect(
-                        x: cursorX,
-                        y: rowY + (rowHeight - height) / 2,
-                        width: width,
-                        height: height
-                    )
-                } else if item === batteryLabel {
-                    let width = min(metrics.batteryLevelWidth, remaining)
-                    batteryLabel.frame = CGRect(x: cursorX, y: rowY, width: width, height: rowHeight)
-                }
-                cursorX = item.frame.maxX
-            }
-
-            if !progressLabel.isHidden {
-                let minTrailingX = cursorX > 0 ? (cursorX + metrics.minGroupGap) : 0
-                let maxProgressWidth = max(0, availableWidth - minTrailingX)
-                let width = min(metrics.progressWidth, maxProgressWidth)
-                progressLabel.frame = CGRect(
-                    x: max(minTrailingX, availableWidth - width),
-                    y: rowY,
-                    width: width,
-                    height: rowHeight
-                )
-            }
-        } else {
-            // 2-row layout: row 1 leading left-aligned, row 2 trailing right-aligned.
-            let totalContentHeight = min(metrics.totalHeight, availableHeight)
-            let startY = max(0, (availableHeight - totalContentHeight) / 2)
-            let clampedRowHeight = min(metrics.rowHeight, max(0, (availableHeight - metrics.rowSpacing) / 2))
-            let row1Y = startY
-            let row2Y = startY + clampedRowHeight + metrics.rowSpacing
-
-            var cursorX: CGFloat = 0
-            for item in [timeLabel, batteryIndicator, batteryLabel] as [UIView] where !item.isHidden {
-                if cursorX > 0 { cursorX += spacing }
-                let remaining = max(0, availableWidth - cursorX)
-                if item === timeLabel {
-                    let width = min(metrics.timeWidth, remaining)
-                    timeLabel.frame = CGRect(x: cursorX, y: row1Y, width: width, height: clampedRowHeight)
-                } else if item === batteryIndicator {
-                    let width = min(metrics.batterySize.width, remaining)
-                    let height = min(metrics.batterySize.height, clampedRowHeight)
-                    batteryIndicator.frame = CGRect(
-                        x: cursorX,
-                        y: row1Y + (clampedRowHeight - height) / 2,
-                        width: width,
-                        height: height
-                    )
-                } else if item === batteryLabel {
-                    let width = min(metrics.batteryLevelWidth, remaining)
-                    batteryLabel.frame = CGRect(x: cursorX, y: row1Y, width: width, height: clampedRowHeight)
-                }
-                cursorX = item.frame.maxX
-            }
-
-            if !progressLabel.isHidden {
-                let width = min(metrics.progressWidth, availableWidth)
-                progressLabel.frame = CGRect(
-                    x: max(0, availableWidth - width),
-                    y: row2Y,
-                    width: width,
-                    height: clampedRowHeight
-                )
-            }
-        }
     }
 
     // MARK: - 长按选词与放大镜 (Long Press & Loupe)
