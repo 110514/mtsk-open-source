@@ -188,6 +188,8 @@ struct ReaderAutoReadSessionTests {
 
         engine.autoReadNavigation = ReaderAutoReadNavigation(
             session: session,
+            chapterID: { "ch-\($0)" },
+            chapterIndex: { Int($0.dropFirst(3)) },
             nextChapter: { $0 == 0 ? 1 : nil },
             openChapter: { prev, next, retry in
                 calls.append((prev, next, retry))
@@ -214,13 +216,13 @@ struct ReaderAutoReadSessionTests {
         #expect(session.phase == .waitingForChapter(1))
 
         // 旧引擎或错误章节回调不得恢复播放。
-        session.didPresentChapter(1, in: staleEngine)
+        session.didPresentChapter(1, chapterID: "ch-1", in: staleEngine)
         #expect(session.phase == .waitingForChapter(1))
-        session.didPresentChapter(0, in: engine)
+        session.didPresentChapter(0, chapterID: "ch-0", in: engine)
         #expect(session.phase == .waitingForChapter(1))
 
         // 目标章在当前引擎呈现后恢复 running 并重新起播。
-        session.didPresentChapter(1, in: engine)
+        session.didPresentChapter(1, chapterID: "ch-1", in: engine)
         #expect(session.phase == .running)
         #expect(engine.startScrollPaces.count == 2)
 
@@ -240,6 +242,8 @@ struct ReaderAutoReadSessionTests {
 
         engine.autoReadNavigation = ReaderAutoReadNavigation(
             session: session,
+            chapterID: { "ch-\($0)" },
+            chapterIndex: { Int($0.dropFirst(3)) },
             nextChapter: { index in hasNextChapter ? index + 1 : nil },
             openChapter: { prev, next, retry in
                 calls.append((prev, next, retry))
@@ -262,7 +266,7 @@ struct ReaderAutoReadSessionTests {
         await Task.yield()
         #expect(calls.count == 2)
         #expect(calls[1].0 == 0 && calls[1].1 == 1 && calls[1].2 == true)
-        session.didPresentChapter(1, in: engine)
+        session.didPresentChapter(1, chapterID: "ch-1", in: engine)
         #expect(session.phase == .running)
 
         // 失败状态下手动切到其他章节应转为 paused。
@@ -270,7 +274,7 @@ struct ReaderAutoReadSessionTests {
         session.reachedBoundary(after: 1)
         await Task.yield()
         #expect(session.phase == .chapterFailed(1))
-        session.didPresentChapter(3, in: engine)
+        session.didPresentChapter(3, chapterID: "ch-3", in: engine)
         #expect(session.phase == .paused)
 
         // 没有下一章时进入 finished 且不再发起请求。
@@ -298,6 +302,8 @@ struct ReaderAutoReadSessionTests {
 
         engineA!.autoReadNavigation = ReaderAutoReadNavigation(
             session: session,
+            chapterID: { "ch-\($0)" },
+            chapterIndex: { Int($0.dropFirst(3)) },
             nextChapter: { $0 + 1 },
             openChapter: { _, _, _ in
                 await withCheckedContinuation { continuation = $0 }
@@ -330,7 +336,7 @@ struct ReaderAutoReadSessionTests {
 
         // 当前引擎在 didPresentChapter 时模式不匹配应暂停。
         engineB.autoReadMode = .paged
-        session.didPresentChapter(1, in: engineB)
+        session.didPresentChapter(1, chapterID: "ch-1", in: engineB)
         #expect(session.phase == .paused)
 
         // 当前引擎在 running 态 detach 会暂停。
@@ -387,5 +393,117 @@ struct ReaderAutoReadSessionTests {
         var overtaken = ReaderIdleTimerState()
         #expect(overtaken.apply(keepScreenOn: false, isAdvancing: false, currentSystemValue: false) == false)
         #expect(overtaken.restoreIfUnchanged(currentSystemValue: true) == nil)
+    }
+
+    // MARK: - 目录重编号与暂停后旧任务防护
+
+    @Test @MainActor func coldChapterRetryUsesCurrentCatalogOffset() async {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let session = ReaderAutoReadSession(defaults: defaults)
+        let engine = MockAutoReadEngine(mode: .scroll)
+        let bookURL = "https://example.com/book/123"
+        let classifier = ReaderCatalogCoordinator.NavigationClassifier(bookID: "src::" + bookURL)
+        func snapshot(_ names: [String]) -> ChapterCatalogSnapshot {
+            ChapterCatalogSnapshot(chapters: names.enumerated().map { index, name in
+                ChapterItem(sourceID: "src", title: "第\(index + 1)章",
+                            url: name.isEmpty ? "" : "https://example.com/ch/\(name)",
+                            detailUrl: bookURL, bookUrl: bookURL, index: index, isVolume: false, ruleVariables: [:])
+            })
+        }
+        var catalog = snapshot(["origin", "", "", "", "target"])
+        let targetID = catalog.chapters[4].id
+        var calls: [(Int, String, Bool)] = []
+        var pending: CheckedContinuation<Bool, Never>?
+        engine.autoReadNavigation = .online(
+            session: session, catalog: { catalog },
+            nextChapter: { classifier.adjacentReadableChapter(direction: .next, from: $0, in: catalog.chapters).index },
+            openChapter: { _, offset, retry in
+                calls.append((offset, catalog.chapters[offset].id, retry))
+                return await withCheckedContinuation { pending = $0 }
+            }
+        )
+        session.attach(engine)
+        session.start()
+        session.reachedBoundary(after: 0)
+        for _ in 0..<100 where pending == nil { await Task.yield() }
+        #expect(calls.first?.0 == 4)
+        #expect(calls.first?.1 == targetID)
+        catalog = snapshot(["origin", "", "", "", "other", "inserted", "target"])
+        session.attach(engine)
+        #expect(session.phase == .waitingForChapter(6))
+        session.didPresentChapter(6, chapterID: catalog.chapters[4].id, in: engine)
+        #expect(session.phase == .waitingForChapter(6))
+        pending?.resume(returning: false)
+        pending = nil
+        for _ in 0..<100 where session.phase != .chapterFailed(0) { await Task.yield() }
+        #expect(session.phase == .chapterFailed(0))
+
+        session.start()
+        for _ in 0..<100 where pending == nil { await Task.yield() }
+        #expect(calls.count == 2)
+        #expect(calls.last?.0 == 6)
+        #expect(calls.last?.1 == targetID)
+        #expect(calls.last?.2 == true)
+        session.didPresentChapter(6, chapterID: targetID, in: engine)
+        pending?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .running)
+
+        session.reachedBoundary(after: 0)
+        catalog = snapshot(["origin", "", "", "", "replacement"])
+        session.attach(engine)
+        await Task.yield()
+        #expect(session.phase == .paused)
+        #expect(calls.count == 2)
+        session.end()
+    }
+
+    @Test @MainActor func pauseOrManualTakeoverPreventsLateTaskRestart() async {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let session = ReaderAutoReadSession(defaults: defaults)
+        let engine = MockAutoReadEngine(mode: .scroll)
+        var continuations: [CheckedContinuation<Bool, Never>] = []
+
+        engine.autoReadNavigation = ReaderAutoReadNavigation(
+            session: session,
+            chapterID: { "ch-\($0)" },
+            chapterIndex: { Int($0.dropFirst(3)) },
+            nextChapter: { $0 + 1 },
+            openChapter: { _, _, _ in
+                await withCheckedContinuation { continuations.append($0) }
+            }
+        )
+
+        session.attach(engine)
+        session.start()
+        session.reachedBoundary(after: 0)
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+
+        // 用户手动暂停后，旧异步任务即使返回失败也不得离开暂停态或重启滚动。
+        session.pause()
+        #expect(session.phase == .paused)
+        let oldContinuation = continuations.last
+        let startsBeforeLate = engine.startScrollPaces.count
+
+        // 恢复并开启新等待后，更旧任务的迟到结果也不得污染新等待。
+        session.start()
+        session.reachedBoundary(after: 0)
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+        oldContinuation?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+        #expect(engine.startScrollPaces.count >= startsBeforeLate)
+
+        // 目标章先行呈现后，当前任务迟到的失败响应不得覆盖 running。
+        session.didPresentChapter(1, chapterID: "ch-1", in: engine)
+        #expect(session.phase == .running)
+        continuations.last?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .running)
+        session.end()
     }
 }

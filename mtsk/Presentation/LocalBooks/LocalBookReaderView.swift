@@ -1975,6 +1975,8 @@ struct LocalBookReaderView: View {
             },
             autoReadNavigation: book.format == .pdf ? nil : ReaderAutoReadNavigation(
                 session: autoReadSession,
+                chapterID: { index in book.chapters.indices.contains(index) ? localChapterID(index) : nil },
+                chapterIndex: { id in book.chapters.indices.first { localChapterID($0) == id } },
                 nextChapter: { index in (index + 1 < chapterCount) ? index + 1 : nil },
                 openChapter: { _, index, _ in await openAutoReadChapter(index) }
             )

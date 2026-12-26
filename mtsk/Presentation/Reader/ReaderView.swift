@@ -1543,8 +1543,9 @@ private struct ReaderScreen: View {
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
                         onSelectionAction: handleReaderSelectionAction,
-                        autoReadNavigation: ReaderAutoReadNavigation(
+                        autoReadNavigation: ReaderAutoReadNavigation.online(
                             session: autoReadSession,
+                            catalog: { viewModel.catalogSnapshot },
                             nextChapter: viewModel.readableChapterIndex(after:),
                             openChapter: openAutoReadChapter
                         )
@@ -6201,13 +6202,15 @@ private struct ReaderScreen: View {
     }
 
     private func openAutoReadChapter(after index: Int, targetIndex: Int, retry: Bool) async -> Bool {
-        guard viewModel.readableChapterIndex(after: index) == targetIndex else { return false }
-        return await switchChapter(previous: false, jumpToLastInTarget: false, from: index, retry: retry)
+        guard viewModel.chapters.indices.contains(targetIndex) else { return false }
+        return await switchChapter(previous: false, jumpToLastInTarget: false, from: index, retry: retry,
+                                   autoReadTargetID: viewModel.chapters[targetIndex].id)
     }
 
     @discardableResult
     private func switchChapter(
         previous: Bool, jumpToLastInTarget: Bool, from baseIndex: Int? = nil, retry: Bool = false,
+        autoReadTargetID: String? = nil,
         preserveSlideRequest: ReaderPageTurnPolicy.SlideChapterLoad.Request? = nil
     ) async -> Bool {
         if slideLoad.pending !== preserveSlideRequest { slideLoad.pending = nil }
@@ -6235,7 +6238,7 @@ private struct ReaderScreen: View {
         let sourceIndex = baseIndex ?? visibleChapterIndex
         let succeeded = previous
             ? await viewModel.goToPreviousChapter(from: sourceIndex)
-            : await viewModel.goToNextChapter(from: sourceIndex, retry: retry)
+            : await viewModel.goToNextChapter(from: sourceIndex, retry: retry, autoReadTargetID: autoReadTargetID)
 
         guard !Task.isCancelled else { return false }
         if succeeded {
