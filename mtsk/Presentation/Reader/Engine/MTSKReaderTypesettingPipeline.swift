@@ -744,10 +744,17 @@ enum MTSKReaderTypesettingPipeline {
         )
     }
 
+    enum ScrollPrewarmBoundary: Sendable {
+        case leading
+        case trailing
+    }
+
     struct ScrollChapterSliceResult: @unchecked Sendable {
         let slices: [MTSKTextSlice]
         let heights: [CGFloat]
         let displayTitle: String
+        let titleBlock: MTSKChapterTitleBlock?
+        let titleWidth: CGFloat
     }
 
     /// 连续滚动相邻章节的非主执行域切片入口：供后台 `Task.detached` 调用，支持中途取消。
@@ -758,6 +765,9 @@ enum MTSKReaderTypesettingPipeline {
         chapterTitle: String,
         columnSize: CGSize,
         config: MTSKReaderTypesettingConfig,
+        prewarmBoundary: ScrollPrewarmBoundary? = nil,
+        frameCache: MTSKReaderTextFrameCache? = nil,
+        displayScale: CGFloat = 0,
         shouldCancel: () -> Bool = { false }
     ) -> ScrollChapterSliceResult? {
         guard !shouldCancel(), !text.isEmpty, columnSize.width >= 1, columnSize.height >= 1 else {
@@ -782,10 +792,45 @@ enum MTSKReaderTypesettingPipeline {
               !sliced.slices.isEmpty else {
             return nil
         }
+        let displayTitle = ReaderInlineMedia.displayTitle(contentTitle: contentTitle, chapterTitle: chapterTitle)
+        let titleBlock = MTSKChapterTitleBlock.make(
+            title: displayTitle,
+            bodyFontSize: config.fontSize,
+            fontName: config.fontName,
+            fontWeight: config.typography.fontWeight,
+            style: config.titleStyle,
+            width: columnSize.width,
+            availableHeight: columnSize.height
+        )
+        if let prewarmBoundary, let frameCache {
+            let scale = displayScale > 0 ? displayScale : 1
+            let alignedWidth = columnSize.width.isFinite ? (max(0, columnSize.width) * scale).rounded() / scale : 0
+            if alignedWidth > 1 {
+                let indices: Range<Int>
+                switch prewarmBoundary {
+                case .leading:
+                    indices = 0..<min(3, sliced.slices.count)
+                case .trailing:
+                    indices = max(0, sliced.slices.count - 3)..<sliced.slices.count
+                }
+                for idx in indices {
+                    if shouldCancel() { return nil }
+                    let rawHeight = idx < sliced.heights.count ? sliced.heights[idx] : 0
+                    let alignedHeight = rawHeight.isFinite ? (max(0, rawHeight) * scale).rounded() / scale : 0
+                    guard alignedHeight > 1 else { continue }
+                    frameCache.prewarm(
+                        for: sliced.slices[idx].attributedString,
+                        size: CGSize(width: alignedWidth, height: alignedHeight)
+                    )
+                }
+            }
+        }
         return ScrollChapterSliceResult(
             slices: sliced.slices,
             heights: sliced.heights,
-            displayTitle: ReaderInlineMedia.displayTitle(contentTitle: contentTitle, chapterTitle: chapterTitle)
+            displayTitle: displayTitle,
+            titleBlock: titleBlock,
+            titleWidth: columnSize.width
         )
     }
 
@@ -1067,6 +1112,7 @@ struct MTSKRenderedTextFrame: @unchecked Sendable {
     let frame: CTFrame
     let laidOutLines: MTSKLaidOutLines
     let drawsLinesIndividually: Bool
+    let hasInlineMedia: Bool
 }
 
 struct MTSKTextFramePrewarmItem: @unchecked Sendable {
@@ -1076,7 +1122,7 @@ struct MTSKTextFramePrewarmItem: @unchecked Sendable {
 
 /// 非主执行域的 CoreText 帧构建与线程安全缓存：供滚动预热队列与主线程画布共用，
 /// 避免将后台构帧入口定义在 `@MainActor` 隔离的 `UIView` 子类内。
-enum MTSKReaderTextFrameCache {
+final class MTSKReaderTextFrameCache: @unchecked Sendable {
     private final class Entry: NSObject {
         weak var source: NSAttributedString?
         let rendered: MTSKRenderedTextFrame
@@ -1087,22 +1133,22 @@ enum MTSKReaderTextFrameCache {
         }
     }
 
-    private static let cache: NSCache<NSString, Entry> = {
+    private let cache: NSCache<NSString, Entry> = {
         let cache = NSCache<NSString, Entry>()
         cache.countLimit = 24
         return cache
     }()
 
-    private static func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
+    private func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
         "\(Int(bitPattern: Unmanaged.passUnretained(attributedString).toOpaque()))|\(Int((size.width * 2).rounded()))|\(Int((size.height * 2).rounded()))" as NSString
     }
 
-    static func isCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+    func isCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
         let key = cacheKey(for: attributedString, size: size)
         return cache.object(forKey: key)?.source === attributedString
     }
 
-    static func frame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+    func frame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
         let key = cacheKey(for: attributedString, size: size)
         if let cached = cache.object(forKey: key), cached.source === attributedString {
             return cached.rendered
@@ -1113,7 +1159,7 @@ enum MTSKReaderTextFrameCache {
     }
 
     @discardableResult
-    static func prewarm(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+    func prewarm(for attributedString: NSAttributedString, size: CGSize) -> Bool {
         guard size.width > 1, size.height > 1, attributedString.length > 0 else { return false }
         let key = cacheKey(for: attributedString, size: size)
         if let cached = cache.object(forKey: key), cached.source === attributedString {
@@ -1124,11 +1170,11 @@ enum MTSKReaderTextFrameCache {
         return true
     }
 
-    static func removeAll() {
+    func removeAll() {
         cache.removeAllObjects()
     }
 
-    private static func buildFrame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+    private func buildFrame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
         let layout = MTSKHyphenatedLayout(attributedString)
         let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
         let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)
@@ -1149,11 +1195,23 @@ enum MTSKReaderTextFrameCache {
             if adjusted != origins { drawsLinesIndividually = true }
             origins = adjusted
         }
+        var hasInlineMedia = false
+        attributedString.enumerateAttribute(
+            ReaderInlineMedia.attribute,
+            in: NSRange(location: 0, length: attributedString.length),
+            options: []
+        ) { value, _, stop in
+            if value != nil {
+                hasInlineMedia = true
+                stop.pointee = true
+            }
+        }
         let laidOutLines = MTSKLaidOutLines(lines: lines, origins: origins, offsets: layout.offsets)
         return MTSKRenderedTextFrame(
             frame: frame,
             laidOutLines: laidOutLines,
-            drawsLinesIndividually: drawsLinesIndividually
+            drawsLinesIndividually: drawsLinesIndividually,
+            hasInlineMedia: hasInlineMedia
         )
     }
 }

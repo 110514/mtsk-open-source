@@ -313,7 +313,8 @@ private final class ReaderProgressSaveGate: @unchecked Sendable {
     }
 }
 
-private struct ReaderProgressSaveSnapshot: Sendable {    let bookID: String
+private struct ReaderProgressSaveSnapshot: Sendable {
+    let bookID: String
     let bookTitle: String
     let bookAuthor: String?
     let bookCoverURL: String?
@@ -322,6 +323,9 @@ private struct ReaderProgressSaveSnapshot: Sendable {    let bookID: String
     let offset: Double
     let locator: ReaderLocator
     let updatedAt: Date
+    var lineOffsetFraction: Double? = nil
+    var chapterHeaderOffset: Double? = nil
+    var layoutSignature: String? = nil
 }
 
 private struct ReaderChapterLoadFailureSnapshot {
@@ -392,6 +396,7 @@ final class ReaderStore: ObservableObject {
     @Published var sourceSwitchConflict: SourceSwitchConflict?
     @Published private(set) var initialOffset: Double = 0
     @Published private(set) var initialTextOffset: Int = 0
+    private(set) var restoredSublinePosition: ReaderScrollSublinePosition? = nil
     @Published private(set) var currentChapter: ChapterItem
     @Published private(set) var catalogSnapshot: ChapterCatalogSnapshot
     var chapters: [ChapterItem] { catalogSnapshot.chapters }
@@ -444,8 +449,14 @@ final class ReaderStore: ObservableObject {
     private var automaticChapterWorkPaused = false
     private var saveTimerTask: Task<Void, Never>?
     private var debouncedProgressSaveTask: Task<Void, Never>?
+    private var actualReadingGate = ActualReadingSessionGate()
     private var lastSavedOffset: Double = 0
     private var lastProgressUpdate: ReaderProgressUpdate?
+    private var confirmedSnapshot: ReaderProgressSaveSnapshot?
+    private var currentConfirmedSnapshot: ReaderProgressSaveSnapshot? {
+        guard let snapshot = confirmedSnapshot, snapshot.bookID == bookID else { return nil }
+        return snapshot
+    }
     private var lastFailedRecord: FailedOperationRecord?
     /// 导航代次：每次非重试的章节切换与书籍切换递增。失败记录快照当时的
     /// 代次；自动恢复（登录后）要求代次仍一致，显式用户重试可 bypass。
@@ -567,6 +578,7 @@ final class ReaderStore: ObservableObject {
     }
 
     deinit {
+        actualReadingGate.invalidate()
         prefetchTask?.cancel()
         catalogSyncTask?.cancel()
         saveTimerTask?.cancel()
@@ -620,6 +632,28 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    func activateActualReadingSessionIfNeeded() {
+        guard !actualReadingGate.isActive else { return }
+        actualReadingGate.reset(active: true)
+    }
+
+    func invalidateActualReadingSession() {
+        actualReadingGate.invalidate()
+    }
+
+    func confirmActualReadingIfVisible(bookID: String, sourceID: String, eventTime: Date = Date()) {
+        guard !bookID.isEmpty, bookID == self.bookID,
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: sourceID,
+            mediaKind: "text",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
+    }
+
     private func applyContent(_ output: ChapterContentModel?) {
         contentRevision = Self.makeContentRevision(for: output, chapterID: currentChapter.id)
         content = output
@@ -628,12 +662,6 @@ final class ReaderStore: ObservableObject {
             pageWindowCenterChapterIndex = chapterIndex
             storePageWindowSlot(output, for: currentChapter)
             trimChapterSlots(around: currentChapter)
-            LastActualReadingStore.shared.record(
-                bookID: bookID,
-                sourceID: currentChapter.sourceID,
-                mediaKind: "text",
-                isLocal: false
-            )
         } else {
             currentChapterSlot = nil
         }
@@ -1093,8 +1121,9 @@ final class ReaderStore: ObservableObject {
             let progress = try await progressService.fetch(bookID: bookID)
             openingTrace?.mark("progressFetched")
             guard isCurrentChapterLoad(loadGeneration) else { return }
-            let preferredURL = didBootstrapProgress ? currentChapter.url : progress?.chapterURL
-            let preferredTitle = didBootstrapProgress ? currentChapter.title : progress?.chapterTitle
+            let shouldUseSavedPreferredChapter = !didBootstrapProgress && restoreSavedProgressOnInitialLoad
+            let preferredURL = shouldUseSavedPreferredChapter ? progress?.chapterURL : currentChapter.url
+            let preferredTitle = shouldUseSavedPreferredChapter ? progress?.chapterTitle : currentChapter.title
 
             if chapters.count <= 1, !didBootstrapProgress, restoreSavedProgressOnInitialLoad,
                let progress, let savedChapter = openingChapter(from: progress) {
@@ -1163,6 +1192,7 @@ final class ReaderStore: ObservableObject {
                     }
                     initialOffset = 0
                     initialTextOffset = 0
+                    restoredSublinePosition = nil
                 }
             }
             guard isReadableChapterCandidate(currentChapter) else {
@@ -1260,8 +1290,16 @@ final class ReaderStore: ObservableObject {
 
     /// See `goToPreviousChapter(from:)`.
     @discardableResult
-    func goToNextChapter(from baseIndex: Int, retry: Bool = false) async -> Bool {
-        guard let targetIndex = readableChapterIndex(after: baseIndex) else { return false }
+    func goToNextChapter(from baseIndex: Int, retry: Bool = false, autoReadTargetID: String? = nil) async -> Bool {
+        let targetIndex: Int
+        if let autoReadTargetID {
+            guard let offset = catalogSnapshot.firstOffsetByID[autoReadTargetID],
+                  isReadableChapterCandidate(chapters[offset]) else { return false }
+            targetIndex = offset
+        } else {
+            guard let offset = readableChapterIndex(after: baseIndex) else { return false }
+            targetIndex = offset
+        }
         return await transitionToChapter(
             chapters[targetIndex],
             offset: 0,
@@ -1571,13 +1609,16 @@ final class ReaderStore: ObservableObject {
                 isInBookshelf: belongsToShelf,
                 updatedAt: snapshot.updatedAt
             )
-            LastActualReadingStore.shared.record(
-                bookID: snapshot.bookID,
-                sourceID: snapshot.locator.sourceID,
-                mediaKind: "text",
-                isLocal: false,
-                lastReadAt: snapshot.updatedAt
-            )
+            if actualReadingGate.canRecordProgressSave(source: .actualReading), bookID == snapshot.bookID {
+                LastActualReadingStore.shared.record(
+                    bookID: snapshot.bookID,
+                    sourceID: snapshot.locator.sourceID,
+                    mediaKind: "text",
+                    isLocal: false,
+                    lastReadAt: snapshot.updatedAt,
+                    source: .actualReading
+                )
+            }
             if bookID == snapshot.bookID { isPersistedBookshelfEntry = belongsToShelf }
             if let chapter = checkpointChapter, let context = checkpointContext {
                 checkpointChapterID = chapter.id
@@ -1596,6 +1637,9 @@ final class ReaderStore: ObservableObject {
                 totalPages: snapshot.locator.totalPages,
                 textOffset: snapshot.locator.textOffset,
                 paragraphIndex: snapshot.locator.paragraphIndex,
+                lineOffsetFraction: snapshot.locator.readingMode == .verticalScroll ? snapshot.lineOffsetFraction : nil,
+                chapterHeaderOffset: snapshot.locator.readingMode == .verticalScroll ? snapshot.chapterHeaderOffset : nil,
+                layoutSignature: snapshot.locator.readingMode == .verticalScroll ? snapshot.layoutSignature : nil,
                 updatedAt: snapshot.updatedAt
             )
             if isCurrentProgressSnapshot(snapshot) {
@@ -1608,56 +1652,21 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    func recordProgress(update: ReaderProgressUpdate) {
-        let clampedUpdate = clampedProgressUpdate(update)
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-    }
-
-    func recordPagePosition(pageIndex: Int, totalPages: Int) {
-        recordProgress(update: fallbackProgressUpdate(pageIndex: pageIndex, totalPages: totalPages))
-    }
-
-    func scheduleProgressSave(update: ReaderProgressUpdate) {
-        let previousUpdate = lastProgressUpdate
-        recordProgress(update: update)
-        guard previousUpdate != lastProgressUpdate else {
-            return
-        }
-        debouncedProgressSaveTask?.cancel()
-        let snapshot = makeProgressSaveSnapshot(offset: Double(max(update.pageIndex, 0)), update: lastProgressUpdate)
-        debouncedProgressSaveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            guard let self, !Task.isCancelled else { return }
-            await self.persist(snapshot: snapshot)
-        }
-    }
-
-    func scheduleProgressSave(
-        chapterID: String,
-        chapterURL: String,
-        chapterTitle: String,
-        chapterIndex: Int,
-        sourceID: String,
-        update: ReaderProgressUpdate
+    /// 页面只提交已确认的同一帧。滚动中更新退出快照，停稳后才启动防抖写入。
+    func acceptConfirmedProgress(
+        chapterID: String, chapterURL: String, chapterTitle: String, chapterIndex: Int, sourceID: String,
+        update: ReaderProgressUpdate, deferWrite: Bool
     ) {
-        let clampedUpdate = clampedProgressUpdate(update)
-        let previousUpdate = lastProgressUpdate
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-        guard previousUpdate != lastProgressUpdate else {
-            return
-        }
-        debouncedProgressSaveTask?.cancel()
+        let position = clampedProgressUpdate(update)
         let snapshot = makeProgressSaveSnapshot(
-            chapterID: chapterID,
-            chapterURL: chapterURL,
-            chapterTitle: chapterTitle,
-            chapterIndex: chapterIndex,
-            sourceID: sourceID,
-            offset: Double(max(clampedUpdate.pageIndex, 0)),
-            update: clampedUpdate
+            chapterID: chapterID, chapterURL: chapterURL, chapterTitle: chapterTitle,
+            chapterIndex: chapterIndex, sourceID: sourceID,
+            offset: Double(position.pageIndex), update: position
         )
+        confirmedSnapshot = snapshot
+        debouncedProgressSaveTask?.cancel()
+        debouncedProgressSaveTask = nil
+        guard !deferWrite else { return }
         debouncedProgressSaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
@@ -1665,54 +1674,12 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    func scheduleProgressSave(pageIndex: Int, totalPages: Int) {
-        scheduleProgressSave(update: fallbackProgressUpdate(pageIndex: pageIndex, totalPages: totalPages))
-    }
-
-    func flushPendingProgressSave() async {
-        let snapshot = makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
-        debouncedProgressSaveTask?.cancel()
-        debouncedProgressSaveTask = nil
-        await persist(snapshot: snapshot)
-    }
-
-    func flushPendingProgressSaveInBackground() {
-        let snapshot = makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
-        debouncedProgressSaveTask?.cancel()
-        debouncedProgressSaveTask = nil
-        Task { [self] in
-            await self.persist(snapshot: snapshot)
-        }
-    }
-
-    @discardableResult
-    func flushProgressSaveInBackground(
-        chapterID: String,
-        chapterURL: String,
-        chapterTitle: String,
-        chapterIndex: Int,
-        sourceID: String,
-        update: ReaderProgressUpdate,
-        notifyBookshelfWhenSaved: Bool = false
-    ) -> Task<Void, Never> {
-        let clampedUpdate = clampedProgressUpdate(update)
-        lastProgressUpdate = clampedUpdate
-        lastSavedOffset = Double(clampedUpdate.pageIndex)
-        let snapshot = makeProgressSaveSnapshot(
-            chapterID: chapterID,
-            chapterURL: chapterURL,
-            chapterTitle: chapterTitle,
-            chapterIndex: chapterIndex,
-            sourceID: sourceID,
-            offset: Double(max(clampedUpdate.pageIndex, 0)),
-            update: clampedUpdate
-        )
+    func flushConfirmedProgressInBackground(notifyBookshelfWhenSaved: Bool) -> Task<Void, Never>? {
+        guard let snapshot = currentConfirmedSnapshot else { return nil }
         debouncedProgressSaveTask?.cancel()
         debouncedProgressSaveTask = nil
         return Task { [self] in
             await self.persist(snapshot: snapshot)
-            // 书架只在启动、下拉和少数事件时重载，读完退回书架看到的还是旧进度；
-            // 退出阅读页时进度落盘后通知一次（不在每次翻页保存时通知，避免打扰其他监听者）。
             if notifyBookshelfWhenSaved {
                 BookshelfChangeEvent.post(.progressUpdated(bookID: snapshot.bookID))
             }
@@ -1732,7 +1699,10 @@ final class ReaderStore: ObservableObject {
             fontSize: update.fontSize,
             lineHeight: update.lineHeight,
             screenSize: update.screenSize,
-            readingMode: update.readingMode
+            readingMode: update.readingMode,
+            lineOffsetFraction: update.readingMode == .verticalScroll ? update.lineOffsetFraction : nil,
+            chapterHeaderOffset: update.readingMode == .verticalScroll ? update.chapterHeaderOffset : nil,
+            layoutSignature: update.readingMode == .verticalScroll ? update.layoutSignature : nil
         )
     }
 
@@ -2308,6 +2278,7 @@ final class ReaderStore: ObservableObject {
         }
 
         bookID = newBookID
+        actualReadingGate.reset()
         bookExtraRevision = UUID()
         bookExtra = commitResult.targetExtra
         // 切换书籍后旧书的失败记录失效：登录后不得恢复到新书上。
@@ -2334,7 +2305,9 @@ final class ReaderStore: ObservableObject {
         applyContent(content)
         initialOffset = prepared.suggestedOffset
         initialTextOffset = 0
+        restoredSublinePosition = nil
         isPersistedBookshelfEntry = commitResult.didReplaceBookshelfEntry
+        confirmedSnapshot = nil
         lastSavedOffset = commitResult.targetProgress.offset
         if let locator = commitResult.targetProgress.locator {
             ReaderPageProgressStore.save(
@@ -2413,6 +2386,7 @@ final class ReaderStore: ObservableObject {
               sourceSwitchOperationID == operationID, isCurrentChapterLoad(generation) else { return false }
 
         bookID = conflict.targetBookID
+        actualReadingGate.reset()
         bookExtraRevision = UUID()
         bookExtra = targetExtra
         // 同上：旧书失败记录不得带入新书。
@@ -2460,6 +2434,7 @@ final class ReaderStore: ObservableObject {
             } else {
                 initialOffset = 0
                 initialTextOffset = 0
+                restoredSublinePosition = nil
             }
             lastSavedOffset = persisted.offset
         } else {
@@ -2530,7 +2505,7 @@ final class ReaderStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
                 guard let self, !Task.isCancelled else { break }
-                await self.persist(offset: self.lastSavedOffset)
+                if let snapshot = self.currentConfirmedSnapshot { await self.persist(snapshot: snapshot) }
             }
         }
     }
@@ -3029,7 +3004,20 @@ final class ReaderStore: ObservableObject {
 
     private func restoreInitialPosition(from progress: ReadingProgressEntry) {
         initialOffset = restoredPageOffset(from: progress)
-        initialTextOffset = progress.locator?.textOffset ?? ReaderPageProgressStore.load(bookID: bookID)?.textOffset ?? 0
+        let savedSnapshot = ReaderPageProgressStore.load(bookID: bookID)
+        initialTextOffset = progress.locator?.textOffset ?? savedSnapshot?.textOffset ?? 0
+        if let snapshot = savedSnapshot,
+           snapshot.bookID == bookID,
+           snapshot.chapterID == currentChapter.id || snapshot.chapterTitle == currentChapter.title,
+           max(snapshot.textOffset ?? 0, 0) == max(initialTextOffset, 0) {
+            restoredSublinePosition = ReaderScrollSublinePosition.normalized(
+                lineOffsetFraction: snapshot.lineOffsetFraction,
+                chapterHeaderOffset: snapshot.chapterHeaderOffset,
+                layoutSignature: snapshot.layoutSignature
+            )
+        } else {
+            restoredSublinePosition = nil
+        }
         if let locator = progress.locator {
             lastProgressUpdate = ReaderProgressUpdate(
                 pageIndex: locator.pageIndex,
@@ -3041,7 +3029,10 @@ final class ReaderStore: ObservableObject {
                 fontSize: locator.fontSize,
                 lineHeight: locator.lineHeight,
                 screenSize: locator.screenSize,
-                readingMode: locator.readingMode
+                readingMode: locator.readingMode,
+                lineOffsetFraction: restoredSublinePosition?.lineOffsetFraction,
+                chapterHeaderOffset: restoredSublinePosition?.chapterHeaderOffset,
+                layoutSignature: restoredSublinePosition?.layoutSignature
             )
         }
     }
@@ -3106,7 +3097,10 @@ final class ReaderStore: ObservableObject {
             chapterTitle: currentChapter.title,
             offset: offset,
             locator: locator,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            lineOffsetFraction: resolvedUpdate.lineOffsetFraction,
+            chapterHeaderOffset: resolvedUpdate.chapterHeaderOffset,
+            layoutSignature: resolvedUpdate.layoutSignature
         )
     }
 
@@ -3148,7 +3142,10 @@ final class ReaderStore: ObservableObject {
             chapterTitle: chapterTitle,
             offset: offset,
             locator: locator,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            lineOffsetFraction: update.lineOffsetFraction,
+            chapterHeaderOffset: update.chapterHeaderOffset,
+            layoutSignature: update.layoutSignature
         )
     }
 
@@ -3471,27 +3468,19 @@ final class ReaderStore: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    func readableAdjacentChapter(
+        direction: ReaderChapterDirection,
+        from index: Int
+    ) -> ReaderCatalogCoordinator.AdjacentChapterResolution {
+        navigationClassifier.adjacentReadableChapter(direction: direction, from: index, in: chapters)
+    }
+
     private func readableChapterIndex(before index: Int) -> Int? {
-        guard index > 0 else { return nil }
-        var cursor = index - 1
-        while chapters.indices.contains(cursor) {
-            if isReadableChapterCandidate(chapters[cursor]) {
-                return cursor
-            }
-            cursor -= 1
-        }
-        return nil
+        readableAdjacentChapter(direction: .previous, from: index).index
     }
 
     func readableChapterIndex(after index: Int) -> Int? {
-        var cursor = index + 1
-        while chapters.indices.contains(cursor) {
-            if isReadableChapterCandidate(chapters[cursor]) {
-                return cursor
-            }
-            cursor += 1
-        }
-        return nil
+        readableAdjacentChapter(direction: .next, from: index).index
     }
 
     static func isOfflineError(_ error: Error) -> Bool {
@@ -3580,6 +3569,7 @@ final class ReaderStore: ObservableObject {
             applyContent(output)
             initialOffset = chaptersRepresentSameChapter(candidate, failedChapter) ? preferredOffset : 0
             initialTextOffset = 0
+            restoredSublinePosition = nil
             lastSavedOffset = initialOffset
             lastProgressUpdate = fallbackProgressUpdate(pageIndex: Int(initialOffset.rounded()), totalPages: 1)
             didBootstrapProgress = true
@@ -3650,6 +3640,7 @@ final class ReaderStore: ObservableObject {
             )
             initialOffset = offset
             initialTextOffset = 0
+            restoredSublinePosition = nil
             lastSavedOffset = offset
             lastProgressUpdate = fallbackProgressUpdate(pageIndex: Int(offset.rounded()), totalPages: 1)
             didBootstrapProgress = true
@@ -3695,6 +3686,7 @@ final class ReaderStore: ObservableObject {
             )
             initialOffset = offset
             initialTextOffset = 0
+            restoredSublinePosition = nil
             lastSavedOffset = offset
             lastProgressUpdate = fallbackProgressUpdate(pageIndex: Int(offset.rounded()), totalPages: 1)
             didBootstrapProgress = true
@@ -4044,6 +4036,9 @@ private struct ReaderPageProgressSnapshot: Codable {
     let totalPages: Int
     let textOffset: Int?
     let paragraphIndex: Int?
+    var lineOffsetFraction: Double? = nil
+    var chapterHeaderOffset: Double? = nil
+    var layoutSignature: String? = nil
     let updatedAt: Date
 }
 
@@ -4059,6 +4054,9 @@ private enum ReaderPageProgressStore {
         totalPages: Int,
         textOffset: Int,
         paragraphIndex: Int,
+        lineOffsetFraction: Double? = nil,
+        chapterHeaderOffset: Double? = nil,
+        layoutSignature: String? = nil,
         updatedAt: Date = Date()
     ) {
         let clampedTotal = max(totalPages, 1)
@@ -4066,6 +4064,11 @@ private enum ReaderPageProgressStore {
         if let existing = load(bookID: bookID), existing.updatedAt > updatedAt {
             return
         }
+        let subline = ReaderScrollSublinePosition.normalized(
+            lineOffsetFraction: lineOffsetFraction,
+            chapterHeaderOffset: chapterHeaderOffset,
+            layoutSignature: layoutSignature
+        )
         let snapshot = ReaderPageProgressSnapshot(
             bookID: bookID,
             chapterID: chapterID,
@@ -4076,6 +4079,9 @@ private enum ReaderPageProgressStore {
             totalPages: clampedTotal,
             textOffset: max(textOffset, 0),
             paragraphIndex: max(paragraphIndex, 0),
+            lineOffsetFraction: subline?.lineOffsetFraction,
+            chapterHeaderOffset: subline?.chapterHeaderOffset,
+            layoutSignature: subline?.layoutSignature,
             updatedAt: updatedAt
         )
         guard let data = try? JSONEncoder().encode(snapshot) else { return }

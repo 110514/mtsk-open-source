@@ -84,6 +84,7 @@ final class ComicZoomPageView: UIView {
 
     /// 当前绑定的稳定页身份；异步结果核对后显示。
     private(set) var boundPageID: String?
+    var hasDisplayedImage: Bool { imageView.image != nil && errorView.isHidden }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -495,6 +496,13 @@ final class ComicReaderPageEngine: UIViewController {
         if isCardMode { resetCardEffect() }
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController {
+            confirmVisibleImageIfCurrent(current)
+        }
+    }
+
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         if isChromeVisible {
             delegate?.pageEngineDidTapCenter(self)
@@ -542,6 +550,7 @@ final class ComicReaderPageEngine: UIViewController {
             self.programmaticTransitionID = nil
             self.disarmTransitionWatchdog()
             self.scheduleCardEffectRefresh()
+            self.confirmVisibleImageIfCurrent(vc)
             self.schedulePendingPresentation()
         }
         loadPageContent(vc)
@@ -642,6 +651,7 @@ final class ComicReaderPageEngine: UIViewController {
                 }
                 await MainActor.run {
                     vc.zoomView.show(image: result.image, pageID: result.pageID)
+                    self?.confirmVisibleImageIfCurrent(vc)
                 }
             } catch {
                 await MainActor.run {
@@ -649,6 +659,14 @@ final class ComicReaderPageEngine: UIViewController {
                 }
             }
         }
+    }
+
+    private func confirmVisibleImageIfCurrent(_ vc: ComicReaderPageContentViewController) {
+        guard !isGestureTransitioning,
+              pager.viewControllers?.first === vc,
+              vc.zoomView.boundPageID == vc.page.pageID,
+              vc.zoomView.hasDisplayedImage else { return }
+        session?.confirmDisplayedImage(chapterIndex: vc.chapterIndex, pageIndex: vc.page.pageIndex)
     }
 
     private var imagePixelDimension: CGFloat { max(view.bounds.width * traitCollection.displayScale, 1024) }
@@ -842,11 +860,13 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
               let current = pageViewController.viewControllers?.first as? ComicReaderPageContentViewController else {
             return
         }
+        isGestureTransitioning = false
         loadPageContent(current)
         // 进度直报会话（单页模式页内进度恒 0）。
         if pendingPage == nil {
             session?.reportVisiblePosition(chapterIndex: current.chapterIndex, pageIndex: current.page.pageIndex, progressInPage: 0)
         }
+        confirmVisibleImageIfCurrent(current)
     }
 }
 

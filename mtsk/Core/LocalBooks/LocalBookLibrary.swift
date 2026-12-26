@@ -149,6 +149,7 @@ actor LocalBookLibraryWorker {
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation,
+                             epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
                              coverPath: publication.cover.map { "contents/" + $0 },
                              introduction: publication.introduction, tags: publication.tags, importedAt: Date())
         case .txt:
@@ -228,7 +229,16 @@ actor LocalBookLibraryWorker {
         if let localDate = books.first(where: { $0.id == id })?.lastReadAt, localDate > (savedAt ?? .distantPast) {
             return books
         }
-        return try updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+        return try updateProgress(
+            id: id,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            eventTime: savedAt ?? Date(),
+            readingUpdateSource: .actualReading
+        ).books
     }
 
     struct RestoreBatch: Sendable {
@@ -308,37 +318,60 @@ actor LocalBookLibraryWorker {
         }
     }
 
+    struct ProgressUpdateResult: Sendable {
+        let books: [LocalBook]
+        let didPersist: Bool
+    }
+
     /// Check the exact snapshot and commit on this actor without an intervening suspension.
     func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
-                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) throws -> [LocalBook] {
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) throws -> ProgressUpdateResult {
         let current = try load().first(where: { $0.id == expected.id })
         return try permit.withActive {
             guard let current, current == expected, current.pendingArchiveRestore != true else { throw LANReadingError.conflict }
             try Task.checkCancellation()
             return try updateProgress(id: current.id, chapter: chapter, progression: progression,
-                                      resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+                                      resourcePath: resourcePath, textOffset: textOffset,
+                                      comicPageOffset: comicPageOffset, eventTime: eventTime,
+                                      readingUpdateSource: readingUpdateSource)
         }
     }
 
-    func updateProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double? = nil) throws -> [LocalBook] {
+    func updateProgress(
+        id: String,
+        chapter: Int,
+        progression: Double,
+        resourcePath: String?,
+        textOffset: Int?,
+        comicPageOffset: Double? = nil,
+        eventTime: Date = Date(),
+        readingUpdateSource: LastActualReadingUpdateSource = .actualReading
+    ) throws -> ProgressUpdateResult {
         var books = try load()
-        if let i = books.firstIndex(where: { $0.id == id }) {
-            let stored = StoredProgress(
-                chapterIndex: max(0, chapter),
-                progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
-                lastReadAt: max(Date(), (books[i].lastReadAt ?? .distantPast).addingTimeInterval(0.001)),
-                lastResourcePath: resourcePath,
-                textOffset: textOffset.map { max(0, $0) },
-                comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
-            )
-            var pending = pendingProgress
-            pending[id] = stored
-            try progressWriter(JSONEncoder().encode(pending), progressIndex)
-            pendingProgress = pending
-            books = Self.applying([id: stored], to: books)
-            cachedBooks = books
+        guard readingUpdateSource == .actualReading,
+              let i = books.firstIndex(where: { $0.id == id }) else {
+            return ProgressUpdateResult(books: books, didPersist: false)
         }
-        return books
+        if let existingLastReadAt = books[i].lastReadAt, eventTime < existingLastReadAt {
+            return ProgressUpdateResult(books: books, didPersist: false)
+        }
+        let stored = StoredProgress(
+            chapterIndex: max(0, chapter),
+            progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
+            lastReadAt: eventTime,
+            lastResourcePath: resourcePath,
+            textOffset: textOffset.map { max(0, $0) },
+            comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+        )
+        var pending = pendingProgress
+        pending[id] = stored
+        try progressWriter(JSONEncoder().encode(pending), progressIndex)
+        pendingProgress = pending
+        books = Self.applying([id: stored], to: books)
+        cachedBooks = books
+        return ProgressUpdateResult(books: books, didPersist: true)
     }
 
     func updateIntroduction(id: String, text: String) throws -> [LocalBook] {
@@ -641,6 +674,74 @@ actor LocalBookLibraryWorker {
             throw error
         }
     }
+
+    struct EPUBCatalogRefreshContext: Sendable {
+        let contentsURL: URL
+        let existingBook: LocalBook
+    }
+
+    func epubCatalogRefreshContext(id: String, force: Bool) throws -> EPUBCatalogRefreshContext? {
+        let books = try load()
+        guard let book = books.first(where: { $0.id == id }), book.format == .epub else {
+            return nil
+        }
+        if !force && (book.epubCatalogVersion ?? 0) >= EPUBPublicationParser.currentCatalogVersion {
+            return nil
+        }
+        let contentsURL = directory(id).appendingPathComponent("contents", isDirectory: true)
+        guard manager.fileExists(atPath: contentsURL.path) else {
+            throw LocalBookImportError.invalid("书籍内容目录不存在，无法刷新目录。")
+        }
+        return EPUBCatalogRefreshContext(contentsURL: contentsURL, existingBook: book)
+    }
+
+    static func validateEPUBCatalogCandidate(
+        existing: LocalBook,
+        candidateNavigation: [LocalBook.Chapter],
+        contentsURL: URL
+    ) throws {
+        if !existing.navigation.isEmpty && candidateNavigation.isEmpty {
+            throw LocalBookImportError.invalid("重新解析出的目录为空，已保留原目录。")
+        }
+        var existingReadableDocs = Set<String>()
+        var existingReadableFragmentPaths = Set<String>()
+        for entry in existing.navigation {
+            guard let target = try? LocalBookFiles.resource(entry.path, in: contentsURL),
+                  FileManager.default.fileExists(atPath: target.path) else { continue }
+            let doc = String(LocalBookFiles.documentPath(entry.path))
+            existingReadableDocs.insert(doc)
+            if entry.path.contains("#") {
+                existingReadableFragmentPaths.insert(entry.path)
+            }
+        }
+        guard !existingReadableDocs.isEmpty else { return }
+        var candidateBook = existing
+        candidateBook.navigation = candidateNavigation
+        let candidateEntries = candidateBook.catalogEntries
+        let candidateDocs = Set(candidateEntries.map { String(LocalBookFiles.documentPath($0.path)) })
+        let missingDocs = existingReadableDocs.subtracting(candidateDocs)
+        let candidateExactPaths = Set(candidateEntries.map(\.path))
+        let missingAnchors = existingReadableFragmentPaths.subtracting(candidateExactPaths)
+        let missingCount = missingDocs.count + missingAnchors.count
+        guard missingCount == 0 else {
+            throw LocalBookImportError.invalid("新目录缺少原有可读章节（\(missingCount) 处），已保留原目录。")
+        }
+    }
+
+    func commitRefreshedEPUBCatalog(
+        id: String,
+        navigation: [LocalBook.Chapter],
+        version: Int
+    ) throws -> [LocalBook] {
+        var latest = try load()
+        guard let index = latest.firstIndex(where: { $0.id == id }), latest[index].format == .epub else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        latest[index].navigation = navigation
+        latest[index].epubCatalogVersion = version
+        try save(latest)
+        return latest
+    }
 }
 
 @MainActor
@@ -655,6 +756,7 @@ final class LocalBookLibrary: ObservableObject {
     @Published private(set) var hasLoadedOnce = false
     private let worker: LocalBookLibraryWorker
     private var activeImports = 0
+    private var epubCatalogRefreshTasks: [String: Task<Bool, Error>] = [:]
     /// 书库目录：默认 Application Support/LocalBooks；测试注入临时目录。
     let rootURL: URL
 
@@ -696,12 +798,32 @@ final class LocalBookLibrary: ObservableObject {
     func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
 
     func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
-                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit) async throws -> LocalBook {
-        let updated = try await worker.saveSharedProgress(expected: expected, chapter: chapter, progression: progression,
-            resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, permit: permit)
-        guard let saved = updated.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
-        LastActualReadingStore.shared.record(bookID: saved.id, sourceID: "", mediaKind: comicPageOffset != nil ? "comic" : "text", isLocal: true)
-        books = updated
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async throws -> LocalBook {
+        let result = try await worker.saveSharedProgress(
+            expected: expected,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            permit: permit,
+            eventTime: eventTime,
+            readingUpdateSource: readingUpdateSource
+        )
+        guard let saved = result.books.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
+        if result.didPersist {
+            LastActualReadingStore.shared.record(
+                bookID: saved.id,
+                sourceID: "",
+                mediaKind: comicPageOffset != nil ? "comic" : "text",
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
+            )
+            books = result.books
+        }
         return saved
     }
     func exportBackup(to directory: URL, premiumGate: PremiumGate? = nil) async throws -> URL {
@@ -838,18 +960,35 @@ final class LocalBookLibrary: ObservableObject {
         publishRestoredBatch(try await worker.applyRestoredProgressBatch(records))
     }
 
-    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false) async {
+    @discardableResult
+    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false, eventTime: Date = Date(), readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async -> Bool {
         do {
-            let updated = try await worker.updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+            let result = try await worker.updateProgress(
+                id: id,
+                chapter: chapter,
+                progression: progression,
+                resourcePath: resourcePath,
+                textOffset: textOffset,
+                comicPageOffset: comicPageOffset,
+                eventTime: eventTime,
+                readingUpdateSource: readingUpdateSource
+            )
+            guard result.didPersist else { return false }
             LastActualReadingStore.shared.record(
                 bookID: id,
                 sourceID: "",
                 mediaKind: comicPageOffset != nil ? "comic" : "text",
-                isLocal: true
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
             )
-            if refreshShelf { books = updated } else { onReadingChange?() }
+            if refreshShelf { books = result.books } else { onReadingChange?() }
+            return true
         }
-        catch { errorMessage = "阅读进度保存失败：\(error.localizedDescription)" }
+        catch {
+            errorMessage = "阅读进度保存失败：\(error.localizedDescription)"
+            return false
+        }
     }
     func updateIntroduction(id: String, text: String) async throws {
         books = try await worker.updateIntroduction(id: id, text: text)
@@ -908,6 +1047,53 @@ final class LocalBookLibrary: ObservableObject {
             allowUnmatchedFallback: allowUnmatchedFallback,
             legacyCompatibility: legacyCompatibility
         )
+    }
+
+    /// Lazily upgrades legacy EPUB navigation metadata once per book when needed.
+    /// Failures preserve the original index, chapters, progress, bookmarks, and notes.
+    func refreshEPUBCatalogIfNeeded(id: String) async {
+        _ = try? await performEPUBCatalogRefresh(id: id, force: false)
+    }
+
+    /// Manually re-parses an EPUB's navigation hierarchy without altering spine, fonts, or reading progress.
+    @discardableResult
+    func rebuildEPUBCatalog(id: String) async throws -> Bool {
+        try await performEPUBCatalogRefresh(id: id, force: true)
+    }
+
+    private func performEPUBCatalogRefresh(id: String, force: Bool) async throws -> Bool {
+        if let existingTask = epubCatalogRefreshTasks[id] {
+            return try await existingTask.value
+        }
+        let worker = self.worker
+        let task = Task<Bool, Error> {
+            guard let context = try await worker.epubCatalogRefreshContext(id: id, force: force) else {
+                return false
+            }
+            let navResult = try await Task.detached(priority: .utility) {
+                try EPUBPublicationParser.parseNavigation(at: context.contentsURL)
+            }.value
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: context.existingBook,
+                candidateNavigation: navResult.navigation,
+                contentsURL: context.contentsURL
+            )
+            let updatedBooks = try await worker.commitRefreshedEPUBCatalog(
+                id: id,
+                navigation: navResult.navigation,
+                version: EPUBPublicationParser.currentCatalogVersion
+            )
+            #if DEBUG
+            let volumeCount = navResult.navigation.filter { !($0.volumeTitle?.isEmpty ?? true) }.count
+            let entryCount = updatedBooks.first(where: { $0.id == id })?.catalogEntries.count ?? 0
+            print("[EPUBCatalogRefresh] idPrefix=\(id.prefix(8)) nav=\(navResult.navigation.count) withVolume=\(volumeCount) entries=\(entryCount) force=\(force)")
+            #endif
+            self.books = updatedBooks
+            return true
+        }
+        epubCatalogRefreshTasks[id] = task
+        defer { epubCatalogRefreshTasks[id] = nil }
+        return try await task.value
     }
     @discardableResult func remove(_ book: LocalBook) async -> Bool {
         do {

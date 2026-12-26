@@ -78,7 +78,12 @@ private struct LocalBookDetailHost: View {
             onOpenLocalReader: onOpenReader
         )
             .task {
-                guard let book = viewModel.localBook, book.format == .pdf,
+                guard let book = viewModel.localBook else { return }
+                if book.format == .epub {
+                    await library.refreshEPUBCatalogIfNeeded(id: book.id)
+                    return
+                }
+                guard book.format == .pdf,
                       viewModel.chapterListViewModel?.chapters.isEmpty != false else { return }
                 let pages = await Task.detached(priority: .userInitiated) {
                     LocalBookReaderView.pdfCatalog(for: book)

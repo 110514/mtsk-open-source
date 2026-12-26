@@ -57,7 +57,9 @@ extension DrawerSidebar {
                             .appFont(size: 15, weight: isChecked(item) ? .medium : .regular)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        if let count = menuCount(for: item) {
+                        if showsProBadge(for: item) {
+                            PremiumFeatureBadge()
+                        } else if let count = menuCount(for: item) {
                             Text("\(count)").appFont(size: 12)
                         } else if isChecked(item) {
                             Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))

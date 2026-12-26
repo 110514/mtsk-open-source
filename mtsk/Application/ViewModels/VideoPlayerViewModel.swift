@@ -75,6 +75,7 @@ final class VideoPlayerViewModel: ObservableObject {
     private var pendingSeek: TimeInterval?
     private var lastPositionSave = Date.distantPast
     private var isStopped = false
+    private var actualReadingGate = ActualReadingSessionGate()
     private var currentStream: VideoStream?
 
     init(
@@ -175,6 +176,9 @@ final class VideoPlayerViewModel: ObservableObject {
 
     func start() async {
         isStopped = false
+        if !actualReadingGate.isActive {
+            actualReadingGate.reset(active: true)
+        }
         accessFailure = nil
         // 只有一集时目录还没来，先取目录才知道从哪一集播；多集的种子可能只是「当前集 + 下一集」的开头前缀
         //（`readerOpeningPrefix`），先起播，再在后台换成完整目录。
@@ -222,14 +226,21 @@ final class VideoPlayerViewModel: ObservableObject {
     }
 
     /// 离开播放页：记住位置、停掉网络与解码。
-    func stop() {
+    func stop(eventTime: Date = Date()) {
+        let exitLocator = actualReadingGate.invalidateCapturingProgressSaveSource() == .actualReading
+            ? captureProgressLocator(at: eventTime)
+            : nil
         isStopped = true
-        savePosition(force: true)
+        if exitLocator != nil {
+            savePosition(force: true)
+        }
         loadTask?.cancel()
         player.pause()
         player.replaceCurrentItem(with: nil)
         playbackOwnership.releaseAndDeactivateSession(playbackClaim)
-        Task { await saveProgress() }
+        if let exitLocator {
+            Task { await saveProgress(exitLocator: exitLocator) }
+        }
     }
 
     // MARK: - 控制
@@ -445,10 +456,24 @@ final class VideoPlayerViewModel: ObservableObject {
         case .playing:
             phase = .playing
             playbackOwnership.claim(playbackClaim)
+            confirmActualVideoReadingIfPlaying()
         case .waitingToPlayAtSpecifiedRate: phase = .buffering
         case .paused: phase = player.currentItem?.status == .readyToPlay ? .paused : phase
         @unknown default: break
         }
+    }
+
+    func confirmActualVideoReadingIfPlaying(eventTime: Date = Date()) {
+        guard !isStopped, player.currentItem != nil, hasPlayableChapter,
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: currentChapter.sourceID,
+            mediaKind: "video",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
     }
 
     private func refreshDuration() {
@@ -521,18 +546,46 @@ final class VideoPlayerViewModel: ObservableObject {
     /// 没有进度保存能力（例如预览播放）时不提供加入书架。
     var supportsBookshelf: Bool { saveReadingProgressUseCase != nil }
 
-    func saveProgress() async {
-        let belongsToShelf = isPersistedBookshelfEntry || defaults.bool(forKey: "bs_autoAddOnRead")
-        let readingEventTime = Date()
-        let readingSourceID = currentChapter.sourceID
-        guard (try? await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)) == true else { return }
-        LastActualReadingStore.shared.record(
+    private func captureProgressLocator(at eventTime: Date = Date()) -> ReaderLocator? {
+        let chapter = currentChapter
+        guard !chapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // 自动入架可能早于播放器完成续播定位。
+        let offset = pendingSeek ?? currentTime
+        return ReaderLocator.legacy(
             bookID: bookID,
-            sourceID: readingSourceID,
-            mediaKind: "video",
-            isLocal: false,
-            lastReadAt: readingEventTime
+            sourceID: chapter.sourceID,
+            chapterID: chapter.id,
+            chapterURL: chapter.url,
+            chapterTitle: chapter.title,
+            chapterIndex: chapter.index,
+            offset: offset,
+            updatedAt: eventTime
         )
+    }
+
+    func saveProgress(exitLocator: ReaderLocator? = nil) async {
+        let locator: ReaderLocator
+        if let exitLocator {
+            locator = exitLocator
+        } else {
+            guard !isStopped,
+                  actualReadingGate.canRecordProgressSave(source: .actualReading),
+                  let captured = captureProgressLocator(at: Date()) else { return }
+            locator = captured
+        }
+        let belongsToShelf = isPersistedBookshelfEntry || defaults.bool(forKey: "bs_autoAddOnRead")
+        guard (try? await persistProgress(locator: locator, isInBookshelf: belongsToShelf, shouldCacheCover: false)) == true else { return }
+        // 退场保存只落盘旧会话的最终播放位置，不再重新写入实际阅读记录抢占新会话。
+        if exitLocator == nil, !isStopped, actualReadingGate.canRecordProgressSave(source: .actualReading) {
+            LastActualReadingStore.shared.record(
+                bookID: bookID,
+                sourceID: locator.sourceID,
+                mediaKind: "video",
+                isLocal: false,
+                lastReadAt: locator.updatedAt,
+                source: .actualReading
+            )
+        }
         // 数据库对书架标记只升不降，这里也只升不降：并发的加入书架不会被旧保存冲掉。
         if belongsToShelf { didJoinBookshelf() }
     }
@@ -540,9 +593,12 @@ final class VideoPlayerViewModel: ObservableObject {
     /// 试看转入书架：用当前选集与播放位置写一次带书架标记的进度。
     func addToBookshelf() async throws {
         guard !isAddingToBookshelf, !isPersistedBookshelfEntry else { return }
+        guard let locator = captureProgressLocator() else {
+            throw ReaderError.storageFailure("选集还在加载，请稍后再加入书架。")
+        }
         isAddingToBookshelf = true
         defer { isAddingToBookshelf = false }
-        guard try await persistProgress(isInBookshelf: true, shouldCacheCover: true) else {
+        guard try await persistProgress(locator: locator, isInBookshelf: true, shouldCacheCover: true) else {
             throw ReaderError.storageFailure("选集还在加载，请稍后再加入书架。")
         }
         didJoinBookshelf()
@@ -554,44 +610,30 @@ final class VideoPlayerViewModel: ObservableObject {
         BookshelfChangeEvent.post(.bookUpserted(bookID: bookID))
     }
 
-    /// - Returns: 是否真的写了（无保存能力或选集地址为空时为 false）。
-    private func persistProgress(isInBookshelf: Bool, shouldCacheCover: Bool) async throws -> Bool {
+    /// - Returns: 是否真的写了（无保存能力时为 false）。
+    private func persistProgress(locator: ReaderLocator, isInBookshelf: Bool, shouldCacheCover: Bool) async throws -> Bool {
         let previous = progressWriteTail
         let write = Task { @MainActor [weak self] () throws -> Bool in
             await previous?.value
-            return try await self?.writeProgress(isInBookshelf: isInBookshelf, shouldCacheCover: shouldCacheCover) ?? false
+            return try await self?.writeProgress(locator: locator, isInBookshelf: isInBookshelf, shouldCacheCover: shouldCacheCover) ?? false
         }
         progressWriteTail = Task { _ = try? await write.value }
         return try await write.value
     }
 
-    private func writeProgress(isInBookshelf: Bool, shouldCacheCover: Bool) async throws -> Bool {
+    private func writeProgress(locator: ReaderLocator, isInBookshelf: Bool, shouldCacheCover: Bool) async throws -> Bool {
         guard let saveReadingProgressUseCase else { return false }
-        let chapter = currentChapter
-        guard !chapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        // 自动入架可能早于播放器完成续播定位。
-        let offset = pendingSeek ?? currentTime
-        let locator = ReaderLocator.legacy(
-            bookID: bookID,
-            sourceID: chapter.sourceID,
-            chapterID: chapter.id,
-            chapterURL: chapter.url,
-            chapterTitle: chapter.title,
-            chapterIndex: chapter.index,
-            offset: offset,
-            updatedAt: Date()
-        )
         try await saveReadingProgressUseCase.execute(
             bookID: bookID,
             bookTitle: bookTitle,
             bookAuthor: bookAuthor,
             coverURL: bookCoverURL,
-            chapterURL: chapter.url,
-            chapterTitle: chapter.title,
-            offset: offset,
+            chapterURL: locator.chapterURL,
+            chapterTitle: locator.chapterTitle,
+            offset: locator.scrollOffset,
             locator: locator,
             isInBookshelf: isInBookshelf,
-            updatedAt: Date(),
+            updatedAt: locator.updatedAt,
             shouldCacheCover: shouldCacheCover
         )
         return true

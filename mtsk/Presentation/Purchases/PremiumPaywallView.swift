@@ -29,7 +29,7 @@ struct PremiumPaywallView: View {
                     Image(systemName: "book.closed")
                         .font(.system(size: 28, weight: .light)).foregroundStyle(Color.skin(.appTint))
                     Text("让阅读与听书更合心意").font(.title2.weight(.semibold))
-                    Text("解锁多人朗读、自定义第三方语音，以及专属主题、字体与云端备份。")
+                    Text("解锁多人朗读、自定义第三方语音，以及专属主题、字体、局域网阅读与云端备份。")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 12)
@@ -159,7 +159,7 @@ struct PremiumPaywallView: View {
         } footer: {
             switch entitlement {
             case .pro:
-                Text(String(localized: "一次购买，永久使用。解锁多人朗读、自定义第三方听书语音与语音包，以及主题、字体与备份等权益。退款后恢复默认设置，已导入的文件会保留。"))
+                Text(String(localized: "一次购买，永久使用。解锁多人朗读、自定义第三方听书语音与语音包，以及主题、字体、局域网阅读与备份等权益。退款后恢复默认设置，已导入的文件会保留。"))
             case .aiListening:
                 Text("使用内置的官方听书模型朗读。iOS 系统朗读始终免费。")
             }

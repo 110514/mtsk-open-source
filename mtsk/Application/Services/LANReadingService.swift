@@ -50,6 +50,7 @@ final class LANReadingService: ObservableObject {
 
     private let library: LocalBookLibrary
     private let makeOnlineReading: @MainActor () -> LANOnlineReading?
+    private let premiumGate: PremiumGate?
     private var online: LANOnlineReading?
 
     private enum Registration {
@@ -83,10 +84,12 @@ final class LANReadingService: ObservableObject {
 
     init(
         library: LocalBookLibrary,
-        makeOnlineReading: @escaping @MainActor () -> LANOnlineReading?
+        makeOnlineReading: @escaping @MainActor () -> LANOnlineReading?,
+        premiumGate: PremiumGate? = nil
     ) {
         self.library = library
         self.makeOnlineReading = makeOnlineReading
+        self.premiumGate = premiumGate
         customHost = UserDefaults.standard.string(forKey: Self.hostKey)
         if let saved = UserDefaults.standard.object(forKey: Self.portKey) as? Int {
             customPort = UInt16(exactly: saved)
@@ -210,12 +213,22 @@ final class LANReadingService: ObservableObject {
         return nil
     }
 
+    private var activeGate: PremiumGate? { premiumGate ?? PremiumGate.current }
+
+    var isEntitlementAllowed: Bool {
+        activeGate?.allows(.lanReading) ?? true
+    }
+
     func setSharingEnabled(_ enabled: Bool) {
         if enabled { start() } else { stop() }
     }
 
     func start() {
         guard !isSharing else { return }
+        if let gate = activeGate, !gate.allows(.lanReading) {
+            errorMessage = PremiumRequiredError(feature: .lanReading).errorDescription
+            return
+        }
         if server != nil { stop() }
         errorMessage = nil
         addresses = LocalWiFiTransferServer.localWiFiIPv4Addresses()
@@ -360,6 +373,10 @@ final class LANReadingService: ObservableObject {
         default: break
         }
         guard running, let active = activePermit else { return .problem(503, "手机上已停止共享。") }
+        if let gate = activeGate, !gate.allows(.lanReading) {
+            stop()
+            return .problem(403, "局域网阅读需要 Pro 终身版。")
+        }
         if request.route.hasPrefix("/api/v1/cover/") {
             let publicID = String(request.route.dropFirst("/api/v1/cover/".count))
             if let image = await coverPayload(for: publicID) { return .init(image.0, mime: image.1) }

@@ -54,7 +54,9 @@ extension DrawerSidebar {
                         Image(systemName: menuSymbol(for: item)).font(.system(size: 16)).frame(width: 22)
                         Text(menuTitle(for: item)).appFont(size: 15).lineLimit(1)
                         Spacer(minLength: 4)
-                        if let count = menuCount(for: item) { Text("\(count)").appFont(size: 12) }
+                        if showsProBadge(for: item) {
+                            PremiumFeatureBadge()
+                        } else if let count = menuCount(for: item) { Text("\(count)").appFont(size: 12) }
                     }
                     .foregroundStyle(isChecked(item) ? InkPaper.accent : InkPaper.ink)
                     .padding(.horizontal, 12).frame(minHeight: 48)

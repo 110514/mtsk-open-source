@@ -87,6 +87,10 @@ struct CatalogPageView: View {
     @State private var canScrollChapters = true
     /// 阅读器全屏书签：独立展示顺序（默认维持传入顺序，不持久化）。
     @State private var isBookmarksReversed = false
+    /// 用户手动切换过的展开卷集合（仅在当前目录代次生效；未手动切换时默认仅展开在读卷或第一卷）。
+    @State private var hasCustomExpandedState = false
+    @State private var customExpandedVolumeIDs: Set<String> = []
+    @State private var expandedStateGeneration: UUID?
     /// 定位在读时，当前搜索结果隐藏了在读章节的确认弹窗。
     @State private var showingLocateClearSearchAlert = false
     /// 笔记「查看」只读弹窗的目标条目。
@@ -108,16 +112,34 @@ struct CatalogPageView: View {
     private var readingColor: Color { accent }
 
     var body: some View {
-        let rows = displayRows
+        let volumeStructure = displayProjection.volumeStructure(snapshot: catalogSnapshot, chapters: chapters)
         let numbering = displayProjection.continuousNumbering(snapshot: catalogSnapshot, chapters: chapters)
+        let structureGeneration = displayProjection.structureGeneration(snapshot: catalogSnapshot, chapters: chapters)
         let resolvedCurrentID = CatalogChapterIdentity.resolveCurrentChapterID(
             currentChapterID: currentChapterID,
             snapshot: catalogSnapshot,
             chapters: chapters
         )
+        let effectiveExpandedVolumeIDs = resolvedExpandedVolumeIDs(
+            structure: volumeStructure,
+            generation: structureGeneration,
+            resolvedCurrentID: resolvedCurrentID
+        )
+        let sections = displayProjection.sections(
+            snapshot: catalogSnapshot,
+            chapters: chapters,
+            keyword: debouncedSearchText,
+            reversed: isReversed,
+            conversionMode: conversionMode,
+            expandedVolumeIDs: effectiveExpandedVolumeIDs,
+            currentChapterID: resolvedCurrentID
+        )
         let currentIndex = resolvedCurrentChapterIndex(for: resolvedCurrentID)
         let unifiedContent = unifiedPageContent(
-            rows: rows,
+            sections: sections,
+            volumeStructure: volumeStructure,
+            structureGeneration: structureGeneration,
+            effectiveExpandedVolumeIDs: effectiveExpandedVolumeIDs,
             currentIndex: currentIndex,
             resolvedCurrentID: resolvedCurrentID,
             numbering: numbering
@@ -143,7 +165,12 @@ struct CatalogPageView: View {
         }
         .alert("在读章节不在当前搜索结果中", isPresented: $showingLocateClearSearchAlert) {
             Button("清除搜索并定位") {
-                clearSearchAndLocateCurrent()
+                clearSearchAndLocateCurrent(
+                    structure: volumeStructure,
+                    generation: structureGeneration,
+                    resolvedCurrentID: resolvedCurrentID,
+                    currentExpanded: effectiveExpandedVolumeIDs
+                )
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -219,13 +246,16 @@ struct CatalogPageView: View {
 
     @ViewBuilder
     private func unifiedPageContent(
-        rows: [ChapterCatalogSnapshot.Row],
+        sections: [CatalogDisplaySection],
+        volumeStructure: CatalogVolumeStructure,
+        structureGeneration: UUID,
+        effectiveExpandedVolumeIDs: Set<String>,
         currentIndex: Int?,
         resolvedCurrentID: String?,
         numbering: CatalogContinuousNumbering
     ) -> some View {
         let appearance = CatalogAppearanceKind.active
-        let hasChapters = !rows.isEmpty
+        let hasChapters = !sections.isEmpty
         VStack(spacing: 0) {
             header(appearance: appearance)
             if showsCatalogList && searchExpanded {
@@ -238,7 +268,10 @@ struct CatalogPageView: View {
                     annotationContent
                 } else {
                     chapterViewport(
-                        rows: rows,
+                        sections: sections,
+                        volumeStructure: volumeStructure,
+                        structureGeneration: structureGeneration,
+                        effectiveExpandedVolumeIDs: effectiveExpandedVolumeIDs,
                         hasChapters: hasChapters,
                         currentIndex: currentIndex,
                         resolvedCurrentID: resolvedCurrentID,
@@ -348,7 +381,10 @@ struct CatalogPageView: View {
 
     @ViewBuilder
     private func chapterViewport(
-        rows: [ChapterCatalogSnapshot.Row],
+        sections: [CatalogDisplaySection],
+        volumeStructure: CatalogVolumeStructure,
+        structureGeneration: UUID,
+        effectiveExpandedVolumeIDs: Set<String>,
         hasChapters: Bool,
         currentIndex: Int?,
         resolvedCurrentID: String?,
@@ -359,17 +395,24 @@ struct CatalogPageView: View {
         let effectiveCollapsed = isQuickBarCollapsed && !searchExpanded && hasChapters && canScrollChapters
         ZStack(alignment: .top) {
             chapterBody(
-                rows: rows,
+                sections: sections,
+                volumeStructure: volumeStructure,
+                structureGeneration: structureGeneration,
+                effectiveExpandedVolumeIDs: effectiveExpandedVolumeIDs,
                 currentIndex: currentIndex,
                 resolvedCurrentID: resolvedCurrentID,
                 numbering: numbering,
-                topOverlayInset: shouldShowQuickBar ? Self.quickBarHeight : 0
+                topOverlayInset: shouldShowQuickBar ? Self.quickBarHeight : 0,
+                isQuickBarEffectivelyCollapsed: effectiveCollapsed
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if shouldShowQuickBar {
                 quickActionBar(
-                    rows: rows,
+                    sections: sections,
+                    volumeStructure: volumeStructure,
+                    structureGeneration: structureGeneration,
+                    effectiveExpandedVolumeIDs: effectiveExpandedVolumeIDs,
                     hasChapters: hasChapters,
                     resolvedCurrentID: resolvedCurrentID,
                     numbering: numbering,
@@ -387,11 +430,15 @@ struct CatalogPageView: View {
 
     @ViewBuilder
     private func chapterBody(
-        rows: [ChapterCatalogSnapshot.Row],
+        sections: [CatalogDisplaySection],
+        volumeStructure: CatalogVolumeStructure,
+        structureGeneration: UUID,
+        effectiveExpandedVolumeIDs: Set<String>,
         currentIndex: Int?,
         resolvedCurrentID: String?,
         numbering: CatalogContinuousNumbering,
-        topOverlayInset: CGFloat
+        topOverlayInset: CGFloat,
+        isQuickBarEffectivelyCollapsed: Bool
     ) -> some View {
         if isLoading, chapters.isEmpty {
             loadingContent
@@ -399,23 +446,40 @@ struct CatalogPageView: View {
         } else if let errorMessage, !errorMessage.isEmpty, chapters.isEmpty {
             errorContent(errorMessage)
                 .padding(.top, topOverlayInset)
-        } else if rows.isEmpty {
+        } else if sections.isEmpty {
             emptyContent
                 .padding(.top, topOverlayInset)
         } else {
             chapterContent(
-                rows: rows,
+                sections: sections,
+                hasVolumes: volumeStructure.hasCollapsibleVolumes,
                 currentIndex: currentIndex,
                 resolvedCurrentID: resolvedCurrentID,
-                displayNumbersByOffset: numbering.numbersByOffset,
-                topOverlayInset: topOverlayInset
+                displayNumbersByOffset: displayProjection.displayNumbersByOffset(
+                    snapshot: catalogSnapshot,
+                    chapters: chapters,
+                    numbering: numbering,
+                    structure: volumeStructure
+                ),
+                topOverlayInset: topOverlayInset,
+                isQuickBarEffectivelyCollapsed: isQuickBarEffectivelyCollapsed,
+                onToggleVolume: { volumeID in
+                    toggleVolume(
+                        volumeID,
+                        generation: structureGeneration,
+                        currentExpanded: effectiveExpandedVolumeIDs
+                    )
+                }
             )
             .modifier(ReaderCatalogAccessibilityRefreshModifier(onRefresh: (onRefresh != nil && !isLoading) ? onRefresh : nil))
         }
     }
 
     private func quickActionBar(
-        rows: [ChapterCatalogSnapshot.Row],
+        sections: [CatalogDisplaySection],
+        volumeStructure: CatalogVolumeStructure,
+        structureGeneration: UUID,
+        effectiveExpandedVolumeIDs: Set<String>,
         hasChapters: Bool,
         resolvedCurrentID: String?,
         numbering: CatalogContinuousNumbering,
@@ -424,11 +488,7 @@ struct CatalogPageView: View {
         let totalReadableCount = numbering.readableChapterCount
         let matchedReadableCount: Int = {
             guard isSearchKeywordActive else { return totalReadableCount }
-            return rows.reduce(into: 0) { count, row in
-                if chapters.indices.contains(row.offset), !chapters[row.offset].isVolume {
-                    count += 1
-                }
-            }
+            return sections.reduce(0) { $0 + $1.items.count }
         }()
         let statusText: String = {
             if isLoading, chapters.isEmpty {
@@ -445,7 +505,7 @@ struct CatalogPageView: View {
         let actionForeground: Color = appearance == .classic ? Color.primary : InkPaper.inkSecondary
         let countForeground: Color = appearance == .classic ? secondaryText : InkPaper.inkSecondary
         let dividerColor: Color = appearance == .classic ? Color(uiColor: .separator).opacity(0.45) : InkPaper.hairline
-        let reverseDisabled = rows.count < 2
+        let reverseDisabled = sections.count < 2 && (sections.first?.items.count ?? 0) < 2
         let locateDisabled = resolvedCurrentID == nil
         let edgeDisabled = !hasChapters || !canScrollChapters
 
@@ -494,7 +554,13 @@ struct CatalogPageView: View {
             if isReaderFullscreen || resolvedCurrentID != nil {
                 Button {
                     AppHaptics.light()
-                    handleLocateCurrentChapter(rows: rows, resolvedCurrentID: resolvedCurrentID)
+                    handleLocateCurrentChapter(
+                        sections: sections,
+                        structure: volumeStructure,
+                        generation: structureGeneration,
+                        resolvedCurrentID: resolvedCurrentID,
+                        currentExpanded: effectiveExpandedVolumeIDs
+                    )
                 } label: {
                     CatalogReaderQuickActionLabel(
                         systemImage: "scope",
@@ -595,22 +661,80 @@ struct CatalogPageView: View {
         scrollController.resetQuickBarScrollTracking(forceExpand: true)
     }
 
-    private func handleLocateCurrentChapter(
-        rows: [ChapterCatalogSnapshot.Row],
+    private func resolvedExpandedVolumeIDs(
+        structure: CatalogVolumeStructure,
+        generation: UUID,
         resolvedCurrentID: String?
+    ) -> Set<String> {
+        guard structure.hasCollapsibleVolumes else { return [] }
+        if hasCustomExpandedState, expandedStateGeneration == generation {
+            return customExpandedVolumeIDs
+        }
+        return structure.defaultExpandedVolumeIDs(currentChapterID: resolvedCurrentID)
+    }
+
+    private func toggleVolume(
+        _ volumeID: String,
+        generation: UUID,
+        currentExpanded: Set<String>
+    ) {
+        var next = currentExpanded
+        if next.contains(volumeID) {
+            next.remove(volumeID)
+        } else {
+            next.insert(volumeID)
+        }
+        customExpandedVolumeIDs = next
+        expandedStateGeneration = generation
+        hasCustomExpandedState = true
+    }
+
+    private func handleLocateCurrentChapter(
+        sections: [CatalogDisplaySection],
+        structure: CatalogVolumeStructure,
+        generation: UUID,
+        resolvedCurrentID: String?,
+        currentExpanded: Set<String>
     ) {
         guard let resolvedCurrentID else { return }
         expandQuickActionsIfNeeded()
-        if rows.contains(where: { $0.id == resolvedCurrentID }) {
-            scrollController.scrollToCurrentChapter(animated: !reduceMotion)
+        let containsTarget = sections.contains { section in
+            section.items.contains { $0.row.id == resolvedCurrentID }
+        }
+        if containsTarget {
+            if !isSearchKeywordActive,
+               let targetVolumeID = structure.volumeID(containingChapterID: resolvedCurrentID),
+               !currentExpanded.contains(targetVolumeID) {
+                var next = currentExpanded
+                next.insert(targetVolumeID)
+                customExpandedVolumeIDs = next
+                expandedStateGeneration = generation
+                hasCustomExpandedState = true
+                scrollController.requestCenterCurrentChapterOnNextSync(animated: !reduceMotion)
+            } else {
+                scrollController.scrollToCurrentChapter(animated: !reduceMotion)
+            }
         } else if isSearchKeywordActive {
             showingLocateClearSearchAlert = true
         }
     }
 
-    private func clearSearchAndLocateCurrent() {
+    private func clearSearchAndLocateCurrent(
+        structure: CatalogVolumeStructure,
+        generation: UUID,
+        resolvedCurrentID: String?,
+        currentExpanded: Set<String>
+    ) {
         closeSearch()
         expandQuickActionsIfNeeded()
+        if let targetVolumeID = structure.volumeID(containingChapterID: resolvedCurrentID),
+           !currentExpanded.contains(targetVolumeID) {
+            var next = currentExpanded
+            next.insert(targetVolumeID)
+            customExpandedVolumeIDs = next
+            expandedStateGeneration = generation
+            hasCustomExpandedState = true
+        }
         scrollController.requestCenterCurrentChapterOnNextSync(animated: !reduceMotion)
     }
 
@@ -725,15 +849,17 @@ struct CatalogPageView: View {
 
     // MARK: - Chapter Content (UIKit 列表精确居中定位与惯性打断置顶/置底)
     private func chapterContent(
-        rows: [ChapterCatalogSnapshot.Row],
+        sections: [CatalogDisplaySection],
+        hasVolumes: Bool,
         currentIndex: Int?,
         resolvedCurrentID: String?,
         displayNumbersByOffset: [Int?],
-        topOverlayInset: CGFloat
+        topOverlayInset: CGFloat,
+        isQuickBarEffectivelyCollapsed: Bool,
+        onToggleVolume: @escaping (String) -> Void
     ) -> some View {
         let isInk = CatalogAppearanceKind.active.usesInkLayout
         let usesPaperRows = CatalogAppearanceKind.active.usesFlatPaper
-        let hasVolumes = catalogHasVolumes
         let isSearchActive = isSearchKeywordActive
         let generationToken = displayProjection.generationToken(
             snapshot: catalogSnapshot,
@@ -743,7 +869,7 @@ struct CatalogPageView: View {
         )
 
         var table = CatalogChapterTableView(
-            rows: rows,
+            sections: sections,
             chapters: chapters,
             snapshot: catalogSnapshot,
             generationKey: generationToken,
@@ -761,12 +887,14 @@ struct CatalogPageView: View {
             accentColor: readingColor,
             controller: scrollController,
             onSelectChapter: onSelectChapter,
+            onToggleVolume: onToggleVolume,
             onRefresh: onRefresh,
             onEdgeTargetChange: { goesToTop in
                 edgeTargetIsTop = goesToTop
             },
             displayNumbersByOffset: displayNumbersByOffset,
             topOverlayInset: topOverlayInset,
+            isQuickBarCollapsed: isQuickBarEffectivelyCollapsed,
             isInteractiveDismissing: isInteractiveDismissing,
             transitionGuard: isReaderFullscreen ? nil : transitionGuard,
             onQuickBarCollapsedChange: { collapsed in
@@ -1127,25 +1255,6 @@ struct CatalogPageView: View {
     }
 
     // MARK: - Helpers & Auto-scroll (香色闺阁机制: readingCpIndex >= 11 自动居中定位)
-    private var displayRows: [ChapterCatalogSnapshot.Row] {
-        if let catalogSnapshot {
-            return displayProjection.rows(
-                in: catalogSnapshot,
-                keyword: debouncedSearchText,
-                reversed: isReversed,
-                conversionMode: conversionMode
-            )
-        }
-        // Local/comic catalogs need neither canonical URLs nor normalized URL
-        // indexes. Keep their lightweight projection tied to retained storage.
-        return displayProjection.legacyRows(
-            in: chapters,
-            keyword: debouncedSearchText,
-            reversed: isReversed,
-            conversionMode: conversionMode
-        )
-    }
-
     private func markCatalogReadyIfNeeded(chapters count: Int) {
         guard let start = perfAppearedAt else { return }
         perfAppearedAt = nil
@@ -1174,11 +1283,6 @@ struct CatalogPageView: View {
         searchText = ""
         debouncedSearchText = ""
         searchExpanded = false
-    }
-
-    /// 目录里有没有卷（有卷时章节缩进一级）。遇到第一个卷就停。
-    private var catalogHasVolumes: Bool {
-        chapters.lazy.contains(where: \.isVolume)
     }
 }
 
@@ -1212,11 +1316,84 @@ final class CatalogDisplayProjection: ObservableObject {
     private var projectedRows: [ChapterCatalogSnapshot.Row] = []
     private var snapshotNumberingGeneration: UUID?
     private var snapshotNumbering: CatalogContinuousNumbering?
+    private var snapshotVolumeGeneration: UUID?
+    private var snapshotVolumeStructure: CatalogVolumeStructure?
     private var legacyChapters: [ChapterItem]?
     private var legacyGeneration = UUID()
     private var unfilteredLegacyRows: [ChapterCatalogSnapshot.Row] = []
     private var legacyNumbering: CatalogContinuousNumbering?
+    private var legacyVolumeStructure: CatalogVolumeStructure?
     private var legacyFirstOffsetByID: [String: Int] = [:]
+
+    func structureGeneration(
+        snapshot: ChapterCatalogSnapshot?,
+        chapters: [ChapterItem]
+    ) -> UUID {
+        if let snapshot { return snapshot.generation }
+        ensureLegacyCache(for: chapters)
+        return legacyGeneration
+    }
+
+    func volumeStructure(
+        snapshot: ChapterCatalogSnapshot?,
+        chapters: [ChapterItem]
+    ) -> CatalogVolumeStructure {
+        if let snapshot {
+            if snapshotVolumeGeneration != snapshot.generation || snapshotVolumeStructure == nil {
+                snapshotVolumeGeneration = snapshot.generation
+                snapshotVolumeStructure = CatalogVolumeStructure(
+                    chapters: snapshot.chapters,
+                    rows: snapshot.rows,
+                    usesSnapshotDisplayTitles: true
+                )
+            }
+            return snapshotVolumeStructure!
+        }
+        ensureLegacyCache(for: chapters)
+        if let legacyVolumeStructure {
+            return legacyVolumeStructure
+        }
+        let built = CatalogVolumeStructure(
+            chapters: chapters,
+            rows: unfilteredLegacyRows,
+            usesSnapshotDisplayTitles: false
+        )
+        legacyVolumeStructure = built
+        return built
+    }
+
+    /// Returns continuous 1-based numbers by offset from the shared `CatalogContinuousNumbering`.
+    func displayNumbersByOffset(
+        snapshot: ChapterCatalogSnapshot?,
+        chapters: [ChapterItem],
+        numbering: CatalogContinuousNumbering,
+        structure: CatalogVolumeStructure
+    ) -> [Int?] {
+        numbering.numbersByOffset
+    }
+
+    func sections(
+        snapshot: ChapterCatalogSnapshot?,
+        chapters: [ChapterItem],
+        keyword: String,
+        reversed: Bool,
+        conversionMode: Int = 0,
+        expandedVolumeIDs: Set<String>,
+        currentChapterID: String?
+    ) -> [CatalogDisplaySection] {
+        let structure = volumeStructure(snapshot: snapshot, chapters: chapters)
+        let numbering = continuousNumbering(snapshot: snapshot, chapters: chapters)
+        return structure.sections(
+            chapters: snapshot?.chapters ?? chapters,
+            numbering: numbering,
+            keyword: keyword,
+            reversed: reversed,
+            conversionMode: conversionMode,
+            expandedVolumeIDs: expandedVolumeIDs,
+            currentChapterID: currentChapterID,
+            hasFilteredTitles: snapshot?.hasFilteredTitles ?? false
+        )
+    }
 
     func generationToken(
         snapshot: ChapterCatalogSnapshot?,
@@ -1242,8 +1419,9 @@ final class CatalogDisplayProjection: ObservableObject {
     ) -> CatalogContinuousNumbering {
         if let snapshot {
             if snapshotNumberingGeneration != snapshot.generation || snapshotNumbering == nil {
+                let structure = volumeStructure(snapshot: snapshot, chapters: snapshot.chapters)
                 snapshotNumberingGeneration = snapshot.generation
-                snapshotNumbering = CatalogContinuousNumbering(chapters: snapshot.chapters)
+                snapshotNumbering = CatalogContinuousNumbering(chapters: snapshot.chapters, structure: structure)
             }
             return snapshotNumbering!
         }
@@ -1251,7 +1429,8 @@ final class CatalogDisplayProjection: ObservableObject {
         if let legacyNumbering {
             return legacyNumbering
         }
-        let built = CatalogContinuousNumbering(chapters: chapters)
+        let structure = volumeStructure(snapshot: nil, chapters: chapters)
+        let built = CatalogContinuousNumbering(chapters: chapters, structure: structure)
         legacyNumbering = built
         return built
     }
@@ -1325,7 +1504,8 @@ final class CatalogDisplayProjection: ObservableObject {
         guard !sameStorage else { return }
         legacyChapters = chapters
         legacyGeneration = UUID()
-        legacyNumbering = CatalogContinuousNumbering(chapters: chapters)
+        legacyNumbering = nil
+        legacyVolumeStructure = nil
         legacyFirstOffsetByID.removeAll(keepingCapacity: true)
         unfilteredLegacyRows = chapters.enumerated().map { offset, chapter in
             let id = chapter.id

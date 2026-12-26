@@ -67,15 +67,24 @@ public struct MTSKChapterTitleBlock: Equatable {
     public let lineSpacing: CGFloat
     public let alignment: NSTextAlignment
     let truncatesTail: Bool
+    public let attributedText: NSAttributedString
 
     /// 标题相对正文字号放大的倍数，参考番茄小说章首。
     public static let scale: CGFloat = 1.45
 
-    func attributedText(truncatingTail: Bool) -> NSAttributedString {
+    private static func makeAttributedText(
+        text: String,
+        font: UIFont,
+        syntheticStrokeWidth: CGFloat?,
+        kern: CGFloat,
+        lineSpacing: CGFloat,
+        alignment: NSTextAlignment,
+        truncatesTail: Bool
+    ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = alignment
         paragraph.lineSpacing = lineSpacing
-        paragraph.lineBreakMode = truncatingTail ? .byTruncatingTail : .byWordWrapping
+        paragraph.lineBreakMode = truncatesTail ? .byTruncatingTail : .byWordWrapping
         var attributes: [NSAttributedString.Key: Any] = [.font: font, .kern: kern, .paragraphStyle: paragraph]
         if let syntheticStrokeWidth {
             attributes[.strokeWidth] = syntheticStrokeWidth
@@ -83,8 +92,18 @@ public struct MTSKChapterTitleBlock: Equatable {
         return NSAttributedString(string: text, attributes: attributes)
     }
 
-    public var attributedText: NSAttributedString {
-        attributedText(truncatingTail: truncatesTail)
+    func attributedText(truncatingTail: Bool) -> NSAttributedString {
+        truncatingTail == truncatesTail
+            ? attributedText
+            : Self.makeAttributedText(
+                text: text,
+                font: font,
+                syntheticStrokeWidth: syntheticStrokeWidth,
+                kern: kern,
+                lineSpacing: lineSpacing,
+                alignment: alignment,
+                truncatesTail: truncatingTail
+            )
     }
 
     /// 在给定正文预留高度上限内解析上间距、文字高度与下间距，保证返回预留总高度不超过 `maxHeight`。
@@ -149,7 +168,8 @@ public struct MTSKChapterTitleBlock: Equatable {
             kern: kern,
             lineSpacing: lineSpacing,
             alignment: alignment,
-            truncatesTail: truncatesTail
+            truncatesTail: truncatesTail,
+            attributedText: attributedText
         )
 
         let framesetter = CTFramesetterCreateWithAttributedString(body as CFAttributedString)
@@ -179,6 +199,7 @@ public struct MTSKChapterTitleBlock: Equatable {
             reserved = lower
         }
         let metrics = cappedBlock.resolvedMetrics(maxHeight: reserved)
+        let nextTruncates = truncatesTail || metrics.textHeight < textHeight
         return Self(
             text: text,
             font: font,
@@ -190,7 +211,8 @@ public struct MTSKChapterTitleBlock: Equatable {
             kern: kern,
             lineSpacing: lineSpacing,
             alignment: alignment,
-            truncatesTail: truncatesTail || metrics.textHeight < textHeight
+            truncatesTail: nextTruncates,
+            attributedText: attributedText(truncatingTail: nextTruncates)
         )
     }
 
@@ -219,20 +241,16 @@ public struct MTSKChapterTitleBlock: Equatable {
         )
         let kern = CGFloat(style.wordSpacing)
         let lineSpacing = CGFloat(max(style.lineSpacing - standard.lineSpacing, 0))
-        let block = MTSKChapterTitleBlock(
+        let attributed = Self.makeAttributedText(
             text: trimmed,
             font: resolved.font,
             syntheticStrokeWidth: resolved.syntheticStrokeWidth,
-            anchorOffset: anchorOffset,
-            topSpacing: 0,
-            textHeight: 0,
-            bottomSpacing: 0,
             kern: kern,
             lineSpacing: lineSpacing,
             alignment: style.alignment,
             truncatesTail: false
         )
-        let bounds = block.attributedText.boundingRect(
+        let bounds = attributed.boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             context: nil
@@ -255,7 +273,8 @@ public struct MTSKChapterTitleBlock: Equatable {
             kern: kern,
             lineSpacing: lineSpacing,
             alignment: style.alignment,
-            truncatesTail: false
+            truncatesTail: false,
+            attributedText: attributed
         )
     }
 }

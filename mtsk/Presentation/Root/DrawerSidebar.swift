@@ -114,6 +114,7 @@ enum DrawerMenuItem: Identifiable, Hashable {
 
 struct DrawerSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var allowsLANReading = PremiumGate.current?.allows(.lanReading) ?? true
 
     let selectedShelf: BookshelfShelfSelection
     let defaultShelfCount: Int
@@ -146,6 +147,7 @@ struct DrawerSidebar: View {
 
     var body: some View {
         drawerSurfaceBackground(drawerBody)
+            .onReceive(PremiumGate.observedAccess(for: .lanReading)) { allowsLANReading = $0 }
     }
 
     /// 各主题只负责菜单内容与排版；抽屉表面材质由 `drawerSurfaceBackground()` 统一声明。
@@ -157,6 +159,10 @@ struct DrawerSidebar: View {
         case .dengxia: dengxiaBody
         case .yelan: yelanBody
         }
+    }
+
+    func showsProBadge(for item: DrawerMenuItem) -> Bool {
+        item == .lanReading && !allowsLANReading
     }
 
     func selectItem(_ item: DrawerMenuItem) {
@@ -233,6 +239,9 @@ struct DrawerSidebar: View {
                         .foregroundStyle(Color.white.opacity(0.92))
                 }
                 Spacer(minLength: 0)
+                if showsProBadge(for: item) {
+                    PremiumFeatureBadge()
+                }
             }
             .padding(.horizontal, AppSpacing.large)
             .frame(maxWidth: .infinity, minHeight: XiangseStyle.drawerRowHeight, alignment: .leading)
@@ -313,6 +322,9 @@ struct DrawerSidebar: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
+                if showsProBadge(for: item) {
+                    PremiumFeatureBadge()
+                }
             }
             .padding(.horizontal, AppSpacing.small + 2)
             .frame(maxWidth: .infinity, minHeight: XiangseStyle.drawerRowHeight, alignment: .leading)

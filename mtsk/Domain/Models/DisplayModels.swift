@@ -494,6 +494,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
     let bookUrl: String?
     let index: Int
     let isVolume: Bool
+    /// Optional parent volume/part title (e.g. EPUB nested TOC or TXT volume container).
+    let volumeTitle: String?
     /// Display text returned by the source's per-chapter TOC rule.
     let updateTime: String?
     /// Android BookChapter.variableMap carried by a chapter from TOC parsing
@@ -511,7 +513,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         index: Int,
         isVolume: Bool = false,
         updateTime: String? = nil,
-        ruleVariables: [String: String] = [:]
+        ruleVariables: [String: String] = [:],
+        volumeTitle: String? = nil
     ) {
         self.sourceID = sourceID
         self.title = title
@@ -521,6 +524,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         self.bookUrl = bookUrl
         self.index = index
         self.isVolume = isVolume
+        self.volumeTitle = volumeTitle
         self.updateTime = updateTime
         self.ruleVariables = ruleVariables
     }
@@ -538,7 +542,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
             index: index,
             isVolume: isVolume,
             updateTime: updateTime,
-            ruleVariables: variables
+            ruleVariables: variables,
+            volumeTitle: volumeTitle
         )
     }
 
@@ -551,6 +556,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         case bookUrl
         case index
         case isVolume
+        case volumeTitle
         case updateTime
         case ruleVariables
     }
@@ -567,6 +573,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         bookUrl = try container.decodeIfPresent(String.self, forKey: .bookUrl)
         index = try container.decode(Int.self, forKey: .index)
         isVolume = try container.decodeIfPresent(Bool.self, forKey: .isVolume) ?? false
+        volumeTitle = try container.decodeIfPresent(String.self, forKey: .volumeTitle)
         updateTime = try container.decodeIfPresent(String.self, forKey: .updateTime)
         ruleVariables = try container.decodeIfPresent([String: String].self, forKey: .ruleVariables) ?? [:]
     }

@@ -322,6 +322,7 @@ struct LocalTXTChapterCatalog {
         private var hasMatchedHeading = false
         private var consecutiveEmptyHeadings = 0
         private var pendingVolumeTitle: String?
+        private var activeVolumeTitle: String?
         private var baseChapterTitle = "正文"
         private var continuationPart = 0
         private var title = "正文"
@@ -417,13 +418,22 @@ struct LocalTXTChapterCatalog {
                         consecutiveEmptyHeadings += 1
                         if consecutiveEmptyHeadings == 1, LocalTXTChapterRuleDetector.isVolumeOnlyHeading(title) {
                             pendingVolumeTitle = title
+                            activeVolumeTitle = title
                         } else if consecutiveEmptyHeadings >= 2 {
                             pendingVolumeTitle = nil
+                            if chapters.isEmpty {
+                                activeVolumeTitle = nil
+                            }
                         }
+                    } else if LocalTXTChapterRuleDetector.isVolumeOnlyHeading(value) {
+                        activeVolumeTitle = value
                     }
                 } else {
                     try flush()
                     consecutiveEmptyHeadings = 0
+                    if LocalTXTChapterRuleDetector.isVolumeOnlyHeading(value) {
+                        activeVolumeTitle = value
+                    }
                 }
                 hasMatchedHeading = true
                 chapterStart = lineStart
@@ -505,7 +515,8 @@ struct LocalTXTChapterCatalog {
             }
             let name = "chapter-\(chapters.count).html"
             var chapter = LocalBook.Chapter(path: subdirectory.isEmpty ? name : "\(subdirectory)/\(name)",
-                                            title: title, sourceUTF16Offset: chapterStart)
+                                            title: title, sourceUTF16Offset: chapterStart,
+                                            volumeTitle: activeVolumeTitle)
             if output != nil {
                 let text = title + "\n" + paragraphs.joined(separator: "\n") + "\n"
                 let bytes = text.utf8

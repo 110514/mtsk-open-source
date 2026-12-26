@@ -69,28 +69,35 @@ enum ShelfResumeBook: Identifiable {
 
     static func latest(online: [BookshelfItemViewData], local: [LocalBook],
                        lastReading: LastActualReadingRecord?) -> Self? {
-        // 与冷启动共用实际阅读记录。更新书籍资料、刷新章节都可能改动 updatedAt。
-        if let record = lastReading {
-            if record.isLocal {
-                if let book = local.first(where: { $0.id == record.bookID }) { return .local(book) }
-            } else if let item = online.first(where: {
-                $0.bookID == record.bookID && !$0.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }) {
-                return .online(item)
-            }
-            // 最近阅读记录对应的书已不在当前书架或链接暂不可用时，继续向后回退，
-            // 不能因为这一条记录没匹配上就让顶部「阅读进度」卡片整体消失。
+        let onlineCandidates = online.map { item in
+            ShelfResumeCandidate(
+                id: .online(item.bookID),
+                bookID: item.bookID,
+                date: item.updatedAt,
+                hasPosition: !item.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
         }
-        // 旧版书库没有实际阅读记录时，仅从已保存进度的书里选择。
-        let books = online.lazy.map(Self.online)
-        let files = local.lazy.map(Self.local)
-        func newest(_ a: Self?, _ b: Self) -> Self? {
-            guard b.hasPosition else { return a }
-            guard let a else { return b }
-            if a.date == b.date { return a.id.key < b.id.key ? a : b }
-            return a.date > b.date ? a : b
+        let localCandidates = local.map { book in
+            ShelfResumeCandidate(
+                id: .local(book.id),
+                bookID: book.id,
+                date: book.lastReadAt ?? book.importedAt,
+                hasPosition: book.lastReadAt != nil
+            )
         }
-        return files.reduce(books.reduce(nil, newest), newest)
+        guard let selected = ShelfResumeSelector.selectLatest(
+            online: onlineCandidates,
+            local: localCandidates,
+            lastReading: lastReading
+        ) else {
+            return nil
+        }
+        switch selected {
+        case .online(let id):
+            return online.first(where: { $0.bookID == id }).map(Self.online)
+        case .local(let id):
+            return local.first(where: { $0.id == id }).map(Self.local)
+        }
     }
 }
 

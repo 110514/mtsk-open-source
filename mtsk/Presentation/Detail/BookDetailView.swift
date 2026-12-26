@@ -1888,7 +1888,7 @@ struct BookDetailView: View {
                                     allowAuthRetry: viewModel.accessFailure?.kind == .authentication
                                 )
                             }
-                        } else if let readerVM = await viewModel.makeReaderViewModel() {
+                        } else if let readerVM = await viewModel.makeReaderViewModel(startingAt: chapter) {
                             container.logger.log(
                                 "reader seed \(viewModel.lastSeedDiagnostic ?? "nil")",
                                 category: "reader"
