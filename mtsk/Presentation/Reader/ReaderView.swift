@@ -273,6 +273,7 @@ private struct ReaderScreen: View {
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var didRequestReaderExit = false
+    @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
     @State private var currentPageLocation: ReaderPageLocation = .initial
@@ -1025,6 +1026,12 @@ private struct ReaderScreen: View {
             .preferredColorScheme(readerPreferredColorScheme)
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
+        .alert("加入书架失败", isPresented: Binding(
+            get: { bookshelfSaveError != nil },
+            set: { if !$0 { bookshelfSaveError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { bookshelfSaveError = nil }
+        } message: { Text(bookshelfSaveError ?? "请稍后重试。") }
         .readerScopedColorScheme(readerPreferredColorScheme)
         .readerSystemStatusBar(isExiting: didRequestReaderExit, followsSystemAppearance: autoDarkMode,
                                menuVisible: isReaderChromeVisible, backgroundColor: readerBackgroundColor)
@@ -1722,8 +1729,26 @@ private struct ReaderScreen: View {
         }
     }
 
+    private func saveToBookshelf() {
+        guard !viewModel.isAddingToBookshelf else { return }
+        Task { @MainActor in
+            guard !viewModel.isPersistedBookshelfEntry else { return }
+            let source = legadoContentSource
+            let book = viewModel.readerBookReviewMetadata
+            do {
+                try await viewModel.addToBookshelf()
+                if let source {
+                    container.legadoAccessActionService.enqueueBookshelfEvent(.addBookShelf, source: source, book: book)
+                }
+                await showToast("已加入书架")
+            } catch {
+                bookshelfSaveError = error.localizedDescription
+            }
+        }
+    }
+
     private func exitReader(reason: String, emitHaptic: Bool = true) {
-        guard !didRequestReaderExit else { return }
+        guard !didRequestReaderExit, !viewModel.isAddingToBookshelf else { return }
         autoReadSession.end()
         if emitHaptic {
             AppHaptics.light()
@@ -1745,6 +1770,7 @@ private struct ReaderScreen: View {
 
     private var canHandleReaderSwipe: Bool {
         activePanel == nil
+            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isLoading
@@ -1755,6 +1781,7 @@ private struct ReaderScreen: View {
 
     private var canHandleChromeExitSwipe: Bool {
         activePanel == nil
+            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isSwitchingSource
@@ -2139,6 +2166,7 @@ private struct ReaderScreen: View {
             || pendingPaymentPayload != nil
             || recapState != nil
             || viewModel.sourceSwitchConflict != nil
+            || bookshelfSaveError != nil
             || typographyEditorSession != nil
             || appearanceManagerMode != nil
             || wallpaperPaywallFeature != nil
@@ -2468,7 +2496,11 @@ private struct ReaderScreen: View {
             onExportTXT: { exportBook(format: .txt) },
             onExportEPUB: { exportBook(format: .epub) },
             onDiagnostics: { copyDiagnosticsToPasteboard() },
-            onRetryCatalog: { Task { _ = await viewModel.reloadCatalog() } }
+            onRetryCatalog: { Task { _ = await viewModel.reloadCatalog() } },
+            onAddToBookshelf: saveToBookshelf,
+            isPersistedBookshelfEntry: viewModel.isPersistedBookshelfEntry,
+            isAddingToBookshelf: viewModel.isAddingToBookshelf,
+            isSwitchingSource: viewModel.isSwitchingSource
         )
     }
 

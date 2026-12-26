@@ -15,6 +15,7 @@ enum ReaderToolsMenuItem: String, CaseIterable, Codable, Identifiable, Hashable,
     case selectionToolbar
     case retryCatalog
     case bottomMenu
+    case addToBookshelf
 
     var id: String { rawValue }
 
@@ -31,6 +32,7 @@ enum ReaderToolsMenuItem: String, CaseIterable, Codable, Identifiable, Hashable,
         case .bottomMenu: return "底部菜单"
         case .retryCatalog: return "重试目录"
         case .selectionToolbar: return "选字工具"
+        case .addToBookshelf: return String(localized: "加入书架")
         }
     }
 
@@ -48,6 +50,7 @@ enum ReaderToolsMenuItem: String, CaseIterable, Codable, Identifiable, Hashable,
         case .bottomMenu: return "rectangle.bottomthird.inset.filled"
         case .retryCatalog: return "arrow.clockwise.circle"
         case .selectionToolbar: return "text.cursor"
+        case .addToBookshelf: return "plus"
         }
     }
 
@@ -64,6 +67,7 @@ enum ReaderToolsMenuItem: String, CaseIterable, Codable, Identifiable, Hashable,
         case .bottomMenu: return "reader.toolsMenu.bottomMenu"
         case .retryCatalog: return "reader.toolsMenu.retryCatalog"
         case .selectionToolbar: return "reader.toolsMenu.selectionToolbar"
+        case .addToBookshelf: return "reader.addToBookshelf"
         }
     }
 }
@@ -276,6 +280,10 @@ struct ReaderToolsToolbarPanel: View {
     let onExportEPUB: () -> Void
     let onDiagnostics: () -> Void
     let onRetryCatalog: () -> Void
+    let onAddToBookshelf: () -> Void
+    let isPersistedBookshelfEntry: Bool
+    let isAddingToBookshelf: Bool
+    let isSwitchingSource: Bool
 
     @AppStorage(ReaderToolsMenuConfiguration.storageKey) private var storedConfiguration = ""
     @State private var activeManager: ManagerSheet?
@@ -373,10 +381,27 @@ struct ReaderToolsToolbarPanel: View {
                 AppHaptics.light()
                 activeManager = .selectionToolbar
             })
+        case .addToBookshelf:
+            button = ReaderToolbarActionButton(
+                title: bookshelfActionTitle,
+                systemImage: bookshelfActionSystemImage,
+                action: onAddToBookshelf
+            )
         }
         return button
             .accessibilityIdentifier(item.accessibilityIdentifier)
-            .disabled(item == .autoRead && !canStartAutoRead)
+            .disabled((item == .autoRead && !canStartAutoRead)
+                || (item == .addToBookshelf && (isPersistedBookshelfEntry || isAddingToBookshelf || isSwitchingSource)))
+    }
+
+    private var bookshelfActionTitle: String {
+        if isPersistedBookshelfEntry { return String(localized: "已加入书架") }
+        if isAddingToBookshelf { return String(localized: "正在加入…") }
+        return String(localized: "加入书架")
+    }
+
+    private var bookshelfActionSystemImage: String {
+        isPersistedBookshelfEntry ? "checkmark" : "plus"
     }
 }
 

@@ -483,6 +483,7 @@ final class ReaderStore: ObservableObject {
     private let commitPreparedSourceSwitchUseCase: any CommitPreparedSourceSwitchUseCaseProtocol
     private var sourceSwitchOperationID: UUID?
     @Published private(set) var isPersistedBookshelfEntry: Bool
+    @Published private(set) var isAddingToBookshelf = false
     private let progressSaveGate = ReaderProgressSaveGate()
     private var progressSavesSuspended = false
 
@@ -1569,8 +1570,37 @@ final class ReaderStore: ObservableObject {
         automaticPrefetchAnchorIndex = nil
     }
 
-    func persist(offset: Double) async {
-        await persist(snapshot: makeProgressSaveSnapshot(offset: offset, update: lastProgressUpdate))
+    /// Promote the current trial only after older trial writes have drained.
+    /// New saves are suspended until membership is durable, so they cannot
+    /// overwrite it with a captured `false` value. Source switches share this gate.
+    func addToBookshelf() async throws {
+        guard !isAddingToBookshelf, !isSwitchingSource,
+              !progressSavesSuspended, sourceSwitchConflict == nil else {
+            throw ReaderError.storageFailure("正在保存或换源，请稍后再试。")
+        }
+        guard !isPersistedBookshelfEntry else { return }
+        let expectedBookID = bookID
+        isAddingToBookshelf = true
+        suspendProgressSaves()
+        defer {
+            resumeProgressSaves()
+            isAddingToBookshelf = false
+        }
+        try await progressSaveGate.waitUntilDrained()
+        try Task.checkCancellation()
+        guard bookID == expectedBookID else { throw CancellationError() }
+        let snapshot = currentConfirmedSnapshot ?? makeProgressSaveSnapshot(offset: lastSavedOffset, update: lastProgressUpdate)
+        try await progressService.save(
+            bookID: snapshot.bookID, bookTitle: snapshot.bookTitle,
+            bookAuthor: snapshot.bookAuthor, coverURL: snapshot.bookCoverURL,
+            chapterURL: snapshot.chapterURL, chapterTitle: snapshot.chapterTitle,
+            offset: snapshot.offset, locator: snapshot.locator,
+            isInBookshelf: true, updatedAt: snapshot.updatedAt
+        )
+        // There is no suspension between confirming identity and publishing it.
+        guard bookID == expectedBookID else { throw CancellationError() }
+        isPersistedBookshelfEntry = true
+        BookshelfChangeEvent.post(.bookUpserted(bookID: expectedBookID))
     }
 
     private func persist(snapshot: ReaderProgressSaveSnapshot) async {
@@ -2143,7 +2173,7 @@ final class ReaderStore: ObservableObject {
     }
 
     func switchToSource(_ source: AlternativeSource, preservedOffset: Double) async throws -> String {
-        guard !isSwitchingSource, sourceSwitchConflict == nil else {
+        guard !isSwitchingSource, !isAddingToBookshelf, sourceSwitchConflict == nil else {
             throw ReaderError.storageFailure("换源处理中，请稍后再试。")
         }
         isSwitchingSource = true

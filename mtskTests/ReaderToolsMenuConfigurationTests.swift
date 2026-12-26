@@ -15,17 +15,21 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
             .diagnostics,
             .selectionToolbar,
             .retryCatalog,
-            .bottomMenu
+            .bottomMenu,
+            .addToBookshelf
         ])
         XCTAssertTrue(config.hiddenItems.isEmpty)
         XCTAssertTrue(config.isDefault)
+        XCTAssertFalse(ReaderToolsMenuItem.addToBookshelf.title.isEmpty)
+        XCTAssertEqual(ReaderToolsMenuItem.addToBookshelf.systemImage, "plus")
+        XCTAssertEqual(ReaderToolsMenuItem.addToBookshelf.accessibilityIdentifier, "reader.addToBookshelf")
     }
 
     func testHideShowMovesItemsBetweenSectionsAtSectionEnd() {
         var config = ReaderToolsMenuConfiguration.default
         config.setEnabled(false, for: .filter)
         XCTAssertEqual(config.hiddenItems, [.filter])
-        XCTAssertEqual(config.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(config.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
         XCTAssertFalse(config.isEnabled(.filter))
 
         config.setEnabled(false, for: .exportTXT)
@@ -33,7 +37,7 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
 
         // 重新显示时追加到已显示区末尾
         config.setEnabled(true, for: .filter)
-        XCTAssertEqual(config.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu, .filter])
+        XCTAssertEqual(config.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf, .filter])
         XCTAssertEqual(config.hiddenItems, [.exportTXT])
     }
 
@@ -51,17 +55,17 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
         var config = ReaderToolsMenuConfiguration.default
         // 区内排序：把「诊断」拖到「刷新」之前
         config.move(.diagnostics, before: .refresh)
-        XCTAssertEqual(config.enabledItems, [.diagnostics, .refresh, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(config.enabledItems, [.diagnostics, .refresh, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
 
         // 跨区拖动：把已显示的「全文搜索」拖到隐藏的「过滤」之前 → 变为隐藏
         config.setEnabled(false, for: .filter)
         config.move(.search, before: .filter)
-        XCTAssertEqual(config.enabledItems, [.diagnostics, .refresh, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(config.enabledItems, [.diagnostics, .refresh, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
         XCTAssertEqual(config.hiddenItems, [.search, .filter])
 
         // 跨区拖回：把隐藏的「过滤」拖到已显示的「刷新」之前 → 变为显示
         config.move(.filter, before: .refresh)
-        XCTAssertEqual(config.enabledItems, [.diagnostics, .filter, .refresh, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(config.enabledItems, [.diagnostics, .filter, .refresh, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
         XCTAssertEqual(config.hiddenItems, [.search])
 
         // 拖到自身不发生变化
@@ -122,8 +126,18 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
         """
         let decoded = ReaderToolsMenuConfiguration.decoded(from: json)
         // 已显示项按已有顺序排在前面，缺失项按默认顺序追加在已显示区末尾，隐藏项排在最后
-        XCTAssertEqual(decoded.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(decoded.enabledItems, [.refresh, .search, .autoRead, .fanjian, .exportTXT, .exportEPUB, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
         XCTAssertEqual(decoded.hiddenItems, [.filter, .diagnostics])
+
+        // 旧配置缺少新增工具项时，默认显示在已显示区末尾
+        let legacyWithoutAdd = ReaderToolsMenuConfiguration.decoded(from: """
+        {"layoutVersion": 4, "entries": [
+            {"item": "refresh", "isEnabled": true},
+            {"item": "filter", "isEnabled": false}
+        ]}
+        """)
+        XCTAssertTrue(legacyWithoutAdd.isEnabled(.addToBookshelf))
+        XCTAssertEqual(legacyWithoutAdd.enabledItems.last, .addToBookshelf)
 
         // 非法 JSON 回退默认配置
         XCTAssertEqual(ReaderToolsMenuConfiguration.decoded(from: "not-json"), .default)
@@ -144,7 +158,7 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
         let migrated = ReaderToolsMenuConfiguration.decoded(from: legacyJSON)
         XCTAssertEqual(migrated.layoutVersion, ReaderToolsMenuConfiguration.currentLayoutVersion)
         // 依次完成 v1→v2（底部菜单到重试目录后）、v2→v3（选字工具到重试目录前）、v3→v4（自动阅读到全文搜索后）
-        XCTAssertEqual(migrated.enabledItems, [.refresh, .selectionToolbar, .retryCatalog, .bottomMenu, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB])
+        XCTAssertEqual(migrated.enabledItems, [.refresh, .selectionToolbar, .retryCatalog, .bottomMenu, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB, .addToBookshelf])
         XCTAssertEqual(migrated.hiddenItems, [.diagnostics])
 
         // 迁移写回后会带上 layoutVersion；用户之后再把底部菜单拖到重试目录之前，重新读取仍保留用户顺序
@@ -201,7 +215,7 @@ final class ReaderToolsMenuConfigurationTests: XCTestCase {
         """
         let migrated = ReaderToolsMenuConfiguration.decoded(from: v3JSON)
         XCTAssertEqual(migrated.layoutVersion, ReaderToolsMenuConfiguration.currentLayoutVersion)
-        XCTAssertEqual(migrated.enabledItems, [.refresh, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu])
+        XCTAssertEqual(migrated.enabledItems, [.refresh, .search, .autoRead, .filter, .fanjian, .exportTXT, .exportEPUB, .diagnostics, .selectionToolbar, .retryCatalog, .bottomMenu, .addToBookshelf])
 
         // v4 之后保留用户自定义顺序：再把自动阅读拖回全文搜索之前，重新读取不迁移
         var customized = migrated
