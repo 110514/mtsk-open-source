@@ -18,52 +18,116 @@ final class BookshelfDrawerPolicyTests: XCTestCase {
         XCTAssertEqual(BookshelfDrawerPolicy.progress(offset: 120, menuWidth: 0), 0)
     }
 
-    func testClassifyDrawerDragLocksDirectionAndRespectsGate() {
-        // 关闭状态：右滑主导且纵向分量不大才拉起抽屉。
+    func testAllowsHorizontalDragStartRestrictsClosedStateToLeftEdge() {
+        XCTAssertTrue(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 0, startX: -1))
+        XCTAssertTrue(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 0, startX: 0))
+        XCTAssertTrue(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 0, startX: 40))
+        XCTAssertFalse(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 0, startX: 40.5))
+        XCTAssertFalse(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 0, startX: 160))
+        XCTAssertTrue(BookshelfDrawerPolicy.allowsHorizontalDragStart(drawerOffset: 120, startX: 280))
+    }
+
+    func testClassifyDrawerDragEnforcesLeftEdgeAndSwipeDirection() {
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false
+                drawerOffset: 0,
+                translation: CGSize(width: 40, height: 0),
+                isBlockingDrawer: false,
+                startX: 120
+            ),
+            .vertical
+        )
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 0,
+                translation: CGSize(width: 40, height: 0),
+                isBlockingDrawer: false,
+                startX: 20
             ),
             .horizontal
+        )
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 0,
+                translation: CGSize(width: -40, height: 0),
+                isBlockingDrawer: false,
+                startX: 20
+            ),
+            .vertical
+        )
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 0,
+                translation: CGSize(width: 40, height: 0),
+                isBlockingDrawer: true,
+                startX: 20
+            ),
+            .vertical
+        )
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 200,
+                translation: CGSize(width: -40, height: 0),
+                isBlockingDrawer: false,
+                startX: 260
+            ),
+            .horizontal
+        )
+    }
+
+    func testClassifyDrawerDragLocksDirectionAndRespectsGate() {
+        // 关闭状态：左缘起手、右滑主导且纵向分量不大才拉起抽屉。
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false, startX: 20
+            ),
+            .horizontal
+        )
+        // 不在左缘起手（抽屉关闭）：右滑不拉起抽屉，留给页面本身。
+        XCTAssertEqual(
+            BookshelfDrawerPolicy.classifyDrawerDrag(
+                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false, startX: 120
+            ),
+            .vertical
         )
         // 关闭状态左滑留给书籍行原生操作。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: -24, height: 8), isBlockingDrawer: false
+                drawerOffset: 0, translation: CGSize(width: -24, height: 8), isBlockingDrawer: false, startX: 20
             ),
             .vertical
         )
         // 纵向主导：让给滚动视图。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 12, height: 12), isBlockingDrawer: false
+                drawerOffset: 0, translation: CGSize(width: 12, height: 12), isBlockingDrawer: false, startX: 20
             ),
             .vertical
         )
         // 位移不足最小判定距离：方向未定。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 6, height: 2), isBlockingDrawer: false
+                drawerOffset: 0, translation: CGSize(width: 6, height: 2), isBlockingDrawer: false, startX: 20
             ),
             .undecided
         )
         // 书籍行展开或正在左滑：整次触摸都不拉起抽屉。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 40, height: 2), isBlockingDrawer: true
+                drawerOffset: 0, translation: CGSize(width: 40, height: 2), isBlockingDrawer: true, startX: 20
             ),
             .vertical
         )
-        // 已打开：只有左滑能收回，右滑不响应。
+        // 已打开：只有左滑能收回，右滑不响应（起点不受左缘限制）。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 200, translation: CGSize(width: -24, height: 4), isBlockingDrawer: false
+                drawerOffset: 200, translation: CGSize(width: -24, height: 4), isBlockingDrawer: false, startX: 260
             ),
             .horizontal
         )
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 200, translation: CGSize(width: 24, height: 4), isBlockingDrawer: false
+                drawerOffset: 200, translation: CGSize(width: 24, height: 4), isBlockingDrawer: false, startX: 260
             ),
             .vertical
         )
@@ -84,6 +148,36 @@ final class BookshelfDrawerPolicyTests: XCTestCase {
         XCTAssertEqual(BookshelfDrawerPolicy.target(width: width, start: width, translation: -40, predicted: -300), width)
         // 宽度未就绪时始终收起。
         XCTAssertEqual(BookshelfDrawerPolicy.target(width: 0, start: 0, translation: 100, predicted: 100), 0)
+    }
+
+    func testRightSwipeActionFollowsVisibleNavigationOrder() {
+        let defaultOrder: [HomeMode] = [.bookshelf, .discover, .stats, .settings]
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .settings, orderedPages: defaultOrder), .stepBack(to: .stats))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .stats, orderedPages: defaultOrder), .stepBack(to: .discover))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .discover, orderedPages: defaultOrder), .stepBack(to: .bookshelf))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .bookshelf, orderedPages: defaultOrder), .openDrawer)
+
+        let hiddenStatsOrder: [HomeMode] = [.bookshelf, .discover, .settings]
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .settings, orderedPages: hiddenStatsOrder), .stepBack(to: .discover))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .discover, orderedPages: hiddenStatsOrder), .stepBack(to: .bookshelf))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .bookshelf, orderedPages: hiddenStatsOrder), .openDrawer)
+
+        let reordered: [HomeMode] = [.discover, .bookshelf, .stats]
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .stats, orderedPages: reordered), .stepBack(to: .bookshelf))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .bookshelf, orderedPages: reordered), .stepBack(to: .discover))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .discover, orderedPages: reordered), .openDrawer)
+
+        let legacyOrder: [HomeMode] = [.bookshelf, .discover]
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .discover, orderedPages: legacyOrder), .stepBack(to: .bookshelf))
+        XCTAssertEqual(BookshelfDrawerPolicy.rightSwipeAction(currentPage: .bookshelf, orderedPages: legacyOrder), .openDrawer)
+    }
+
+    func testShouldCommitStepBackMatchesDistanceAndFlickThresholds() {
+        XCTAssertTrue(BookshelfDrawerPolicy.shouldCommitStepBack(pageWidth: 400, translation: 88, predicted: 88))
+        XCTAssertTrue(BookshelfDrawerPolicy.shouldCommitStepBack(pageWidth: 400, translation: 32, predicted: 110))
+        XCTAssertFalse(BookshelfDrawerPolicy.shouldCommitStepBack(pageWidth: 400, translation: 18, predicted: 150))
+        XCTAssertFalse(BookshelfDrawerPolicy.shouldCommitStepBack(pageWidth: 400, translation: 45, predicted: 70))
+        XCTAssertFalse(BookshelfDrawerPolicy.shouldCommitStepBack(pageWidth: 400, translation: -20, predicted: -100))
     }
 
     func testHorizontalScrollerClassificationExcludesVerticalScrollers() {

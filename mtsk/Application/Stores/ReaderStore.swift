@@ -171,10 +171,10 @@ struct ReaderChapterFailureTracker {
 
     func shouldSuppressAutomaticLoad(key: String, now: Date = Date()) -> Bool {
         guard let record = records[key] else { return false }
-        if let cooldownUntil = record.cooldownUntil, now < cooldownUntil {
-            return true
+        if let cooldownUntil = record.cooldownUntil {
+            return now < cooldownUntil
         }
-        return record.count >= Self.maxNetworkFailuresBeforeCooldown
+        return false
     }
 
     mutating func recordFailure(key: String, category: String, now: Date = Date()) {
@@ -3494,11 +3494,24 @@ final class ReaderStore: ObservableObject {
         return nil
     }
 
+    static func isOfflineError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain,
+           [NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed].contains(nsError.code) {
+            return true
+        }
+        let message = error.localizedDescription.lowercased()
+        return message.contains("似乎已断开与互联网的连接")
+            || message.contains("not connected to the internet")
+            || message.contains("offline")
+    }
+
     private func fetchContentWithTransientRetry(
         for chapter: ChapterItem,
         maxRetryCount: Int = 2,
         retryInitialFailure: Bool = false
     ) async throws -> ChapterContentModel {
+        let operationStartedAt = Date()
         var attempt = 0
         while true {
             do {
@@ -3508,6 +3521,8 @@ final class ReaderStore: ObservableObject {
                 )
             } catch {
                 guard issueCategory(for: error) == .networkFailure,
+                      !Self.isOfflineError(error),
+                      Date().timeIntervalSince(operationStartedAt) < 25,
                       attempt < maxRetryCount else {
                     throw error
                 }

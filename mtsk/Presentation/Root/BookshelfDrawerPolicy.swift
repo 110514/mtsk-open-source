@@ -35,15 +35,49 @@ enum BookshelfDrawerPolicy {
     private static let flickProjectedFraction: CGFloat = 0.6
     private static let classificationMinimumDistance: CGFloat = 10
 
+    /// 抽屉关闭时，仅允许从屏幕左边缘起手的右滑触发抽屉或退回上一页；
+    /// 抽屉已打开时不受此宽度限制，点击或左滑露出的区域均可收起。
+    static let leftEdgeActivationWidth: CGFloat = 40
+
+    enum RightSwipeAction: Equatable {
+        case openDrawer
+        case stepBack(to: HomeMode)
+    }
+
+    /// 判断当前触摸起点是否允许启动首页水平手势。
+    static func allowsHorizontalDragStart(
+        drawerOffset: CGFloat,
+        startX: CGFloat,
+        edgeWidth: CGFloat = leftEdgeActivationWidth
+    ) -> Bool {
+        if drawerOffset >= 0.5 { return true }
+        return startX <= edgeWidth
+    }
+
+    /// 根据当前可见首页标签顺序决定右滑动作：最左页打开抽屉，其余页退回左侧相邻页。
+    static func rightSwipeAction(
+        currentPage: HomeMode,
+        orderedPages: [HomeMode]
+    ) -> RightSwipeAction {
+        if let index = orderedPages.firstIndex(of: currentPage), index > 0 {
+            return .stepBack(to: orderedPages[index - 1])
+        }
+        return .openDrawer
+    }
+
     static func classifyDrawerDrag(
         drawerOffset: CGFloat,
         translation: CGSize,
-        isBlockingDrawer: Bool
+        isBlockingDrawer: Bool,
+        startX: CGFloat
     ) -> AxisDecision {
         let dx = translation.width
         let dy = translation.height
         guard hypot(dx, dy) >= classificationMinimumDistance else { return .undecided }
         guard abs(dx) > abs(dy) * horizontalDominanceRatio else { return .vertical }
+        guard allowsHorizontalDragStart(drawerOffset: drawerOffset, startX: startX) else {
+            return .vertical
+        }
         if drawerOffset < 0.5 {
             // 抽屉关闭时：有已展开/正在左滑的书籍行，或者手势是往左滑，整次触摸直接锁定忽略。
             if isBlockingDrawer || dx <= 0 { return .vertical }
@@ -64,6 +98,18 @@ enum BookshelfDrawerPolicy {
         let horizontalOverflow = contentSize.width > boundsSize.width + 1
         let verticalOverflow = contentSize.height > boundsSize.height + 1
         return horizontalOverflow && !verticalOverflow
+    }
+
+    /// 判断右滑退回上一页是否达到提交阈值（拖过距离阈值，或短促甩动且预测位移足够）。
+    static func shouldCommitStepBack(
+        pageWidth: CGFloat,
+        translation: CGFloat,
+        predicted: CGFloat
+    ) -> Bool {
+        guard translation > 0 else { return false }
+        let distanceThreshold = max(60, pageWidth * 0.22)
+        if translation >= distanceThreshold { return true }
+        return translation >= 28 && predicted >= 90
     }
 
     static func target(width: CGFloat, start: CGFloat, translation: CGFloat, predicted: CGFloat) -> CGFloat {
