@@ -11,10 +11,80 @@ enum LocalCatalogJumpDecision {
     static func shouldAcceptReflowPageSelection(
         expectedChapterIndex: Int?,
         usesOriginalEPUB: Bool,
-        selectionChapterIndex: Int
+        selectionChapterIndex: Int,
+        expectedAnchorOffset: Int? = nil,
+        selectionVisibleStartOffset: Int? = nil,
+        selectionVisibleLength: Int? = nil,
+        currentNavigationRevision: Int? = nil,
+        expectedNavigationRevision: Int? = nil
     ) -> Bool {
         guard let expectedChapterIndex, !usesOriginalEPUB else { return true }
-        return selectionChapterIndex == expectedChapterIndex
+        guard selectionChapterIndex == expectedChapterIndex else { return false }
+        if let expectedNavigationRevision, let currentNavigationRevision,
+           currentNavigationRevision < expectedNavigationRevision {
+            return false
+        }
+        if let expectedAnchorOffset,
+           let visibleStart = selectionVisibleStartOffset,
+           let visibleLength = selectionVisibleLength {
+            let safeStart = max(0, visibleStart)
+            let safeSpan = max(1, visibleLength)
+            return safeStart <= expectedAnchorOffset && expectedAnchorOffset < safeStart + safeSpan
+        }
+        return true
+    }
+
+    static func canAutoCompleteOnSafetyTimeout(
+        target: LocalCatalogJumpTarget,
+        hasBlockingError: Bool,
+        currentChapterIndex: Int,
+        isChapterContentLoaded: Bool
+    ) -> Bool {
+        guard !target.usesOriginalEPUB,
+              !target.requiresAnchorConfirmation,
+              !hasBlockingError,
+              currentChapterIndex == target.expectedChapterIndex,
+              isChapterContentLoaded else {
+            return false
+        }
+        return true
+    }
+
+    static func canCompleteReflowCatalogJump(
+        target: LocalCatalogJumpTarget,
+        chapterIndex: Int,
+        currentChapterIndex: Int,
+        hasBlockingError: Bool,
+        fromConfirmedSelection: Bool,
+        isRestoringClampedPosition: Bool
+    ) -> Bool {
+        guard !target.usesOriginalEPUB,
+              target.expectedChapterIndex == chapterIndex,
+              currentChapterIndex == chapterIndex,
+              !hasBlockingError else {
+            return false
+        }
+        if target.requiresAnchorConfirmation {
+            return fromConfirmedSelection && !isRestoringClampedPosition
+        }
+        return true
+    }
+
+    static func awaitsInitialTargetConfirmation(
+        hasInitialChapter: Bool,
+        isEPUB: Bool,
+        hasInitialChapterPath: Bool
+    ) -> Bool {
+        hasInitialChapter || (isEPUB && hasInitialChapterPath)
+    }
+
+    static func canPersistProgress(
+        awaitsInitialTargetConfirmation: Bool,
+        catalogWasRebuilt: Bool,
+        hasActiveCatalogJump: Bool,
+        hasBlockingError: Bool
+    ) -> Bool {
+        !awaitsInitialTargetConfirmation && !catalogWasRebuilt && !hasActiveCatalogJump && !hasBlockingError
     }
 }
 
@@ -48,9 +118,15 @@ struct LocalCatalogJumpTarget: Equatable {
     let expectedChapterIndex: Int
     let expectedNavigationRevision: Int
     let expectedOriginalDocumentPath: String?
+    let expectedFragment: String?
+    let expectedAnchorOffset: Int?
     let usesOriginalEPUB: Bool
     let retryAction: RetryAction
     let rollbackPosition: LocalReadingPositionSnapshot?
+
+    var requiresAnchorConfirmation: Bool {
+        expectedFragment != nil || expectedAnchorOffset != nil
+    }
 }
 
 enum LocalCatalogJumpOverlayPhase: Equatable {

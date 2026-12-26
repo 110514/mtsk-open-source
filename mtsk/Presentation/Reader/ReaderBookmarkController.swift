@@ -6,6 +6,7 @@ struct ReaderTextNavigation {
         let chapterID: String
         let offset: Int
         let anchor: BookmarkContentAnchor?
+        let allowsBoundaryConfirmation: Bool
 
         func resolvedOffset(in text: String) -> Int {
             anchor.flatMap { ReaderBookmarkController.textOffset(for: $0, in: text) } ?? offset
@@ -15,9 +16,19 @@ struct ReaderTextNavigation {
     private(set) var pending: Request?
     private(set) var revision = 0
 
-    mutating func begin(chapterID: String, offset: Int, anchor: BookmarkContentAnchor? = nil) {
+    mutating func begin(
+        chapterID: String,
+        offset: Int,
+        anchor: BookmarkContentAnchor? = nil,
+        allowsBoundaryConfirmation: Bool = false
+    ) {
         revision += 1
-        pending = Request(chapterID: chapterID, offset: offset, anchor: anchor)
+        pending = Request(
+            chapterID: chapterID,
+            offset: offset,
+            anchor: anchor,
+            allowsBoundaryConfirmation: allowsBoundaryConfirmation
+        )
     }
 
     mutating func cancel() {
@@ -26,10 +37,17 @@ struct ReaderTextNavigation {
 
     @discardableResult
     mutating func confirm(chapterID: String, renderedRevision: Int, offset: Int, ranges: [ReaderPageRange]) -> Int? {
-        guard let pending, pending.chapterID == chapterID, revision == renderedRevision,
-              let page = ranges.firstIndex(where: { $0.location <= offset && offset < $0.endLocation }) else { return nil }
-        self.pending = nil
-        return page
+        guard let pending, pending.chapterID == chapterID, revision == renderedRevision else { return nil }
+        if let page = ranges.firstIndex(where: { $0.location <= offset && offset < $0.endLocation }) {
+            self.pending = nil
+            return page
+        }
+        if pending.allowsBoundaryConfirmation, !ranges.isEmpty {
+            let fallbackPage = ranges.firstIndex(where: { $0.location > offset }) ?? (ranges.count - 1)
+            self.pending = nil
+            return fallbackPage
+        }
+        return nil
     }
 }
 
