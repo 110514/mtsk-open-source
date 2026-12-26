@@ -88,11 +88,7 @@ final class AudioBookSessionStore: ObservableObject {
         }
 
         if let existing = activeViewModel, existing !== candidate {
-            let wasConfirmed = existing.captureAndInvalidateForExit()
-            if wasConfirmed {
-                Task { await existing.saveProgress(notifyBookshelf: true, confirmedForExit: true) }
-            }
-            existing.leave()
+            flushAndLeave(existing)
         }
 
         attach(candidate)
@@ -102,11 +98,7 @@ final class AudioBookSessionStore: ObservableObject {
     func playerDidAppear(_ viewModel: AudioBookPlayerViewModel) {
         if activeViewModel !== viewModel, !viewModel.hasLeftSession {
             if let existing = activeViewModel {
-                let wasConfirmed = existing.captureAndInvalidateForExit()
-                if wasConfirmed {
-                    Task { await existing.saveProgress(notifyBookshelf: true, confirmedForExit: true) }
-                }
-                existing.leave()
+                flushAndLeave(existing)
             }
             attach(viewModel)
         } else if activeViewModel === viewModel {
@@ -166,12 +158,14 @@ final class AudioBookSessionStore: ObservableObject {
         visiblePlayerCount = 0
         activeViewModel = nil
         viewModelCancellable = nil
-        let wasConfirmed = vm.captureAndInvalidateForExit()
-        Task {
-            if savingProgress && wasConfirmed {
-                await vm.saveProgress(notifyBookshelf: true, confirmedForExit: true)
-            }
-            vm.leave()
+        flushAndLeave(vm, savingProgress: savingProgress)
+    }
+
+    private func flushAndLeave(_ viewModel: AudioBookPlayerViewModel, savingProgress: Bool = true) {
+        let exitLocator = savingProgress ? viewModel.captureExitProgressLocator() : nil
+        viewModel.leave()
+        if let exitLocator {
+            Task { await viewModel.saveProgress(notifyBookshelf: true, exitLocator: exitLocator) }
         }
     }
 

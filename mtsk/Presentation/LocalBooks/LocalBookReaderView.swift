@@ -2857,6 +2857,7 @@ struct LocalBookReaderView: View {
         }
     }
     private func openChapterEditor() {
+        let eventTime = Date()
         let updateSource = actualReadingGate.progressSaveUpdateSource
         Task {
             await library.saveProgress(
@@ -2865,6 +2866,7 @@ struct LocalBookReaderView: View {
                 progression: progression,
                 resourcePath: resourcePath,
                 textOffset: textOffset,
+                eventTime: eventTime,
                 readingUpdateSource: updateSource
             )
             showsChapterEditor = true
