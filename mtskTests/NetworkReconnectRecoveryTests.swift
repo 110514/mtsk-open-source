@@ -108,18 +108,16 @@ final class NetworkReconnectRecoveryTests: XCTestCase {
         let cache = ResponseRuntimeCache()
         let limiter = HTTPHostConcurrencyLimiter()
         let inFlight = ResponseInFlightLoadStore(hostLimiter: limiter)
-        let sessionFactory: @Sendable (URLSessionConfiguration) -> URLSession = { config in
-            config.protocolClasses = [MockReconnectURLProtocol.self]
-            return URLSession(configuration: config)
-        }
+        let config = ResponseLoader.sharedHTTPSessionConfiguration(timeout: 10)
+        config.protocolClasses = [MockReconnectURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+        defer { stubSession.invalidateAndCancel() }
         let logger = AppLogger()
-        let transport = LegadoHTTPTransport(timeout: 10, sessionFactory: sessionFactory)
         let loader = ResponseLoader(
             environment: .current,
             logger: logger,
             webViewRunner: WebViewRunner(environment: .current, logger: logger),
-            sessionFactory: sessionFactory,
-            httpTransport: transport,
+            sharedHTTPSession: stubSession,
             cache: cache,
             hostConcurrencyLimiter: limiter,
             inFlightLoads: inFlight,
@@ -290,10 +288,14 @@ private final class MockReconnectURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
-        let (response, data) = currentHandler(request, count)
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        let req = request
+        let protocolClient = client
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (response, data) = currentHandler(req, count)
+            protocolClient?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            protocolClient?.urlProtocol(self, didLoad: data)
+            protocolClient?.urlProtocolDidFinishLoading(self)
+        }
     }
 
     override func stopLoading() {}

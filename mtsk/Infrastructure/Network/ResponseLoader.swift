@@ -270,7 +270,6 @@ struct ResponseLoader {
             let (task, ownsTask, activeID, activeVersion) = await inFlightLoads.task(
                 for: cacheKey,
                 mode: loadMode,
-                networkGeneration: requestGeneration,
                 cacheVersion: proposedVersion,
                 proposedID: loadID
             ) {
@@ -984,7 +983,6 @@ actor ResponseInFlightLoadStore {
     private struct Entry {
         let id: UUID
         var mode: ResponseLoadMode
-        let networkGeneration: UInt64
         let cacheVersion: ResponseCacheVersion
         let task: Task<LoadedResponse, Error>
         /// 已领取该任务、尚未离开 `value` 的调用者数；归零且被取消时，才能停掉没人等的请求。
@@ -1017,13 +1015,12 @@ actor ResponseInFlightLoadStore {
     func task(
         for key: String,
         mode: ResponseLoadMode,
-        networkGeneration: UInt64 = 0,
         cacheVersion: ResponseCacheVersion = ResponseCacheVersion(networkGeneration: 0, sequence: 0),
         proposedID: UUID = UUID(),
         create: () -> Task<LoadedResponse, Error>
     ) async -> (Task<LoadedResponse, Error>, Bool, UUID, ResponseCacheVersion) {
         if var existing = storage[key],
-           existing.networkGeneration == networkGeneration,
+           existing.cacheVersion.networkGeneration == cacheVersion.networkGeneration,
            !existing.task.isCancelled,
            !existing.hasCompleted {
             existing.subscribers += 1
@@ -1040,15 +1037,18 @@ actor ResponseInFlightLoadStore {
             }
             return (existing.task, false, existing.id, existing.cacheVersion)
         }
+        let evictedWaiter = storage[key]?.hostWaiter
         let task = create()
         storage[key] = Entry(
             id: proposedID,
             mode: mode,
-            networkGeneration: networkGeneration,
             cacheVersion: cacheVersion,
             task: task,
             subscribers: 1
         )
+        if let evictedWaiter, let hostLimiter {
+            await hostLimiter.clearPendingPromotion(id: evictedWaiter.waiterID)
+        }
         return (task, true, proposedID, cacheVersion)
     }
 
@@ -1149,7 +1149,6 @@ actor HTTPHostConcurrencyLimiter {
         } onCancel: { Task { await self.cancel(host: host, id: permitID) } }
         // A cancellation racing a grant returns its exact reserved permit before throwing.
         if Task.isCancelled {
-            promotedWaiterIDs.remove(permitID)
             releasePermit(id: permitID)
             throw CancellationError()
         }
