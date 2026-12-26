@@ -953,6 +953,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     /// Returns the actual line intersecting the top of the viewport along with
     /// its subline fraction (`0...0.99`) so offset and fraction belong to one line.
     struct ViewportSample {
+        let contentRevision: String
+        let totalPages: Int
         let chapterIndex: Int
         let chapterID: String
         let pageIndex: Int
@@ -968,7 +970,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         let viewportTop = tableView.contentOffset.y + tableView.adjustedContentInset.top
         let header = path.row == 0 ? headerOffset(section: path.section, viewportTop: viewportTop) : nil
         let anchor = lineAnchor(at: path, viewportTop: viewportTop)
-        return ViewportSample(chapterIndex: chapter.chapterIndex, chapterID: chapter.chapterID,
+        return ViewportSample(contentRevision: chapter.contentRevision, totalPages: chapter.slices.count,
+                              chapterIndex: chapter.chapterIndex, chapterID: chapter.chapterID,
                               pageIndex: path.row, textOffset: anchor.textOffset,
                               lineOffsetFraction: header == nil ? anchor.lineOffsetFraction : nil,
                               headerOffset: header)

@@ -2323,6 +2323,9 @@ struct LocalBookReaderView: View {
         if selection.location.screenSize.width > 0 {
             currentSublineScreenWidth = selection.location.screenSize.width
         }
+        viewportReader.confirm(selection.viewportIdentity, layoutSignature: preferences.turnPageType == 3
+            ? preferences.scrollSublineLayoutSignature(screenWidth: currentSublineScreenWidth,
+                                                       contentRevision: selection.displayedRevision) : nil)
         currentLineOffsetFraction = preferences.turnPageType == 3 ? selection.location.lineOffsetFraction : nil
         currentChapterHeaderOffset = preferences.turnPageType == 3 ? selection.location.chapterHeaderOffset : nil
         let sourceRange = projection?.sourceRange(forDisplayRange: displayRange) ?? displayRange
@@ -3663,7 +3666,7 @@ struct LocalBookReaderView: View {
         let savedChapter = chapter, savedProgress = progression, savedPath = resourcePath, savedOffset = textOffset
         let savedLineFraction = preferences.turnPageType == 3 ? currentLineOffsetFraction : nil
         let savedHeaderOffset = preferences.turnPageType == 3 ? currentChapterHeaderOffset : nil
-        let savedSignature = currentLocalSublineLayoutSignature(forChapter: savedChapter)
+        let savedSignature = viewportReader.layoutSignature
         let eventTime = Date()
         let updateSource = actualReadingGate.progressSaveUpdateSource
         progressSaveTask?.cancel()
@@ -3720,20 +3723,26 @@ struct LocalBookReaderView: View {
         progressSaveTask = nil
         let savedChapter = rollback?.chapter ?? chapter
         let savedProgress = rollback?.progression ?? progression
-        let savedPath = rollback?.resourcePath ?? resourcePath
+        var savedPath = rollback?.resourcePath ?? resourcePath
         let shouldPersistSubline = rollback == nil
         var savedOffset = rollback?.textOffset ?? textOffset
         var savedLineFraction = (shouldPersistSubline && preferences.turnPageType == 3) ? currentLineOffsetFraction : nil
         var savedHeaderOffset = (shouldPersistSubline && preferences.turnPageType == 3) ? currentChapterHeaderOffset : nil
         if shouldPersistSubline, preferences.turnPageType == 3, book.format != .pdf,
            book.chapters.indices.contains(savedChapter), let content = paging.chapters[savedChapter],
-           let sample = viewportReader.sample(chapterID: localChapterID(savedChapter), pageIndex: visiblePage) {
+           let sample = viewportReader.sample(chapterID: localChapterID(savedChapter), pageIndex: visiblePage,
+                                              signature: currentLocalSublineLayoutSignature(forChapter: savedChapter)) {
             let projection = filteredLocalContent(for: content, chapterIndex: savedChapter)
-            savedOffset = projection.sourceOffset(forDisplayOffset: sample.textOffset)
+            let position = LocalBookFilteredContentResolver.immediatePosition(
+                baseChapterPath: book.chapters[savedChapter].path, catalogPaths: activeCatalogBook.catalogEntries.map(\.path),
+                in: projection, displayOffset: sample.textOffset
+            )
+            savedPath = position.resourcePath
+            savedOffset = position.sourceOffset
             savedLineFraction = sample.lineOffsetFraction.map(Double.init)
             savedHeaderOffset = sample.headerOffset.map(Double.init)
         }
-        let savedSignature = shouldPersistSubline ? currentLocalSublineLayoutSignature(forChapter: savedChapter) : nil
+        let savedSignature = shouldPersistSubline ? viewportReader.layoutSignature : nil
         let eventTime = Date()
         let updateSource = readingUpdateSource ?? actualReadingGate.progressSaveUpdateSource
         if shouldPersistSubline {

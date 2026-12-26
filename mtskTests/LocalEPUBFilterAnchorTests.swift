@@ -30,7 +30,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let part1Body = (1...24).map { idx in
+        let part1Body = adjacent ? "" : (1...24).map { idx in
             "<p>第一部分正文第 \(idx) 段：山雨欲来风满楼，长街青石映着檐角孤灯，这一节本身占满前两页正文，确保即便把广告全部清除，下一节标题依然位于后续页而非第 0 页。</p>"
         }.joined(separator: "\n")
         let beforePart2Ads = (1...80).map { idx in
@@ -535,7 +535,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         let catalogEntries: [ChapterItem]
     }
 
-    private func makeTwoPartEPUBFixture(idSuffix: String = UUID().uuidString) async throws -> TwoPartEPUBFixture {
+    private func makeTwoPartEPUBFixture(idSuffix: String = UUID().uuidString, adjacent: Bool = false) async throws -> TwoPartEPUBFixture {
         let rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("epub-fragment-review-\(idSuffix)", isDirectory: true)
         let libraryURL = rootURL.appendingPathComponent("Library", isDirectory: true)
@@ -544,7 +544,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         let contentsDir = bookDir.appendingPathComponent("contents", isDirectory: true)
         try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
 
-        let part1Body = (1...24).map { idx in
+        let part1Body = adjacent ? "" : (1...24).map { idx in
             "<p>第一部分正文第 \(idx) 段：长街青石映着檐角孤灯，内容足够跨越数页，确保两个锚点位于不同分页。</p>"
         }.joined(separator: "\n")
         let part2Body = (1...24).map { idx in
@@ -846,6 +846,35 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         let updated = try XCTUnwrap(afterRetry.books.first { $0.id == fixture.book.id })
         XCTAssertEqual(updated.lastResourcePath, "ch1.xhtml#part2")
         XCTAssertEqual(updated.textOffset, visibleRange.location)
+    }
+
+    func testImmediatePositionCrossesAdjacentFragmentsInOneSliceAndReopens() async throws {
+        let fixture = try await makeTwoPartEPUBFixture(adjacent: true)
+        defer {
+            try? FileManager.default.removeItem(at: fixture.rootURL)
+            LastActualReadingStore.shared.clear()
+        }
+        XCTAssertLessThan(fixture.part2Offset - fixture.part1Offset, 80)
+        let paths = fixture.book.catalogEntries.map(\.path)
+        func capture(_ offset: Int) -> (resourcePath: String?, sourceOffset: Int) {
+            LocalBookFilteredContentResolver.immediatePosition(
+                baseChapterPath: "ch1.xhtml", catalogPaths: paths, in: fixture.resolved, displayOffset: offset
+            )
+        }
+        XCTAssertEqual(capture(fixture.part1Offset).resourcePath, "ch1.xhtml#part1")
+        let position = capture(fixture.part2Offset + 1)
+        XCTAssertEqual(position.resourcePath, "ch1.xhtml#part2")
+        let library = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await library.load()
+        let saved = await library.saveProgress(id: fixture.book.id, chapter: 0, progression: 0.1,
+            resourcePath: position.resourcePath, textOffset: position.sourceOffset, refreshShelf: true,
+            eventTime: Date(), readingUpdateSource: .actualReading)
+        XCTAssertTrue(saved)
+        let reopened = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await reopened.load()
+        let persisted = try XCTUnwrap(reopened.books.first { $0.id == fixture.book.id })
+        XCTAssertEqual(persisted.lastResourcePath, "ch1.xhtml#part2")
+        XCTAssertEqual(persisted.textOffset, position.sourceOffset)
     }
 
     func testSameFileFragmentRepeatCallbacksPreserveCatalogHighlightAndReopenProgress() async throws {

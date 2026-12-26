@@ -86,6 +86,7 @@ struct ReaderVisiblePageSelection: Equatable {
     var isRestoringClampedPosition: Bool = false
     var isActivelyScrolling: Bool = false
     var displayedRevision: String = ""
+    var viewportIdentity: ReaderViewportIdentity? = nil
 }
 
 struct ReaderProgressCommitStateMachine: Equatable {
@@ -4591,13 +4592,15 @@ private struct ReaderScreen: View {
             currentVisiblePageText = confirmed.location.pageText
             currentPageLocation = confirmed.location
             currentPageLocationChapterID = confirmed.chapterID
+            let update = progressUpdate(for: confirmed)
+            viewportReader.confirm(confirmed.viewportIdentity, layoutSignature: update.layoutSignature)
             viewModel.acceptConfirmedProgress(
                 chapterID: confirmed.chapterID,
                 chapterURL: confirmed.chapterURL,
                 chapterTitle: confirmed.chapterTitle,
                 chapterIndex: confirmed.chapterIndex,
                 sourceID: confirmed.sourceID,
-                update: progressUpdate(for: confirmed),
+                update: update,
                 deferWrite: confirmed.isActivelyScrolling
             )
         }
@@ -4713,7 +4716,9 @@ private struct ReaderScreen: View {
         logReaderEvent("\(reason) flushVisibleProgress chapterIndex=\(confirmed.chapterIndex) page=\(confirmed.pageIndex + 1)/\(max(confirmed.totalPages, 1))")
         if readerPreferences.turnPageType == 3, !progressCommitGate.isRestoringClampedPosition,
            activeCatalogJump == nil, pendingBookmarkJump == nil, textNavigation.pending == nil,
-           let sample = viewportReader.sample(chapterID: confirmed.chapterID, pageIndex: confirmed.pageIndex) {
+           confirmed.viewportIdentity == viewportReader.confirmed,
+           let sample = viewportReader.sample(chapterID: confirmed.chapterID, pageIndex: confirmed.pageIndex,
+                                              signature: progressUpdate(for: confirmed).layoutSignature) {
             viewModel.acceptConfirmedProgress(
                 chapterID: confirmed.chapterID, chapterURL: confirmed.chapterURL, chapterTitle: confirmed.chapterTitle,
                 chapterIndex: confirmed.chapterIndex, sourceID: confirmed.sourceID,

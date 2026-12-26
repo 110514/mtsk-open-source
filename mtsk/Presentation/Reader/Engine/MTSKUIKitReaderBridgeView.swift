@@ -261,6 +261,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         let host = MTSKReaderEngineHostViewController()
         host.slideLoad = slideLoad
         viewportReader?.host = host
+        viewportReader?.bookID = bookID
         host.delegate = context.coordinator
         context.coordinator.awaitingInitialPageReport = true
         configureHost(host)
@@ -304,6 +305,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ host: MTSKReaderEngineHostViewController, context: Context) {
         host.slideLoad = slideLoad
+        viewportReader?.bookID = bookID
         let pageRequestChanged = context.coordinator.requestedPage != currentPage
         context.coordinator.requestedPage = currentPage
         context.coordinator.parent = self
@@ -607,10 +609,11 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
             let layoutRevision = host.layoutRevision
             let reportedBookID = parent.bookID
             let bounds = host.view.bounds
-            let displayedRevision = host.currentContentRevision
             let sample = host.scrollViewportSample
+            let displayedRevision = sample?.contentRevision ?? host.currentContentRevision
+            let identity = sample.map { ReaderViewportReader.identity(for: host, bookID: reportedBookID, sample: $0) }
             if let sample {
-                guard sample.chapterIndex == chapterIndex, sample.pageIndex == pageIndex,
+                guard sample.chapterIndex == chapterIndex, sample.pageIndex == pageIndex, sample.totalPages == totalPages,
                       sample.chapterID.isEmpty || chapterID.isEmpty || sample.chapterID == chapterID else { return }
             }
             let reportedTextOffset = sample?.textOffset ?? host.currentVisibleSourceUTF16Range?.location ?? 0
@@ -667,7 +670,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                     location: location,
                     isRestoringClampedPosition: isRestoringClampedPosition,
                     isActivelyScrolling: isActivelyScrolling,
-                    displayedRevision: displayedRevision
+                    displayedRevision: displayedRevision, viewportIdentity: identity
                 )
                 if !isActivelyScrolling {
                     self.reportRanges(host)

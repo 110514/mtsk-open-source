@@ -66,6 +66,50 @@ final class DetailExplicitChapterSelectionTests: XCTestCase {
         XCTAssertEqual(saved?.locator?.chapterIndex, 19)
     }
 
+    func testImmediateSaveRejectsDifferentContentOrLayoutUntilConfirmed() async throws {
+        let chapters = makeChapters(count: 3)
+        let chapter = chapters[0]
+        let repository = CapturingProgressRepo(initial: makeSavedProgress(chapter: chapter, updatedAt: .distantPast))
+        let store = makeStore(chapter: chapter, chapters: chapters, initialCatalogNeedsRefresh: false,
+                              runner: ExplicitSelectionRunner(chapters: chapters), progressRepo: repository,
+                              restoreSavedProgress: false, chapterListLoader: { _, _ in chapters })
+        let reader = ReaderViewportReader()
+        func frame(_ revision: String, _ layout: UInt64) -> ReaderViewportIdentity {
+            ReaderViewportIdentity(engineID: ObjectIdentifier(reader), bookID: bookID, chapterID: chapter.id,
+                                   chapterIndex: 0, pageIndex: 1, totalPages: 5, contentRevision: revision,
+                                   layoutRevision: layout, size: CGSize(width: 390, height: 844))
+        }
+        func save(_ candidate: ReaderViewportIdentity, signature: String, offset: Int, fraction: Double) async throws -> Int? {
+            if reader.accepts(candidate, signature: signature) {
+                store.acceptConfirmedProgress(
+                    chapterID: chapter.id, chapterURL: chapter.url, chapterTitle: chapter.title,
+                    chapterIndex: 0, sourceID: chapter.sourceID,
+                    update: ReaderProgressUpdate(pageIndex: 1, totalPages: 5, paragraphIndex: 0, textOffset: offset,
+                        scrollOffset: 1, progressPercent: 0.25, fontSize: 18, lineHeight: 22,
+                        screenSize: ReaderScreenSize(width: 390, height: 844), readingMode: .verticalScroll,
+                        lineOffsetFraction: fraction, layoutSignature: signature), deferWrite: true
+                )
+            }
+            let task = try XCTUnwrap(store.flushConfirmedProgressInBackground(notifyBookshelfWhenSaved: false))
+            await task.value
+            let entry = try await repository.fetch(bookID: bookID)
+            return entry?.locator?.textOffset
+        }
+        let first = frame("v1", 1), second = frame("v2", 2)
+        reader.confirm(first, layoutSignature: "small")
+        let initial = try await save(first, signature: "small", offset: 40, fraction: 0)
+        XCTAssertEqual(initial, 40)
+        let wrongContent = try await save(frame("v2", 1), signature: "small", offset: 80, fraction: 0)
+        let wrongLayout = try await save(frame("v1", 2), signature: "small", offset: 90, fraction: 0)
+        let wrongSignature = try await save(first, signature: "big", offset: 100, fraction: 0)
+        XCTAssertEqual([wrongContent, wrongLayout, wrongSignature], [40, 40, 40])
+        let moved = try await save(first, signature: "small", offset: 45, fraction: 0.5)
+        XCTAssertEqual(moved, 45)
+        reader.confirm(second, layoutSignature: "big")
+        let accepted = try await save(second, signature: "big", offset: 80, fraction: 0)
+        XCTAssertEqual(accepted, 80)
+    }
+
     func testDefaultResumeStillRestoresSavedChapterThree() async {
         let chapters = makeChapters(count: 25)
         let savedAt = Date(timeIntervalSince1970: 1_700_000_000)
