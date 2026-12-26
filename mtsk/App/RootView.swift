@@ -583,9 +583,8 @@ struct RootView: View {
                 let drawerProgress = BookshelfDrawerPolicy.progress(offset: drawer.offset, menuWidth: menuWidth)
 
                 ZStack(alignment: .leading) {
-                    if !homeDockEnabled {
-                        homeBackdrop
-                    }
+                    // 固定底图始终铺在最底层：HomeDockView 整体推挤/缩放时，右侧与底部露出的区域仍是同一底图。
+                    homeBackdrop
 
                     // 全 App 唯一的登录/验证呈现入口；产品页只发 request。
                     SourceAuthenticationHost(
@@ -1201,6 +1200,7 @@ struct RootView: View {
     @ViewBuilder
     private func homeRootPage(size: CGSize, menuWidth: CGFloat, insets: EdgeInsets) -> some View {
         if #available(iOS 26.0, *), homeDockEnabled {
+            let drawerBoundaryEdges: Edge.Set = AppSkinLayout.active.drawerPush.isInk ? .bottom : []
             HomeDockView(
                 mode: $homeMode,
                 items: visibleHomeDockItems,
@@ -1216,6 +1216,16 @@ struct RootView: View {
                     .tint(skinStore.theme.palette.optional(.appTint))
                     .id(skinStore.renderIdentity)
             }
+            // 抽屉推挤（位移 / 缩放 / 圆角 / 投影裁切）统一作用在整个 TabView 外层：
+            // 页面内容不再逐帧接收几何变化，设置页的 UIKit List 不会在侧滑时重排文字与按钮。
+            .modifier(InkDrawerPushEffect(
+                progress: BookshelfDrawerPolicy.progress(offset: drawer.offset, menuWidth: menuWidth)
+            ))
+            .offset(x: drawer.offset)
+            // 纸墨 / 灯下 / 夜阑把原生标签栏一并纳入推挤，缩放与圆角裁切必须使用忽略底部安全区后的完整容器；
+            // 边界留在裁切内侧会让收缩的页面 / 裁切区与系统底部栏的布局基准错位。
+            // 经典保持原边界（空集合只保持修饰器结构一致，不改变垂直布局）。
+            .ignoresSafeArea(.container, edges: drawerBoundaryEdges)
         } else {
             // 不再对整页挂 `.animation(..., value: homeMode)` 交叉淡化：
             // 无悬浮栏模式下发现页由 `legacyHomePage` 独立不透明右滑推入，避免双顶栏重影与书封透底残影。
@@ -1227,19 +1237,23 @@ struct RootView: View {
     @ViewBuilder
     private func homePage(tab: HomeMode?, screenSize: CGSize, menuWidth: CGFloat, insets: EdgeInsets) -> some View {
         let page = tab ?? homeMode
-        let drawerProgress = BookshelfDrawerPolicy.progress(offset: drawer.offset, menuWidth: menuWidth)
         if let tab, !isBookshelfEditing {
-            nativeHomePage(tab: tab, screenSize: screenSize, insets: insets, drawerProgress: drawerProgress)
+            nativeHomePage(tab: tab, screenSize: screenSize, insets: insets)
         } else {
-            legacyHomePage(tab: tab, page: page, screenSize: screenSize, insets: insets, drawerProgress: drawerProgress)
+            legacyHomePage(
+                tab: tab,
+                page: page,
+                screenSize: screenSize,
+                insets: insets,
+                drawerProgress: BookshelfDrawerPolicy.progress(offset: drawer.offset, menuWidth: menuWidth)
+            )
         }
     }
 
     /// iOS 26 原生标签页：页面根直接是各自的 ScrollView / List，不再套 ZStack / VStack。
     /// 系统才能把这些滚动视图识别为主滚动视图，启用标签栏最小化、内容透到玻璃后面与底部安全区。
-    /// 抽屉手势不挂在这里：页面会随抽屉偏移并缩放，且抽屉打开后触摸落在遮罩/抽屉上，
-    /// 手势统一挂在 `body` 里包含标签页、遮罩与抽屉的根容器上。
-    private func nativeHomePage(tab: HomeMode, screenSize: CGSize, insets: EdgeInsets, drawerProgress: CGFloat) -> some View {
+    /// 抽屉的推挤与位移统一由 `homeRootPage` 包在 `HomeDockView` 外层；手势挂在 `body` 根容器。
+    private func nativeHomePage(tab: HomeMode, screenSize: CGSize, insets: EdgeInsets) -> some View {
         let topInset = insets.top
         // 原生悬浮标签栏也按旧 Dock 的 84pt 占位给底部留白，页面本身透明铺到屏幕底，
         // 滚动内容才能从玻璃标签栏后面穿过，而不是只露出一条页面底色。
@@ -1260,10 +1274,6 @@ struct RootView: View {
             }
         }
         .background(HomeHeaderAppearanceKind.active.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
-        .modifier(InkDrawerPushEffect(progress: drawerProgress))
-        .offset(x: drawer.offset)
-        // 必须在 InkDrawerPushEffect 的 clipShape 之外忽略底部安全区：
-        // 否则页面父级仍按标签栏上方裁切，ScrollView 内容穿不到悬浮标签栏后面。
         .ignoresSafeArea(.container, edges: .bottom)
     }
 
