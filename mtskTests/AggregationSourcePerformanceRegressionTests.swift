@@ -316,6 +316,7 @@ final class AggregationSourcePerformanceRegressionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    @MainActor
     private func makeTempContainer(prefix: String) throws -> (DependencyContainer, () -> Void) {
         let filename = "\(prefix)-\(UUID().uuidString).sqlite"
         let directory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
