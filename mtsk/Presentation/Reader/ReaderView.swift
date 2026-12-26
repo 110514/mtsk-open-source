@@ -83,6 +83,8 @@ struct ReaderVisiblePageSelection: Equatable {
     let pageIndex: Int
     let totalPages: Int
     let location: ReaderPageLocation
+    var isRestoringClampedPosition: Bool = false
+    var isActivelyScrolling: Bool = false
 }
 
 private struct ReaderEdgeRecenterRequest: Equatable {
@@ -1377,6 +1379,40 @@ private struct ReaderScreen: View {
         return position.relocated(in: viewModel.catalogSnapshot)
     }
 
+    private func onlineSublineLayoutSignature(contentRevision: String, screenWidth: Double) -> String {
+        ReaderScrollSublinePosition.makeLayoutSignature(
+            fontName: readerFontName,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            paragraphSpacing: readerPreferences.paragraphSpacing,
+            wordSpacing: readerPreferences.wordSpacing,
+            fontWeight: readerPreferences.fontWeight,
+            headIndentCharacters: readerPreferences.headIndentCharacters,
+            alignmentRaw: alignmentRaw,
+            horizontalPadding: horizontalPadding,
+            titleFontSizeOffset: readerPreferences.titleFontSizeOffset,
+            titleFontWeight: readerPreferences.titleFontWeight,
+            titleLineSpacing: readerPreferences.titleLineSpacing,
+            titleTopSpacing: readerPreferences.titleTopSpacing,
+            titleBottomSpacing: readerPreferences.titleBottomSpacing,
+            screenWidth: screenWidth,
+            contentRevision: contentRevision
+        )
+    }
+
+    private func resolvedInitialOnlineSublineRestore(contentRevision: String) -> (lineOffsetFraction: Double?, chapterHeaderOffset: Double?) {
+        guard readerPreferences.turnPageType == 3,
+              textNavigation.pending == nil,
+              !pendingJumpToLastPage,
+              currentPageLocationChapterID == nil,
+              let saved = viewModel.restoredSublinePosition else {
+            return (nil, nil)
+        }
+        let width = currentReaderScreenSize().width
+        guard width > 0 else { return (nil, nil) }
+        return saved.resolved(matching: onlineSublineLayoutSignature(contentRevision: contentRevision, screenWidth: width))
+    }
+
     private var readerBody: some View {
         Group {
             if let content = viewModel.content {
@@ -1384,6 +1420,13 @@ private struct ReaderScreen: View {
                     let renderedOffset = rendererInitialTextOffset
                     let renderedRevision = textNavigation.revision
                     let renderedChapterID = viewModel.currentChapter.id
+                    let displayRevision = ReaderScreenRevision.displayed(viewModel.contentRevision, mode: effectiveFanjianMode)
+                    let sublineRestore = resolvedInitialOnlineSublineRestore(contentRevision: displayRevision)
+                    let shouldRestoreOffset = textNavigation.pending?.chapterID == viewModel.currentChapter.id
+                        || (readerPreferences.turnPageType == 3
+                            && !pendingJumpToLastPage
+                            && currentPageLocationChapterID == nil
+                            && (renderedOffset > 0 || sublineRestore.lineOffsetFraction != nil || sublineRestore.chapterHeaderOffset != nil))
                     ReaderRendererHost(
                         bookID: viewModel.bookID,
                         chapterID: viewModel.currentChapter.id,
@@ -1393,7 +1436,7 @@ private struct ReaderScreen: View {
                         bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
                         chapterTitle: ChineseConverter.convert(viewModel.currentChapter.title, mode: effectiveFanjianMode),
                         text: displayedContent(from: content),
-                        contentRevision: ReaderScreenRevision.displayed(viewModel.contentRevision, mode: effectiveFanjianMode),
+                        contentRevision: displayRevision,
                         attributedText: displayedAttributedContent(from: content),
                         adjacentPageCandidates: displayedPageWindowCandidates(),
                         initialPage: rendererInitialPage,
@@ -1457,7 +1500,9 @@ private struct ReaderScreen: View {
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
-                        restoreTextOffset: textNavigation.pending?.chapterID == viewModel.currentChapter.id,
+                        restoreTextOffset: shouldRestoreOffset,
+                        initialLineOffsetFraction: sublineRestore.lineOffsetFraction,
+                        initialHeaderOffset: sublineRestore.chapterHeaderOffset,
                         navigationRevision: textNavigation.revision,
                         mediaHTML: content.cleanContent,
                         contentTitle: ChineseConverter.convert(content.title ?? "", mode: effectiveFanjianMode),
@@ -4446,25 +4491,29 @@ private struct ReaderScreen: View {
         if totalPages != selection.totalPages {
             totalPages = selection.totalPages
         }
-        currentVisiblePageText = selection.location.pageText
-        currentPageLocation = selection.location
-        currentPageLocationChapterID = selection.chapterID
         visibleChapterContext = ReaderVisibleChapterContext(selection: selection)
         completeCatalogJumpIfVisible(selection: selection)
-        let selectionKey = "\(selection.id.id)|\(selection.totalPages)|\(selection.location.textOffset)"
+        let selectionKey = "\(selection.id.id)|\(selection.totalPages)|\(selection.location.textOffset)|\(ReaderScrollSublinePosition.quantizedLineOffsetFraction(selection.location.lineOffsetFraction) ?? -1)|\(ReaderScrollSublinePosition.quantizedChapterHeaderOffset(selection.location.chapterHeaderOffset) ?? -1)|\(selection.isRestoringClampedPosition ? 1 : 0)"
         let isDuplicateSelection = selectionKey == lastVisiblePageSelectionKey
         lastVisiblePageSelectionKey = selectionKey
         if !isDuplicateSelection {
             logReaderEvent("pageChanged chapterIndex=\(selection.chapterIndex) page=\(selection.pageIndex + 1)/\(max(selection.totalPages, 1)) title=\(selection.chapterTitle)")
         }
-        viewModel.scheduleProgressSave(
-            chapterID: selection.chapterID,
-            chapterURL: selection.chapterURL,
-            chapterTitle: selection.chapterTitle,
-            chapterIndex: selection.chapterIndex,
-            sourceID: selection.sourceID,
-            update: currentProgressUpdate(location: selection.location)
-        )
+        if !selection.isRestoringClampedPosition {
+            currentVisiblePageText = selection.location.pageText
+            currentPageLocation = selection.location
+            currentPageLocationChapterID = selection.chapterID
+            if !selection.isActivelyScrolling {
+                viewModel.scheduleProgressSave(
+                    chapterID: selection.chapterID,
+                    chapterURL: selection.chapterURL,
+                    chapterTitle: selection.chapterTitle,
+                    chapterIndex: selection.chapterIndex,
+                    sourceID: selection.sourceID,
+                    update: currentProgressUpdate(location: selection.location)
+                )
+            }
+        }
         if !isDuplicateSelection {
             recenterPageWindowIfNeeded(around: selection.chapterIndex, keep: selection.id)
         }
@@ -4532,6 +4581,14 @@ private struct ReaderScreen: View {
         let screenSize = resolvedLocation.screenSize.isUsable
             ? resolvedLocation.screenSize
             : currentReaderScreenSize()
+        let mode: ReaderReadingMode = readerPreferences.turnPageType == 3 ? .verticalScroll : .paged
+        let layoutSignature: String?
+        if mode == .verticalScroll, screenSize.width > 0 {
+            let revision = ReaderScreenRevision.displayed(viewModel.contentRevision, mode: effectiveFanjianMode)
+            layoutSignature = onlineSublineLayoutSignature(contentRevision: revision, screenWidth: screenSize.width)
+        } else {
+            layoutSignature = nil
+        }
         return ReaderProgressUpdate(
             pageIndex: resolvedPage,
             totalPages: resolvedTotal,
@@ -4542,7 +4599,10 @@ private struct ReaderScreen: View {
             fontSize: fontSize,
             lineHeight: fontSize + lineSpacing,
             screenSize: screenSize,
-            readingMode: .paged
+            readingMode: mode,
+            lineOffsetFraction: mode == .verticalScroll ? resolvedLocation.lineOffsetFraction : nil,
+            chapterHeaderOffset: mode == .verticalScroll ? resolvedLocation.chapterHeaderOffset : nil,
+            layoutSignature: layoutSignature
         )
     }
 
@@ -4573,6 +4633,10 @@ private struct ReaderScreen: View {
         notifyBookshelf: Bool = false,
         protectInBackground: Bool = false
     ) {
+        if lastVisiblePageSelection?.isRestoringClampedPosition == true,
+           currentPageLocationChapterID == nil {
+            return
+        }
         let context = currentVisibleChapterContext
         logReaderEvent("\(reason) flushVisibleProgress chapterIndex=\(context.chapterIndex) page=\(currentPage + 1)/\(max(totalPages, 1))")
         let saveTask = viewModel.flushProgressSaveInBackground(

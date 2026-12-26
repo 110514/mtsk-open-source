@@ -73,6 +73,8 @@ struct ReaderRendererHost: View {
     var speechFollowMode: ReaderSpeechFollowMode = .following
     var onUserPageNavigation: () -> Void = {}
     var restoreTextOffset: Bool = false
+    var initialLineOffsetFraction: Double? = nil
+    var initialHeaderOffset: Double? = nil
     var navigationRevision: Int = 0
     var mediaHTML: String = ""
     var contentTitle: String = ""
@@ -109,6 +111,8 @@ struct ReaderRendererHost: View {
             adjacentCandidates: adjacentPageCandidates,
             initialPage: initialPage,
             initialTextOffset: restoreTextOffset ? initialTextOffset : nil,
+            initialLineOffsetFraction: restoreTextOffset ? initialLineOffsetFraction : nil,
+            initialHeaderOffset: restoreTextOffset ? initialHeaderOffset : nil,
             navigationRevision: navigationRevision,
             jumpToLastPage: jumpToLastPage,
             onConsumeJumpToLast: onConsumeJumpToLast,

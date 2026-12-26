@@ -237,5 +237,326 @@ final class ReaderScrollModeTests: XCTestCase {
         XCTAssertFalse(result.slices.isEmpty)
         XCTAssertEqual(result.slices.count, result.heights.count)
     }
+
+    func testSublinePositionSanitizationQuantizationAndSignatureMatching() {
+        XCTAssertNil(ReaderScrollSublinePosition.sanitizeLineOffsetFraction(nil))
+        XCTAssertNil(ReaderScrollSublinePosition.sanitizeLineOffsetFraction(.nan))
+        XCTAssertNil(ReaderScrollSublinePosition.sanitizeLineOffsetFraction(.infinity))
+        XCTAssertEqual(ReaderScrollSublinePosition.sanitizeLineOffsetFraction(-0.2), 0)
+        XCTAssertEqual(ReaderScrollSublinePosition.sanitizeLineOffsetFraction(1.4), 0.99)
+        XCTAssertEqual(ReaderScrollSublinePosition.quantizedLineOffsetFraction(0.456), 46)
+
+        XCTAssertNil(ReaderScrollSublinePosition.sanitizeChapterHeaderOffset(-.infinity))
+        XCTAssertEqual(ReaderScrollSublinePosition.sanitizeChapterHeaderOffset(-5), 0)
+        XCTAssertEqual(ReaderScrollSublinePosition.quantizedChapterHeaderOffset(22.3), 45)
+
+        let sigA = ReaderScrollSublinePosition.makeLayoutSignature(
+            fontName: "",
+            fontSize: 20,
+            lineSpacing: 10,
+            paragraphSpacing: 14,
+            wordSpacing: 0,
+            fontWeight: 0,
+            headIndentCharacters: 2,
+            alignmentRaw: 0,
+            horizontalPadding: 20,
+            titleFontSizeOffset: 1,
+            titleFontWeight: 3,
+            titleLineSpacing: 10,
+            titleTopSpacing: 0,
+            titleBottomSpacing: 14,
+            screenWidth: 390,
+            contentRevision: "rev-1"
+        )
+        let sigB = ReaderScrollSublinePosition.makeLayoutSignature(
+            fontName: "",
+            fontSize: 22,
+            lineSpacing: 10,
+            paragraphSpacing: 14,
+            wordSpacing: 0,
+            fontWeight: 0,
+            headIndentCharacters: 2,
+            alignmentRaw: 0,
+            horizontalPadding: 20,
+            titleFontSizeOffset: 1,
+            titleFontWeight: 3,
+            titleLineSpacing: 10,
+            titleTopSpacing: 0,
+            titleBottomSpacing: 14,
+            screenWidth: 390,
+            contentRevision: "rev-1"
+        )
+
+        // Header offset takes precedence over line fraction when both are supplied.
+        let headerPos = ReaderScrollSublinePosition.normalized(
+            lineOffsetFraction: 0.4,
+            chapterHeaderOffset: 18.5,
+            layoutSignature: sigA
+        )
+        XCTAssertNil(headerPos?.lineOffsetFraction)
+        XCTAssertEqual(headerPos?.chapterHeaderOffset, 18.5)
+        XCTAssertEqual(headerPos?.resolved(matching: sigA).chapterHeaderOffset, 18.5)
+        XCTAssertNil(headerPos?.resolved(matching: sigA).lineOffsetFraction)
+        XCTAssertNil(headerPos?.resolved(matching: sigB).chapterHeaderOffset)
+        XCTAssertNil(headerPos?.resolved(matching: "").chapterHeaderOffset)
+
+        let emptyPos = ReaderScrollSublinePosition.normalized(
+            lineOffsetFraction: .nan,
+            chapterHeaderOffset: nil,
+            layoutSignature: sigA
+        )
+        XCTAssertNil(emptyPos)
+
+        let location = ReaderPageLocation(
+            pageIndex: 0,
+            totalPages: 2,
+            paragraphIndex: 0,
+            textOffset: 0,
+            progressPercent: 0,
+            screenSize: ReaderScreenSize(width: 390, height: 844),
+            pageText: "示例",
+            lineOffsetFraction: 1.5,
+            chapterHeaderOffset: -3
+        )
+        XCTAssertEqual(location.lineOffsetFraction, 0.99)
+        XCTAssertEqual(location.chapterHeaderOffset, 0)
+
+        let update = ReaderProgressUpdate(
+            pageIndex: 0,
+            totalPages: 2,
+            paragraphIndex: 0,
+            textOffset: 0,
+            scrollOffset: 0,
+            progressPercent: 0,
+            fontSize: 20,
+            lineHeight: 30,
+            screenSize: ReaderScreenSize(width: 390, height: 844),
+            readingMode: .verticalScroll,
+            lineOffsetFraction: 0.42,
+            chapterHeaderOffset: 12,
+            layoutSignature: sigA
+        )
+        XCTAssertEqual(update.chapterHeaderOffset, 12)
+        XCTAssertNil(update.lineOffsetFraction)
+        XCTAssertEqual(update.layoutSignature, sigA)
+    }
+
+    func testChapterTitleBlockStoredAttributedTextAndSlicePrewarm() throws {
+        MTSKReaderTextFrameCache.removeAll()
+
+        let block = try XCTUnwrap(
+            MTSKChapterTitleBlock.make(
+                title: "第十二章 预热测试",
+                bodyFontSize: 20,
+                width: 350,
+                availableHeight: 700
+            )
+        )
+        XCTAssertTrue(block.attributedText === block.attributedText)
+        XCTAssertTrue(block.attributedText(truncatingTail: false) === block.attributedText)
+        XCTAssertFalse(block.attributedText(truncatingTail: true) === block.attributedText)
+
+        let body = Array(repeating: "风吹过长街，灯影摇晃，远处的钟声缓缓传来，落在寂静的石阶上。", count: 40)
+            .joined(separator: "\n\n")
+        let config = MTSKReaderTypesettingConfig(
+            turnPageType: 3,
+            viewportBounds: CGRect(x: 0, y: 0, width: 390, height: 844)
+        )
+        let columnSize = CGSize(width: 350, height: 700)
+        let leading = try XCTUnwrap(
+            MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                text: body,
+                chapterTitle: "第十二章 预热测试",
+                columnSize: columnSize,
+                config: config,
+                prewarmBoundary: .leading,
+                displayScale: 2
+            )
+        )
+        XCTAssertNotNil(leading.titleBlock)
+        XCTAssertEqual(leading.titleWidth, columnSize.width, accuracy: 0.01)
+        let firstHeight = (max(0, leading.heights[0]) * 2).rounded() / 2
+        XCTAssertTrue(
+            MTSKReaderTextFrameCache.isCached(
+                for: leading.slices[0].attributedString,
+                size: CGSize(width: 350, height: firstHeight)
+            )
+        )
+
+        MTSKReaderTextFrameCache.removeAll()
+        let trailing = try XCTUnwrap(
+            MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                text: body,
+                chapterTitle: "第十二章 预热测试",
+                columnSize: columnSize,
+                config: config,
+                prewarmBoundary: .trailing,
+                displayScale: 2
+            )
+        )
+        let lastIndex = trailing.slices.count - 1
+        let lastHeight = (max(0, trailing.heights[lastIndex]) * 2).rounded() / 2
+        XCTAssertTrue(
+            MTSKReaderTextFrameCache.isCached(
+                for: trailing.slices[lastIndex].attributedString,
+                size: CGSize(width: 350, height: lastHeight)
+            )
+        )
+    }
+
+    func testClampedEndOfChapterRestoreUnclampsOnNextChapterAndResolvesAtEndOfBook() {
+        let container = MTSKReadScrollContainer()
+        container.loadViewIfNeeded()
+        container.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        container.view.layoutIfNeeded()
+
+        let ch1 = makeChapter(index: 1, title: "第一章 截断恢复", heights: [500, 500, 500])
+        let ch2 = makeChapter(index: 2, title: "第二章 追加章节", heights: [500, 500])
+        let targetSlice = ch1.slices[2]
+        let targetOffset = targetSlice.sourceUTF16Range.location + targetSlice.sourceUTF16Range.length / 2
+
+        container.setChapters(
+            [ch1],
+            scrollToChapter: 1,
+            initialPage: 2,
+            initialTextOffset: targetOffset
+        )
+        XCTAssertTrue(container.isRestoringClampedPosition)
+        XCTAssertEqual(container.pendingClampedTargetTextOffset, targetOffset)
+        let clampedY = container.tableView.contentOffset.y
+
+        // Appending next chapter expands contentSize and unclamps the saved target offset.
+        container.syncChapters([ch1, ch2], anchorChapterIndex: 1)
+        XCTAssertFalse(container.isRestoringClampedPosition)
+        XCTAssertGreaterThan(container.tableView.contentOffset.y, clampedY)
+
+        // Dragging cancels a pending clamped restore immediately.
+        container.setChapters(
+            [ch1],
+            scrollToChapter: 1,
+            initialPage: 2,
+            initialTextOffset: targetOffset
+        )
+        XCTAssertTrue(container.isRestoringClampedPosition)
+        container.scrollViewWillBeginDragging(container.tableView)
+        XCTAssertFalse(container.isRestoringClampedPosition)
+
+        // At true end-of-book, resolvePendingClampedRestoreAtEndOfBookIfVisible clears protection.
+        container.setChapters(
+            [ch1],
+            scrollToChapter: 1,
+            initialPage: 2,
+            initialTextOffset: targetOffset
+        )
+        XCTAssertTrue(container.isRestoringClampedPosition)
+        XCTAssertTrue(container.resolvePendingClampedRestoreAtEndOfBookIfVisible())
+        XCTAssertFalse(container.isRestoringClampedPosition)
+    }
+
+    func testSublineAndChapterHeaderRestoreAccuracy() throws {
+        let container = MTSKReadScrollContainer()
+        container.loadViewIfNeeded()
+        container.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        container.view.layoutIfNeeded()
+
+        let longBody = Array(repeating: "山雨欲来风满楼，庭前青竹在暮色中轻轻摇曳，石桌上茶香渐散。", count: 40)
+            .joined(separator: "\n\n")
+        let config = MTSKReaderTypesettingConfig(
+            turnPageType: 3,
+            viewportBounds: container.view.bounds
+        )
+        let sliced = try XCTUnwrap(
+            MTSKReaderTypesettingPipeline.sliceScrollChapter(
+                text: longBody,
+                chapterTitle: "第一章 标题半行测试\n副标题换行测试",
+                columnSize: CGSize(width: 350, height: 700),
+                config: config
+            )
+        )
+        let chapter = MTSKReadScrollContainer.ChapterSlice(
+            chapterIndex: 0,
+            chapterID: "ch-0",
+            chapterTitle: sliced.displayTitle,
+            slices: sliced.slices,
+            heights: sliced.heights,
+            sourceID: "test",
+            chapterURL: "ch-0",
+            titleMediaSource: "",
+            contentRevision: "rev-0",
+            precomputedTitleBlock: sliced.titleBlock,
+            precomputedTitleWidth: sliced.titleWidth
+        )
+
+        // 1. Chapter header offset restores within the title block region.
+        let headerHeight = container.chapterHeaderMetrics(for: chapter.chapterTitle, width: 350).totalHeight
+        XCTAssertGreaterThan(headerHeight, 20)
+        let targetHeader = min(headerHeight - 2, 18)
+        container.setChapters([chapter], scrollToChapter: 0, initialPage: 0, initialTextOffset: 0, initialHeaderOffset: targetHeader)
+        let restoredHeader = try XCTUnwrap(container.visibleChapterHeaderOffset)
+        XCTAssertEqual(restoredHeader, targetHeader, accuracy: 1.5)
+
+        // 2. Line-0 half-line restore with textOffset == 0 must not snap back to 0.
+        container.setChapters(
+            [chapter],
+            scrollToChapter: 0,
+            initialPage: 0,
+            initialTextOffset: 0,
+            initialHeaderOffset: nil,
+            initialLineOffsetFraction: 0.45
+        )
+        XCTAssertNil(container.visibleChapterHeaderOffset)
+        let lineAnchor = try XCTUnwrap(container.visibleLineAnchor)
+        XCTAssertEqual(lineAnchor.textOffset, 0)
+        XCTAssertEqual(lineAnchor.lineOffsetFraction ?? -1, 0.45, accuracy: 0.12)
+    }
+
+    func testAppendOnlySyncFastPathPreservesOffsetWithPrecomputedTitleBlock() throws {
+        let container = MTSKReadScrollContainer()
+        container.loadViewIfNeeded()
+        container.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        container.view.layoutIfNeeded()
+
+        let base1 = makeChapter(index: 1, title: "第一章 预计算标题", heights: [520, 480])
+        let titleBlock = try XCTUnwrap(
+            MTSKChapterTitleBlock.make(
+                title: base1.chapterTitle,
+                bodyFontSize: container.fontSize,
+                fontName: container.fontName,
+                fontWeight: container.fontWeight,
+                style: container.titleStyle,
+                width: 350,
+                availableHeight: container.viewportLayout?.columnSize.height
+            )
+        )
+        let ch1 = MTSKReadScrollContainer.ChapterSlice(
+            chapterIndex: base1.chapterIndex,
+            chapterID: base1.chapterID,
+            chapterTitle: base1.chapterTitle,
+            slices: base1.slices,
+            heights: base1.heights,
+            sourceID: base1.sourceID,
+            chapterURL: base1.chapterURL,
+            titleMediaSource: base1.titleMediaSource,
+            contentRevision: base1.contentRevision,
+            precomputedTitleBlock: titleBlock,
+            precomputedTitleWidth: 350
+        )
+        let ch2 = makeChapter(index: 2, title: "第二章 尾部追加", heights: [500, 480])
+        let expectedHeader = container.chapterHeaderMetrics(for: base1.chapterTitle, width: 350).totalHeight
+        XCTAssertEqual(
+            container.sectionHeight(for: ch1),
+            520 + 480 + expectedHeader + container.chapterEndSpacing,
+            accuracy: 0.01
+        )
+
+        container.setChapters([ch1], scrollToChapter: 1)
+        container.tableView.contentOffset.y = 140
+        container.tableView.layoutIfNeeded()
+        let beforeY = container.tableView.contentOffset.y
+
+        container.syncChapters([ch1, ch2], anchorChapterIndex: 1)
+        XCTAssertEqual(container.chapters.map(\.chapterIndex), [1, 2])
+        XCTAssertEqual(container.tableView.contentOffset.y, beforeY, accuracy: 0.5)
+    }
 }
 #endif

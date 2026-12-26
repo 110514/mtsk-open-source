@@ -16,13 +16,19 @@ public final class MTSKTextReadTV: UIView {
         didSet {
             guard oldValue !== attributedString else { return }
             lastFrameString = nil
-            accessibilityLabel = attributedString?.string
             updateFrameRef()
             updateAnnotationRects()
             updateSelectionRects()
             updateSpeakingRects()
             setNeedsDisplay()
         }
+    }
+
+    private var explicitAccessibilityLabel: String?
+
+    public override var accessibilityLabel: String? {
+        get { explicitAccessibilityLabel ?? attributedString?.string }
+        set { explicitAccessibilityLabel = newValue }
     }
 
     public var selectedRange: NSRange? {
@@ -195,7 +201,7 @@ public final class MTSKTextReadTV: UIView {
         self.frameRef = resolved.frame
         self.laidOutLines = resolved.laidOutLines
         self.drawsLinesIndividually = resolved.drawsLinesIndividually
-        updateInlineMedia(in: resolved.frame, attributedString: attributedString)
+        updateInlineMedia(in: resolved.frame, attributedString: attributedString, hasInlineMedia: resolved.hasInlineMedia)
         layoutParagraphButtons()
         return true
     }
@@ -216,8 +222,59 @@ public final class MTSKTextReadTV: UIView {
         return lines.last.map { layout.offsets.sourceOffset(forLayout: CTLineGetStringRange($0).location) }
     }
 
-    func verticalPosition(forTextOffset offset: Int) -> CGFloat? {
-        guard frameRef != nil, let layout = laidOutLines else { return nil }
+    struct VerticalLineAnchor: Equatable {
+        let sourceOffset: Int
+        let lineTop: CGFloat
+        let lineHeight: CGFloat
+        let lineOffsetFraction: CGFloat
+    }
+
+    /// Returns the actual line intersecting the viewport top edge together with
+    /// the fraction of that line scrolled above `y` (`0...0.99`), guaranteeing
+    /// that `sourceOffset` and `lineOffsetFraction` belong to the exact same line.
+    func verticalLineAnchor(atVerticalPosition y: CGFloat) -> VerticalLineAnchor? {
+        guard frameRef != nil, let layout = laidOutLines, !layout.lines.isEmpty else { return nil }
+        let lines = layout.lines
+        let origins = layout.origins
+        for (index, line) in lines.enumerated() {
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+            let lineTop = bounds.height - origins[index].y - ascent
+            let lineBottom = bounds.height - origins[index].y + descent
+            guard lineBottom > y + 0.001 else { continue }
+            let lineHeight = max(0, lineBottom - lineTop)
+            let sourceOffset = layout.offsets.sourceOffset(forLayout: CTLineGetStringRange(line).location)
+            let fraction: CGFloat
+            if y >= lineTop, lineHeight > 0.5 {
+                fraction = min(max((y - lineTop) / lineHeight, 0), 0.99)
+            } else {
+                fraction = 0
+            }
+            return VerticalLineAnchor(
+                sourceOffset: sourceOffset,
+                lineTop: max(0, lineTop),
+                lineHeight: lineHeight,
+                lineOffsetFraction: fraction
+            )
+        }
+        guard let lastLine = lines.last else { return nil }
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        CTLineGetTypographicBounds(lastLine, &ascent, &descent, nil)
+        let lineTop = bounds.height - origins[lines.count - 1].y - ascent
+        let lineHeight = max(0, ascent + descent)
+        let sourceOffset = layout.offsets.sourceOffset(forLayout: CTLineGetStringRange(lastLine).location)
+        return VerticalLineAnchor(
+            sourceOffset: sourceOffset,
+            lineTop: max(0, lineTop),
+            lineHeight: lineHeight,
+            lineOffsetFraction: 0
+        )
+    }
+
+    func verticalLineMetrics(forTextOffset offset: Int) -> (lineTop: CGFloat, lineHeight: CGFloat)? {
+        guard frameRef != nil, let layout = laidOutLines, !layout.lines.isEmpty else { return nil }
         let layoutOffset = layout.offsets.layoutOffset(forSource: offset)
         let lines = layout.lines
         let origins = layout.origins
@@ -225,11 +282,33 @@ public final class MTSKTextReadTV: UIView {
             let range = CTLineGetStringRange(line)
             if layoutOffset >= range.location && layoutOffset < range.location + range.length {
                 var ascent: CGFloat = 0
-                CTLineGetTypographicBounds(line, &ascent, nil, nil)
-                return max(0, bounds.height - origins[index].y - ascent)
+                var descent: CGFloat = 0
+                CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+                return (max(0, bounds.height - origins[index].y - ascent), max(0, ascent + descent))
+            }
+        }
+        if let lastLine = lines.last {
+            let lastRange = CTLineGetStringRange(lastLine)
+            if layoutOffset >= lastRange.location + lastRange.length {
+                var ascent: CGFloat = 0
+                var descent: CGFloat = 0
+                CTLineGetTypographicBounds(lastLine, &ascent, &descent, nil)
+                return (max(0, bounds.height - origins[lines.count - 1].y - ascent), max(0, ascent + descent))
             }
         }
         return nil
+    }
+
+    func verticalPosition(forTextOffset offset: Int) -> CGFloat? {
+        verticalLineMetrics(forTextOffset: offset)?.lineTop
+    }
+
+    func verticalPosition(forTextOffset offset: Int, lineOffsetFraction: CGFloat?) -> CGFloat? {
+        guard let metrics = verticalLineMetrics(forTextOffset: offset) else { return nil }
+        guard let fraction = lineOffsetFraction, fraction.isFinite, fraction > 0, metrics.lineHeight > 0.5 else {
+            return metrics.lineTop
+        }
+        return metrics.lineTop + min(max(fraction, 0), 0.99) * metrics.lineHeight
     }
 
     func stopInlineMedia() {
@@ -238,7 +317,19 @@ public final class MTSKTextReadTV: UIView {
         }
     }
 
-    private func updateInlineMedia(in frame: CTFrame, attributedString: NSAttributedString) {
+    private func updateInlineMedia(in frame: CTFrame, attributedString: NSAttributedString, hasInlineMedia: Bool) {
+        if !hasInlineMedia {
+            if !mediaButtons.isEmpty {
+                stopInlineMedia()
+                mediaButtons.forEach { $0.removeFromSuperview() }
+                mediaButtons.removeAll()
+                mediaViewsByKey.removeAll()
+                updateAccessibilityElements()
+            }
+            lastMediaString = attributedString
+            lastMediaBounds = bounds
+            return
+        }
         guard lastMediaString !== attributedString || lastMediaBounds != bounds else { return }
         let sameDocument = lastMediaString === attributedString
         lastMediaString = attributedString
