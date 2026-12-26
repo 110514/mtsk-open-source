@@ -10,7 +10,6 @@ import Foundation
 enum ReaderChapterContentCacheStatus: Equatable {
     case loading
     case ready
-    case error
 }
 
 enum ReaderChapterContentLoadMode {
@@ -66,7 +65,6 @@ struct ReaderChapterContentCacheItem {
     var isPrefetch: Bool
     var content: ChapterContentModel?
     var status: ReaderChapterContentCacheStatus
-    var error: Error?
     var loadedAt: Date?
     var lastAccessAt: Date
     var requestTask: Task<ChapterContentModel, Error>?
@@ -116,12 +114,6 @@ final class ReaderChapterLoadCoordinator {
                     }
                     return try await waitForLoad(requestTask, requestID: requestID, cacheKey: request.cacheKey)
                 }
-            case .error:
-                if request.loadMode == .prefetch {
-                    cache[request.cacheKey] = nil
-                    break
-                }
-                throw cached.error ?? ReaderError.storageFailure("章节内容加载失败")
             }
         } else if let cached = cache[request.cacheKey] {
             cached.requestTask?.cancel()
@@ -130,14 +122,12 @@ final class ReaderChapterLoadCoordinator {
 
         let responseLoadMode = request.loadMode.responseLoadMode
         let loadTask = Task.detached(priority: request.loadMode.taskPriority) {
-            // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
-            // 老系统跳过：loader 拿不到 mode 时读默认值，正文加载行为略有差异但不崩。
-            if #available(iOS 17.0, *) {
-                return try await ResponseLoadContext.$mode.withValue(responseLoadMode) {
-                    try await loader(request)
-                }
-            } else {
-                return try await loader(request)
+            try await ResponseLoadContext.withLoadMode(
+                responseLoadMode,
+                sourceID: request.chapter.sourceID,
+                url: request.chapter.url
+            ) {
+                try await loader(request)
             }
         }
         cache[request.cacheKey] = ReaderChapterContentCacheItem(
@@ -149,7 +139,6 @@ final class ReaderChapterLoadCoordinator {
             isPrefetch: request.loadMode == .prefetch,
             content: nil,
             status: .loading,
-            error: nil,
             loadedAt: nil,
             lastAccessAt: Date(),
             requestTask: loadTask
@@ -176,18 +165,22 @@ final class ReaderChapterLoadCoordinator {
                     task.cancel()
                 }
             }
-            try Task.checkCancellation()
+            // 先落缓存再检查取消：避免最后一个等待者在返回瞬间被取消时反而抹除已完成内容。
             storeContent(output, requestID: requestID, cacheKey: cacheKey)
+            try Task.checkCancellation()
             return output
         } catch {
             // 最后一个调用者在订阅前就被取消时，没人会再停这个任务，这里补停。
-            if error is CancellationError, !task.isCancelled, (subscriberCounts[requestID] ?? 1) <= 1 {
+            if error is CancellationError,
+               !task.isCancelled,
+               (subscriberCounts[requestID] ?? 1) <= 1,
+               cache[cacheKey]?.requestID == requestID {
                 task.cancel()
             }
             // A cancelled prefetch subscriber must not clear a task promoted to
             // foreground while another caller still awaits the same chapter.
             if !(error is CancellationError) || task.isCancelled {
-                storeError(error, requestID: requestID, cacheKey: cacheKey)
+                clearFailedLoad(requestID: requestID, cacheKey: cacheKey)
             }
             throw error
         }
@@ -252,8 +245,6 @@ final class ReaderChapterLoadCoordinator {
         switch cached.status {
         case .ready, .loading:
             return true
-        case .error:
-            return false
         }
     }
 
@@ -278,9 +269,6 @@ final class ReaderChapterLoadCoordinator {
                 key != currentCacheKey && item.status != .loading
             }
             .sorted {
-                if $0.value.status != $1.value.status {
-                    return $0.value.status == .error
-                }
                 let lhsDistance = abs($0.value.chapterIndex - currentIndex)
                 let rhsDistance = abs($1.value.chapterIndex - currentIndex)
                 if lhsDistance == rhsDistance {
@@ -314,33 +302,17 @@ final class ReaderChapterLoadCoordinator {
                 finalURL: output.finalURL
             ),
             status: .ready,
-            error: nil,
             loadedAt: Date(),
             lastAccessAt: Date(),
             requestTask: nil
         )
     }
 
-    private func storeError(_ error: Error, requestID: UUID, cacheKey: String) {
+    private func clearFailedLoad(requestID: UUID, cacheKey: String) {
+        // 失败条目不长期缓存，避免毒化后续非 forceRefresh 的前台请求；
+        // 重复失败冷却由 ReaderStore 的失败跟踪器负责。
         guard let current = cache[cacheKey], current.requestID == requestID else { return }
-        if current.isPrefetch || error is CancellationError {
-            cache[cacheKey] = nil
-            return
-        }
-        cache[cacheKey] = ReaderChapterContentCacheItem(
-            bookID: current.bookID,
-            chapterID: current.chapterID,
-            chapterIndex: current.chapterIndex,
-            title: current.title,
-            requestID: nil,
-            isPrefetch: false,
-            content: nil,
-            status: .error,
-            error: error,
-            loadedAt: nil,
-            lastAccessAt: Date(),
-            requestTask: nil
-        )
+        cache[cacheKey] = nil
     }
 }
 

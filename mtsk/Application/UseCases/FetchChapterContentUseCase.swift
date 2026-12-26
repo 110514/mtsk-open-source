@@ -286,7 +286,12 @@ struct FetchChapterContentUseCase {
             trace?.mark("contentCacheSaveFinished")
         }
         if forceRefresh {
-            result = try await operation()
+            result = try await ResponseLoadContext.withForceRefreshBypass(
+                sourceID: sourceID,
+                url: requestChapterURL
+            ) {
+                try await operation()
+            }
         } else {
             // The shared task persists once for all of its subscribers. Same key means
             // the same cache row id, so saving per subscriber only repeated the

@@ -42,11 +42,97 @@ enum ResponseLoadMode: Sendable {
 
 enum ResponseLoadContext {
     @TaskLocal static var mode: ResponseLoadMode = .foreground
+    /// 显式重试（`forceRefresh`）时置为 true，跳过响应缓存与在飞 GET 合并，避免搭上网络刚恢复时可能已挂死的预取请求。
+    @TaskLocal static var bypassesInFlightCoalescing = false
+
+    private static let legacyLock = NSLock()
+    private static var legacyBypassCounts: [String: Int] = [:]
+    private static var legacyPrefetchCounts: [String: Int] = [:]
+
+    private static func scopeKey(sourceID: String, url: String) -> String {
+        "\(sourceID)::\(normalizedChapterURLMatchText(url))"
+    }
+
+    static func withForceRefreshBypass<T>(
+        sourceID: String,
+        url: String,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        if #available(iOS 17.0, *) {
+            return try await $bypassesInFlightCoalescing.withValue(true, operation: operation)
+        }
+        let key = scopeKey(sourceID: sourceID, url: url)
+        legacyLock.lock()
+        legacyBypassCounts[key, default: 0] += 1
+        legacyLock.unlock()
+        defer {
+            legacyLock.lock()
+            let next = (legacyBypassCounts[key] ?? 1) - 1
+            legacyBypassCounts[key] = next > 0 ? next : nil
+            legacyLock.unlock()
+        }
+        return try await operation()
+    }
+
+    static func withLoadMode<T>(
+        _ loadMode: ResponseLoadMode,
+        sourceID: String,
+        url: String,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        if #available(iOS 17.0, *) {
+            return try await $mode.withValue(loadMode, operation: operation)
+        }
+        guard loadMode == .prefetch else {
+            return try await operation()
+        }
+        let key = scopeKey(sourceID: sourceID, url: url)
+        legacyLock.lock()
+        legacyPrefetchCounts[key, default: 0] += 1
+        legacyLock.unlock()
+        defer {
+            legacyLock.lock()
+            let next = (legacyPrefetchCounts[key] ?? 1) - 1
+            legacyPrefetchCounts[key] = next > 0 ? next : nil
+            legacyLock.unlock()
+        }
+        return try await operation()
+    }
+
+    static func effectiveBypassesInFlightCoalescing(for request: RequestDescriptor) -> Bool {
+        if let explicit = request.bypassesInFlightCoalescing {
+            return explicit
+        }
+        if bypassesInFlightCoalescing {
+            return true
+        }
+        let sourceKey = request.sourceConcurrencyKey ?? request.resolvedCookieOwnerKey ?? ""
+        guard !sourceKey.isEmpty else { return false }
+        let key = scopeKey(sourceID: sourceKey, url: request.url)
+        legacyLock.lock()
+        defer { legacyLock.unlock() }
+        return (legacyBypassCounts[key] ?? 0) > 0
+    }
+
+    static func effectiveMode(for request: RequestDescriptor) -> ResponseLoadMode {
+        if let isPrefetch = request.isPrefetchLoad {
+            return isPrefetch ? .prefetch : .foreground
+        }
+        if mode == .prefetch {
+            return .prefetch
+        }
+        let sourceKey = request.sourceConcurrencyKey ?? request.resolvedCookieOwnerKey ?? ""
+        guard !sourceKey.isEmpty else { return mode }
+        let key = scopeKey(sourceID: sourceKey, url: request.url)
+        legacyLock.lock()
+        defer { legacyLock.unlock() }
+        return (legacyPrefetchCounts[key] ?? 0) > 0 ? .prefetch : .foreground
+    }
 }
 
 struct ResponseLoader {
-    private static let inFlightLoads = ResponseInFlightLoadStore()
     private static let hostConcurrencyLimiter = HTTPHostConcurrencyLimiter()
+    private static let inFlightLoads = ResponseInFlightLoadStore(hostLimiter: hostConcurrencyLimiter)
     private static let maximumConnectionsPerHost = 2
     private static func makeSharedHTTPSession(timeout: TimeInterval) -> URLSession {
         URLSession(configuration: sharedHTTPSessionConfiguration(timeout: timeout))
@@ -138,23 +224,31 @@ struct ResponseLoader {
 
         let prepared = try preparedURLRequest(for: request, url: url)
         let cacheTime = max(request.cacheTime ?? 0, 0)
+        let bypassesCoalescing = ResponseLoadContext.effectiveBypassesInFlightCoalescing(for: request)
         let cacheEnabled = !request.forbidCache && cacheTime > 0
         let cacheKey = runtimeCacheKey(for: request, url: url, headers: prepared.headers)
-        if cacheEnabled, let cached = await cache.fetch(key: cacheKey) {
+        if cacheEnabled, !bypassesCoalescing, let cached = await cache.fetch(key: cacheKey) {
             logger.logRuntime("http cache hit \(request.method.rawValue) \(url.absoluteString)", category: "network")
             return cached
         }
 
-        let shouldCoalesce = request.method == .get && !request.useWebView
-        let loadMode = ResponseLoadContext.mode
+        let shouldCoalesce = request.method == .get
+            && !request.useWebView
+            && !request.forbidCache
+            && !bypassesCoalescing
+        let loadMode = ResponseLoadContext.effectiveMode(for: request)
         let loaded: LoadedResponse
         if shouldCoalesce {
-            let (task, ownsTask, loadID) = await Self.inFlightLoads.task(for: cacheKey, mode: loadMode) {
+            let loadID = UUID()
+            let (task, ownsTask, activeID) = await Self.inFlightLoads.task(for: cacheKey, mode: loadMode, proposedID: loadID) {
                 Task {
                     try await fetchFreshResponse(
                         request: request,
                         urlRequest: prepared.urlRequest,
-                        url: url
+                        url: url,
+                        mode: loadMode,
+                        coalesceKey: cacheKey,
+                        coalesceLoadID: loadID
                     )
                 }
             }
@@ -162,12 +256,15 @@ struct ResponseLoader {
                 logger.logRuntime("http in-flight hit \(request.method.rawValue) \(url.absoluteString)", category: "network")
             }
 
-            loaded = try await Self.inFlightLoads.value(for: cacheKey, loadID: loadID, task: task)
+            loaded = try await Self.inFlightLoads.value(for: cacheKey, loadID: activeID, task: task)
         } else {
             loaded = try await fetchFreshResponse(
                 request: request,
                 urlRequest: prepared.urlRequest,
-                url: url
+                url: url,
+                mode: loadMode,
+                coalesceKey: nil,
+                coalesceLoadID: nil
             )
         }
 
@@ -345,13 +442,32 @@ struct ResponseLoader {
     private func fetchFreshResponse(
         request: RequestDescriptor,
         urlRequest: URLRequest,
-        url: URL
+        url: URL,
+        mode: ResponseLoadMode,
+        coalesceKey: String?,
+        coalesceLoadID: UUID?
     ) async throws -> LoadedResponse {
         let host = HTTPHostConcurrencyLimiter.canonicalHost(url.host ?? "")
-        let mode = ResponseLoadContext.mode
+        let permitID = UUID()
+        let acquireStartedAt = Date()
         if !host.isEmpty {
-            try await Self.hostConcurrencyLimiter.acquire(host: host, limit: Self.maximumConnectionsPerHost, mode: mode)
+            if let coalesceKey, let coalesceLoadID {
+                await Self.inFlightLoads.registerHostWaiter(
+                    key: coalesceKey,
+                    loadID: coalesceLoadID,
+                    host: host,
+                    waiterID: permitID
+                )
+            }
+            try await Self.hostConcurrencyLimiter.acquirePermit(
+                host: host,
+                limit: Self.maximumConnectionsPerHost,
+                mode: mode,
+                permitID: permitID
+            )
         }
+        let waitMs = Int(Date().timeIntervalSince(acquireStartedAt) * 1000)
+        let requestStartedAt = Date()
         do {
             try Task.checkCancellation()
             let response = try await fetchFreshResponseAfterHostPermit(
@@ -360,13 +476,20 @@ struct ResponseLoader {
                 url: url
             )
             if !host.isEmpty {
-                await Self.hostConcurrencyLimiter.release(host: host, mode: mode)
+                await Self.hostConcurrencyLimiter.releasePermit(id: permitID)
+            }
+            let elapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
+            if waitMs >= 1000 || elapsedMs >= 5000 {
+                logger.logRuntime("http done host=\(host) mode=\(mode == .prefetch ? "prefetch" : "fg") waitMs=\(waitMs) elapsedMs=\(elapsedMs) status=\(response.statusCode)", category: "network")
             }
             return response
         } catch {
             if !host.isEmpty {
-                await Self.hostConcurrencyLimiter.release(host: host, mode: mode)
+                await Self.hostConcurrencyLimiter.releasePermit(id: permitID)
             }
+            let elapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
+            let isCancelled = error is CancellationError || (error as NSError).code == NSURLErrorCancelled
+            logger.logRuntime("http \(isCancelled ? "cancelled" : "failed") host=\(host) mode=\(mode == .prefetch ? "prefetch" : "fg") waitMs=\(waitMs) elapsedMs=\(elapsedMs) code=\((error as NSError).code)", category: "network")
             throw error
         }
     }
@@ -811,30 +934,52 @@ actor ResponseInFlightLoadStore {
         let task: Task<LoadedResponse, Error>
         /// 已领取该任务、尚未离开 `value` 的调用者数；归零且被取消时，才能停掉没人等的请求。
         var subscribers = 0
+        var hasCompleted = false
+        var hostWaiter: (host: String, waiterID: UUID)? = nil
     }
 
     private var storage: [String: Entry] = [:]
     private let waiters = SharedAsyncRequestStore<LoadedResponse>()
+    private let hostLimiter: HTTPHostConcurrencyLimiter?
+
+    init(hostLimiter: HTTPHostConcurrencyLimiter? = nil) {
+        self.hostLimiter = hostLimiter
+    }
+
+    func registerHostWaiter(key: String, loadID: UUID, host: String, waiterID: UUID) async {
+        guard var entry = storage[key], entry.id == loadID else { return }
+        entry.hostWaiter = (host: host, waiterID: waiterID)
+        let shouldPromote = entry.mode == .foreground
+        storage[key] = entry
+        if shouldPromote, let hostLimiter {
+            await hostLimiter.promoteWaiter(host: host, id: waiterID)
+        }
+    }
 
     func task(
         for key: String,
         mode: ResponseLoadMode,
+        proposedID: UUID = UUID(),
         create: () -> Task<LoadedResponse, Error>
-    ) -> (Task<LoadedResponse, Error>, Bool, UUID) {
-        if var existing = storage[key], !existing.task.isCancelled {
+    ) async -> (Task<LoadedResponse, Error>, Bool, UUID) {
+        if var existing = storage[key], !existing.task.isCancelled, !existing.hasCompleted {
             existing.subscribers += 1
+            var waiterToPromote: (host: String, waiterID: UUID)?
             if mode == .foreground, existing.mode == .prefetch {
                 existing.mode = .foreground
+                waiterToPromote = existing.hostWaiter
                 let task = existing.task
                 Task(priority: .userInitiated) { _ = await task.result }
             }
             storage[key] = existing
+            if let waiterToPromote, let hostLimiter {
+                await hostLimiter.promoteWaiter(host: waiterToPromote.host, id: waiterToPromote.waiterID)
+            }
             return (existing.task, false, existing.id)
         }
-        let id = UUID()
         let task = create()
-        storage[key] = Entry(id: id, mode: mode, task: task, subscribers: 1)
-        return (task, true, id)
+        storage[key] = Entry(id: proposedID, mode: mode, task: task, subscribers: 1)
+        return (task, true, proposedID)
     }
 
     func value(for key: String, loadID: UUID, task: Task<LoadedResponse, Error>) async throws -> LoadedResponse {
@@ -846,10 +991,14 @@ actor ResponseInFlightLoadStore {
                     task.cancel()
                 }
             }
+            markCompleted(key: key, loadID: loadID)
             try Task.checkCancellation()
             remove(key: key, loadID: loadID)
             return response
         } catch {
+            if !(error is CancellationError) {
+                markCompleted(key: key, loadID: loadID)
+            }
             // Cancelling one reader/prefetch subscriber must leave the shared
             // socket and its coalescing entry available to remaining callers.
             // 但最后一个调用者在订阅前就被取消时，没人会再停这个请求，这里补停。
@@ -861,6 +1010,12 @@ actor ResponseInFlightLoadStore {
             }
             throw error
         }
+    }
+
+    private func markCompleted(key: String, loadID: UUID) {
+        guard var entry = storage[key], entry.id == loadID else { return }
+        entry.hasCompleted = true
+        storage[key] = entry
     }
 
     private func releaseSubscriber(key: String, loadID: UUID) -> Int {
@@ -879,12 +1034,13 @@ actor ResponseInFlightLoadStore {
 actor HTTPHostConcurrencyLimiter {
     private struct Waiter {
         let id: UUID
-        let mode: ResponseLoadMode
+        var mode: ResponseLoadMode
         let limit: Int
         let continuation: CheckedContinuation<Void, Error>
     }
     private var activeCounts: [String: Int] = [:]
     private var activePrefetchCounts: [String: Int] = [:]
+    private var activePermits: [UUID: (host: String, mode: ResponseLoadMode)] = [:]
     private var waiters: [String: [Waiter]] = [:]
 
     // Compatibility for callers that do not distinguish loading modes.
@@ -893,27 +1049,41 @@ actor HTTPHostConcurrencyLimiter {
     }
 
     func acquire(host rawHost: String, limit rawLimit: Int, mode: ResponseLoadMode) async throws {
+        try await acquirePermit(host: rawHost, limit: rawLimit, mode: mode, permitID: UUID())
+    }
+
+    func acquirePermit(host rawHost: String, limit rawLimit: Int, mode: ResponseLoadMode, permitID: UUID) async throws {
         let host = Self.canonicalHost(rawHost)
         guard !host.isEmpty else { return }
-        let limit = max(rawLimit, 1), id = UUID()
+        let limit = max(rawLimit, 1)
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             if canStart(host: host, limit: limit, mode: mode),
                !(waiters[host]?.contains { $0.mode == .foreground } ?? false) {
-                reserve(host: host, mode: mode)
+                reserve(host: host, mode: mode, permitID: permitID)
                 return
             }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
-                waiters[host, default: []].append(Waiter(id: id, mode: mode, limit: limit, continuation: continuation))
+                waiters[host, default: []].append(Waiter(id: permitID, mode: mode, limit: limit, continuation: continuation))
                 drain(host: host)
             }
-        } onCancel: { Task { await self.cancel(host: host, id: id) } }
-        // A cancellation racing a grant returns its permit before throwing.
+        } onCancel: { Task { await self.cancel(host: host, id: permitID) } }
+        // A cancellation racing a grant returns its exact reserved permit before throwing.
         if Task.isCancelled {
-            release(host: host, mode: mode)
+            releasePermit(id: permitID)
             throw CancellationError()
         }
+    }
+
+    func promoteWaiter(host rawHost: String, id: UUID) {
+        let host = Self.canonicalHost(rawHost)
+        guard var pending = waiters[host],
+              let index = pending.firstIndex(where: { $0.id == id }),
+              pending[index].mode == .prefetch else { return }
+        pending[index].mode = .foreground
+        waiters[host] = pending
+        drain(host: host)
     }
 
     private func canStart(host: String, limit: Int, mode: ResponseLoadMode) -> Bool {
@@ -922,9 +1092,15 @@ actor HTTPHostConcurrencyLimiter {
         return mode == .foreground || (activePrefetchCounts[host] ?? 0) < max(1, limit - 1)
     }
 
-    private func reserve(host: String, mode: ResponseLoadMode) {
+    private func reserve(host: String, mode: ResponseLoadMode, permitID: UUID) {
         activeCounts[host, default: 0] += 1
         if mode == .prefetch { activePrefetchCounts[host, default: 0] += 1 }
+        activePermits[permitID] = (host: host, mode: mode)
+    }
+
+    func releasePermit(id: UUID) {
+        guard let permit = activePermits.removeValue(forKey: id) else { return }
+        release(host: permit.host, mode: permit.mode)
     }
 
     func release(host rawHost: String, mode: ResponseLoadMode = .foreground) {
@@ -943,7 +1119,7 @@ actor HTTPHostConcurrencyLimiter {
             let waiter = pending[index]
             guard canStart(host: host, limit: waiter.limit, mode: waiter.mode) else { break }
             pending.remove(at: index)
-            reserve(host: host, mode: waiter.mode)
+            reserve(host: host, mode: waiter.mode, permitID: waiter.id)
             waiter.continuation.resume()
         }
         waiters[host] = pending.isEmpty ? nil : pending

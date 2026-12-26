@@ -756,6 +756,10 @@ struct RequestDescriptor: Codable, Hashable {
     let bodyJs: String?
     /// 强制解析 IP（支持逗号分隔多个 IPv4/IPv6 字面量），由 URL option `dnsIp`/`resolveIp` 解析得来（对标 Android UrlOption.dnsIp）
     let dnsIp: String?
+    /// 显式重试时绕过响应缓存与在飞 GET 请求合并。
+    var bypassesInFlightCoalescing: Bool? = nil
+    /// 显式标记预取请求，确保旧系统（无 async TaskLocal）也能保持低优先级并发限制。
+    var isPrefetchLoad: Bool? = nil
 
     /// The explicit owner key, else the concurrency key, else no source.
     var cookieOwner: CookieOwner {
@@ -841,7 +845,9 @@ struct RequestDescriptor: Codable, Hashable {
         timeout: TimeInterval? = nil,
         followRedirects: Bool? = nil,
         bodyJs: String? = nil,
-        dnsIp: String? = nil
+        dnsIp: String? = nil,
+        bypassesInFlightCoalescing: Bool? = nil,
+        isPrefetchLoad: Bool? = nil
     ) {
         self.url = url
         self.method = method
@@ -883,6 +889,8 @@ struct RequestDescriptor: Codable, Hashable {
         self.followRedirects = followRedirects
         self.bodyJs = bodyJs
         self.dnsIp = dnsIp
+        self.bypassesInFlightCoalescing = bypassesInFlightCoalescing
+        self.isPrefetchLoad = isPrefetchLoad
     }
 }
 
