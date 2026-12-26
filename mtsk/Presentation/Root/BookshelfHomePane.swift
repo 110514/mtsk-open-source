@@ -298,11 +298,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             // 无法把该 ScrollView 识别为主滚动视图（导致下滑不自动收起）。
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: isEditing ? [.sectionHeaders] : []) {
                 if showsResumeCard, selectedShelf == .primary, !isEditing,
-                   let book = Self.resolvedResumeBook(
-                       online: viewModel.books,
-                       local: localLibrary.books,
-                       storageToken: lastActualReadingStorageToken
-                   ) {
+                   let book = currentResumeBook {
                     resumeButton(book)
                 }
                 // 首次加载完成前不显示刊头：继续阅读大卡会插在刊头上方，提前出现会被连带从上往下推移。
@@ -620,14 +616,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         swipeSession.close(animated: false)
     }
 
-    private static func resolvedResumeBook(
-        online: [BookshelfItemViewData],
-        local: [LocalBook],
-        storageToken _: Data
-    ) -> ShelfResumeBook? {
-        ShelfResumeBook.latest(
-            online: online,
-            local: local,
+    private var currentResumeBook: ShelfResumeBook? {
+        _ = lastActualReadingStorageToken
+        return ShelfResumeBook.latest(
+            online: viewModel.books,
+            local: localLibrary.books,
             lastReading: LastActualReadingStore.shared.latest
         )
     }

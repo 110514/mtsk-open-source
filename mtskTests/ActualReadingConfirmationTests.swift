@@ -3,8 +3,8 @@
 //  mtskTests
 //
 //  验证 R09「实际阅读」确认门禁（纯 Foundation）：
-//  - 四类确认触发器（正文可见 / 漫画出图 / 音频开播 / 视频开播）；
 //  - 未确认前拒绝记录进度保存；确认后仅允许 `.actualReading`；
+//  - `progressSaveUpdateSource` 与 `invalidateCapturingProgressSaveSource` 原子捕获退出来源；
 //  - 会话失效后拒绝后续确认与进度保存；reset 清空状态；
 //  - 与 LastActualReadingStore 联动时遵守时间戳单调不回退与来源过滤。
 //
@@ -18,13 +18,15 @@ final class ActualReadingConfirmationTests: XCTestCase {
         var gate = ActualReadingSessionGate()
         XCTAssertTrue(gate.isActive)
         XCTAssertFalse(gate.hasConfirmedActualReading)
-        XCTAssertNil(gate.confirmedAt)
         XCTAssertFalse(gate.canRecordProgressSave(source: .actualReading))
         XCTAssertFalse(gate.canRecordProgressSave(source: .inactiveSessionFlush))
+        XCTAssertEqual(gate.progressSaveUpdateSource, .inactiveSessionFlush)
 
-        _ = gate.confirmActualReading(trigger: .textBodyVisible, eventTime: Date(timeIntervalSince1970: 100))
+        let t1 = Date(timeIntervalSince1970: 100)
+        XCTAssertEqual(gate.confirmActualReading(eventTime: t1), t1)
         XCTAssertTrue(gate.hasConfirmedActualReading)
         XCTAssertTrue(gate.canRecordProgressSave(source: .actualReading))
+        XCTAssertEqual(gate.progressSaveUpdateSource, .actualReading)
 
         let blockedSources: [LastActualReadingUpdateSource] = [
             .addToBookshelf,
@@ -40,58 +42,36 @@ final class ActualReadingConfirmationTests: XCTestCase {
         }
     }
 
-    func testAllConfirmationTriggersUnlockActualReadingAndTrackLatestTimestamp() {
-        let triggers: [ActualReadingConfirmationTrigger] = [
-            .textBodyVisible,
-            .comicImageDisplayed,
-            .audioPlaybackStarted,
-            .videoPlaybackStarted
-        ]
-        for trigger in triggers {
-            var gate = ActualReadingSessionGate()
-            let t1 = Date(timeIntervalSince1970: 200)
-            let t0 = Date(timeIntervalSince1970: 150)
-            let t2 = Date(timeIntervalSince1970: 260)
+    func testInvalidateCapturingProgressSaveSourcePreservesPriorConfirmationOnce() {
+        var unconfirmed = ActualReadingSessionGate()
+        XCTAssertEqual(unconfirmed.invalidateCapturingProgressSaveSource(), .inactiveSessionFlush)
+        XCTAssertFalse(unconfirmed.isActive)
 
-            XCTAssertEqual(gate.confirmActualReading(trigger: trigger, eventTime: t1), t1)
-            XCTAssertEqual(gate.confirmedAt, t1)
-            XCTAssertTrue(gate.canRecordProgressSave(source: .actualReading))
-
-            XCTAssertEqual(gate.confirmActualReading(trigger: trigger, eventTime: t0), t0)
-            XCTAssertEqual(gate.confirmedAt, t1)
-
-            XCTAssertEqual(gate.confirmActualReading(trigger: trigger, eventTime: t2), t2)
-            XCTAssertEqual(gate.confirmedAt, t2)
-        }
-    }
-
-    func testInvalidatedGateRejectsNewConfirmationAndProgressSaves() {
-        var gate = ActualReadingSessionGate()
+        var confirmed = ActualReadingSessionGate()
         let t1 = Date(timeIntervalSince1970: 300)
-        XCTAssertEqual(gate.confirmActualReading(trigger: .audioPlaybackStarted, eventTime: t1), t1)
+        XCTAssertEqual(confirmed.confirmActualReading(eventTime: t1), t1)
 
-        gate.invalidate()
-        XCTAssertFalse(gate.isActive)
-        XCTAssertFalse(gate.canRecordProgressSave(source: .actualReading))
-        XCTAssertNil(gate.confirmActualReading(trigger: .videoPlaybackStarted, eventTime: t1.addingTimeInterval(10)))
-        XCTAssertEqual(gate.confirmedAt, t1)
+        XCTAssertEqual(confirmed.invalidateCapturingProgressSaveSource(), .actualReading)
+        XCTAssertFalse(confirmed.isActive)
+        XCTAssertEqual(confirmed.progressSaveUpdateSource, .inactiveSessionFlush)
+        XCTAssertEqual(confirmed.invalidateCapturingProgressSaveSource(), .inactiveSessionFlush)
+        XCTAssertNil(confirmed.confirmActualReading(eventTime: t1.addingTimeInterval(10)))
     }
 
     func testResetClearsConfirmationAndAppliesActiveState() {
         var gate = ActualReadingSessionGate()
         let t1 = Date(timeIntervalSince1970: 400)
-        _ = gate.confirmActualReading(trigger: .comicImageDisplayed, eventTime: t1)
+        _ = gate.confirmActualReading(eventTime: t1)
         gate.invalidate()
 
         gate.reset(active: true)
         XCTAssertTrue(gate.isActive)
         XCTAssertFalse(gate.hasConfirmedActualReading)
-        XCTAssertNil(gate.confirmedAt)
-        XCTAssertFalse(gate.canRecordProgressSave(source: .actualReading))
+        XCTAssertEqual(gate.progressSaveUpdateSource, .inactiveSessionFlush)
 
         gate.reset(active: false)
         XCTAssertFalse(gate.isActive)
-        XCTAssertNil(gate.confirmActualReading(trigger: .textBodyVisible, eventTime: t1.addingTimeInterval(5)))
+        XCTAssertNil(gate.confirmActualReading(eventTime: t1.addingTimeInterval(5)))
     }
 
     @MainActor
@@ -113,7 +93,7 @@ final class ActualReadingConfirmationTests: XCTestCase {
         let t2 = Date(timeIntervalSince1970: 1_020)
         let tOlder = Date(timeIntervalSince1970: 1_010)
 
-        if let confirmed = gate.confirmActualReading(trigger: .textBodyVisible, eventTime: t1) {
+        if let confirmed = gate.confirmActualReading(eventTime: t1) {
             XCTAssertTrue(store.record(
                 bookID: "book-a",
                 sourceID: "src-a",

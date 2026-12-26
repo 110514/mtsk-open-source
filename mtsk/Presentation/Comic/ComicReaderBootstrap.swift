@@ -584,7 +584,7 @@ struct ComicReaderBootstrapView: View {
         self.autosave = autosave
         startPage = start.pageIndex
         viewModel = vm
-        _ = await vm.loadInitial(startPage: start.pageIndex, startProgress: startProgress)
+        await vm.loadInitial(startPage: start.pageIndex, startProgress: startProgress)
     }
 
     /// 试看转入书架：先排空自动保存，再以当前位置写一次带书架标记的进度（同一原子双写）。

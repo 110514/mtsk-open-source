@@ -17,13 +17,6 @@ struct ShelfResumeCandidate: Equatable, Sendable {
     let bookID: String
     let date: Date
     let hasPosition: Bool
-
-    init(id: Identity, bookID: String, date: Date, hasPosition: Bool) {
-        self.id = id
-        self.bookID = bookID
-        self.date = date
-        self.hasPosition = hasPosition
-    }
 }
 
 enum ShelfResumeSelector {

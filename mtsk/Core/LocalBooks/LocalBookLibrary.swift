@@ -326,7 +326,8 @@ actor LocalBookLibraryWorker {
     /// Check the exact snapshot and commit on this actor without an intervening suspension.
     func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
                             textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
-                            eventTime: Date = Date()) throws -> [LocalBook] {
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) throws -> ProgressUpdateResult {
         let current = try load().first(where: { $0.id == expected.id })
         return try permit.withActive {
             guard let current, current == expected, current.pendingArchiveRestore != true else { throw LANReadingError.conflict }
@@ -334,7 +335,7 @@ actor LocalBookLibraryWorker {
             return try updateProgress(id: current.id, chapter: chapter, progression: progression,
                                       resourcePath: resourcePath, textOffset: textOffset,
                                       comicPageOffset: comicPageOffset, eventTime: eventTime,
-                                      readingUpdateSource: .actualReading).books
+                                      readingUpdateSource: readingUpdateSource)
         }
     }
 
@@ -800,18 +801,29 @@ final class LocalBookLibrary: ObservableObject {
                             textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
                             eventTime: Date = Date(),
                             readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async throws -> LocalBook {
-        let updated = try await worker.saveSharedProgress(expected: expected, chapter: chapter, progression: progression,
-            resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, permit: permit, eventTime: eventTime)
-        guard let saved = updated.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
-        LastActualReadingStore.shared.record(
-            bookID: saved.id,
-            sourceID: "",
-            mediaKind: comicPageOffset != nil ? "comic" : "text",
-            isLocal: true,
-            lastReadAt: eventTime,
-            source: readingUpdateSource
+        let result = try await worker.saveSharedProgress(
+            expected: expected,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            permit: permit,
+            eventTime: eventTime,
+            readingUpdateSource: readingUpdateSource
         )
-        books = updated
+        guard let saved = result.books.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
+        if result.didPersist {
+            LastActualReadingStore.shared.record(
+                bookID: saved.id,
+                sourceID: "",
+                mediaKind: comicPageOffset != nil ? "comic" : "text",
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
+            )
+            books = result.books
+        }
         return saved
     }
     func exportBackup(to directory: URL, premiumGate: PremiumGate? = nil) async throws -> URL {

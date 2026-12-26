@@ -28,7 +28,7 @@ struct SyncLocalReadingProgressFromReadAloudUseCase {
         let length = listening.chapterLength ?? 0
         let progression = length > 0 ? min(max(Double(offset) / Double(length), 0), 1) : 0
         let resourcePath = book.format == .pdf ? nil : book.chapters[listening.chapterIndex].path
-        await library.saveProgress(
+        return await library.saveProgress(
             id: book.id,
             chapter: listening.chapterIndex,
             progression: progression,
@@ -37,6 +37,5 @@ struct SyncLocalReadingProgressFromReadAloudUseCase {
             refreshShelf: true,
             eventTime: listening.updatedAt
         )
-        return true
     }
 }

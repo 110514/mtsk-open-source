@@ -232,4 +232,95 @@ struct LocalBookProgressTests {
         #expect(persistedAfterBack.textOffset == 40)
         #expect(persistedAfterBack.lastReadAt == t3)
     }
+
+    /// 听书同步 UseCase 必须透传 worker 的真实持久化结果：迟到事件被拒绝时返回 false 且不改进度，新事件返回 true。
+    @MainActor
+    @Test func syncLocalReadingProgressFromReadAloudPropagatesRejectionAndSuccess() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-progress-sync-ra-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let fileA = root.appendingPathComponent("book-a.txt")
+        let chaptersText = (1...5).map { "第\($0)章\n第\($0)章正文内容足够长以供听书同步。" }.joined(separator: "\n")
+        try Data(chaptersText.utf8).write(to: fileA)
+
+        let libURL = root.appendingPathComponent("Library", isDirectory: true)
+        let library = LocalBookLibrary(rootURL: libURL)
+        await library.load()
+        try await library.importFile(fileA)
+        let bookA = try #require(library.books.first { $0.title == "book-a" })
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_700_000_300)
+
+        let savedT2 = await library.saveProgress(
+            id: bookA.id,
+            chapter: 3,
+            progression: 0.6,
+            resourcePath: nil,
+            textOffset: 300,
+            refreshShelf: true,
+            eventTime: t2,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedT2)
+
+        // refreshShelf: false 让 worker 已落盘至 t3，而 library.books 快照仍停留在 t2，
+        // 从而真正验证 worker 级原子拒绝仍能通过 UseCase 返回 false。
+        let savedByOther = await library.saveProgress(
+            id: bookA.id,
+            chapter: 4,
+            progression: 0.9,
+            resourcePath: nil,
+            textOffset: 450,
+            refreshShelf: false,
+            eventTime: t3,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedByOther)
+
+        let useCase = SyncLocalReadingProgressFromReadAloudUseCase(library: library)
+        let staleListening = ReadAloudProgressEntry(
+            bookID: LocalBookReadAloudSource.bookID(for: bookA),
+            chapterIndex: 1,
+            textOffset: 20,
+            chapterLength: 100,
+            updatedAt: t1
+        )
+        let staleResult = await useCase.execute(staleListening)
+        #expect(!staleResult)
+
+        let newerBetween = ReadAloudProgressEntry(
+            bookID: LocalBookReadAloudSource.bookID(for: bookA),
+            chapterIndex: 2,
+            textOffset: 50,
+            chapterLength: 100,
+            updatedAt: t2.addingTimeInterval(50)
+        )
+        let rejectedByWorker = await useCase.execute(newerBetween)
+        #expect(!rejectedByWorker)
+
+        let latestListening = ReadAloudProgressEntry(
+            bookID: LocalBookReadAloudSource.bookID(for: bookA),
+            chapterIndex: 2,
+            textOffset: 80,
+            chapterLength: 100,
+            updatedAt: t3.addingTimeInterval(10)
+        )
+        let accepted = await useCase.execute(latestListening)
+        #expect(accepted)
+
+        let reloaded = LocalBookLibrary(rootURL: libURL)
+        await reloaded.load()
+        let persisted = try #require(reloaded.books.first { $0.id == bookA.id })
+        #expect(persisted.chapterIndex == 2)
+        #expect(persisted.textOffset == 80)
+        #expect(persisted.lastReadAt == t3.addingTimeInterval(10))
+    }
 }

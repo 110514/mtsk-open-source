@@ -638,10 +638,7 @@ final class ReaderStore: ObservableObject {
 
     func confirmActualReadingIfVisible(bookID: String, sourceID: String, eventTime: Date = Date()) {
         guard !bookID.isEmpty, bookID == self.bookID,
-              let confirmedTime = actualReadingGate.confirmActualReading(
-                  trigger: .textBodyVisible,
-                  eventTime: eventTime
-              ) else { return }
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return }
         LastActualReadingStore.shared.record(
             bookID: bookID,
             sourceID: sourceID,

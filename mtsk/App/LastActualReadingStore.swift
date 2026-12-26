@@ -47,20 +47,11 @@ enum LastActualReadingUpdateSource: Equatable, Sendable {
     }
 }
 
-/// 触发「实际阅读」确认的真实事件：必须是正文/图像已呈现，或音视频已开始播放。
-enum ActualReadingConfirmationTrigger: Equatable, Sendable {
-    case textBodyVisible
-    case comicImageDisplayed
-    case audioPlaybackStarted
-    case videoPlaybackStarted
-}
-
-/// 单次阅读会话的确认门：未确认前不得写入最近实际阅读记录；
+/// 单次阅读会话的确认门：未确认前不得写入最近实际阅读记录或覆盖阅读位置；
 /// 会话失效（离场、换书、换源、失败）后不再接受确认或进度保存抢占。
 struct ActualReadingSessionGate: Equatable, Sendable {
     private(set) var isActive: Bool = true
     private(set) var hasConfirmedActualReading: Bool = false
-    private(set) var confirmedAt: Date?
 
     init(isActive: Bool = true) {
         self.isActive = isActive
@@ -69,7 +60,6 @@ struct ActualReadingSessionGate: Equatable, Sendable {
     mutating func reset(active: Bool = true) {
         isActive = active
         hasConfirmedActualReading = false
-        confirmedAt = nil
     }
 
     mutating func invalidate() {
@@ -77,22 +67,24 @@ struct ActualReadingSessionGate: Equatable, Sendable {
     }
 
     @discardableResult
-    mutating func confirmActualReading(
-        trigger _: ActualReadingConfirmationTrigger,
-        eventTime: Date = Date()
-    ) -> Date? {
+    mutating func confirmActualReading(eventTime: Date = Date()) -> Date? {
         guard isActive else { return nil }
         hasConfirmedActualReading = true
-        if let existing = confirmedAt {
-            confirmedAt = max(existing, eventTime)
-        } else {
-            confirmedAt = eventTime
-        }
         return eventTime
     }
 
     func canRecordProgressSave(source: LastActualReadingUpdateSource) -> Bool {
         isActive && hasConfirmedActualReading && source.allowsRecording
+    }
+
+    var progressSaveUpdateSource: LastActualReadingUpdateSource {
+        canRecordProgressSave(source: .actualReading) ? .actualReading : .inactiveSessionFlush
+    }
+
+    mutating func invalidateCapturingProgressSaveSource() -> LastActualReadingUpdateSource {
+        let source = progressSaveUpdateSource
+        invalidate()
+        return source
     }
 }
 

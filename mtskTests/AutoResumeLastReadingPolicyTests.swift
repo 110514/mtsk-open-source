@@ -22,13 +22,6 @@ final class AutoResumeLastReadingPolicyTests: XCTestCase {
             hasPendingExternalNavigation: false,
             hasActiveRoute: false
         ))
-        XCTAssertTrue(AutoResumeLastReadingPolicy.shouldResume(
-            isEnabled: true,
-            isUITesting: true,
-            allowInUITesting: true,
-            hasPendingExternalNavigation: false,
-            hasActiveRoute: false
-        ))
         XCTAssertFalse(AutoResumeLastReadingPolicy.shouldResume(
             isEnabled: true,
             isUITesting: false,

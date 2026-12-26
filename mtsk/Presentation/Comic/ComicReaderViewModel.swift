@@ -196,7 +196,6 @@ final class ComicReaderViewModel: ObservableObject {
     private var scrollBufferRange: Range<Int>?
     private var actualReadingGate = ActualReadingSessionGate()
 
-    var hasConfirmedActualReading: Bool { actualReadingGate.hasConfirmedActualReading }
     var canRecordActualReadingProgressSave: Bool {
         actualReadingGate.canRecordProgressSave(source: .actualReading)
     }
@@ -217,10 +216,7 @@ final class ComicReaderViewModel: ObservableObject {
               pageIndex == currentPageIndex,
               let manifest = manifests[chapterIndex] else { return false }
         let wasConfirmed = actualReadingGate.hasConfirmedActualReading
-        guard let confirmedTime = actualReadingGate.confirmActualReading(
-            trigger: .comicImageDisplayed,
-            eventTime: eventTime
-        ) else { return false }
+        guard let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return false }
         LastActualReadingStore.shared.record(
             bookID: manifest.bookID,
             sourceID: manifest.sourceID,
@@ -314,9 +310,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 首屏加载：当前章节 + 按设置预取相邻章节。
-    @discardableResult
-    func loadInitial(startPage: Int = 0, startProgress: Float = 0.0) async -> Bool {
-        await moveToChapter(currentChapterIndex, page: startPage, progressInPage: startProgress)
+    func loadInitial(startPage: Int = 0, startProgress: Float = 0.0) async {
+        _ = await moveToChapter(currentChapterIndex, page: startPage, progressInPage: startProgress)
     }
 
     /// 跳章（目录/上一章/下一章）：保证目标在缓冲内，越界返回 false。

@@ -227,14 +227,18 @@ final class VideoPlayerViewModel: ObservableObject {
 
     /// 离开播放页：记住位置、停掉网络与解码。
     func stop() {
+        let wasConfirmed = actualReadingGate.invalidateCapturingProgressSaveSource() == .actualReading
         isStopped = true
-        actualReadingGate.invalidate()
-        savePosition(force: true)
+        if wasConfirmed {
+            savePosition(force: true)
+        }
         loadTask?.cancel()
         player.pause()
         player.replaceCurrentItem(with: nil)
         playbackOwnership.releaseAndDeactivateSession(playbackClaim)
-        Task { await saveProgress() }
+        if wasConfirmed {
+            Task { await saveProgress(confirmedForExit: true) }
+        }
     }
 
     // MARK: - 控制
@@ -457,12 +461,9 @@ final class VideoPlayerViewModel: ObservableObject {
         }
     }
 
-    private func confirmActualVideoReadingIfPlaying() {
+    func confirmActualVideoReadingIfPlaying() {
         guard !isStopped, player.currentItem != nil, hasPlayableChapter,
-              let confirmedTime = actualReadingGate.confirmActualReading(
-                  trigger: .videoPlaybackStarted,
-                  eventTime: Date()
-              ) else { return }
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: Date()) else { return }
         LastActualReadingStore.shared.record(
             bookID: bookID,
             sourceID: currentChapter.sourceID,
@@ -543,21 +544,21 @@ final class VideoPlayerViewModel: ObservableObject {
     /// 没有进度保存能力（例如预览播放）时不提供加入书架。
     var supportsBookshelf: Bool { saveReadingProgressUseCase != nil }
 
-    func saveProgress() async {
+    func saveProgress(confirmedForExit: Bool = false) async {
+        let canPersist = confirmedForExit || (!isStopped && actualReadingGate.canRecordProgressSave(source: .actualReading))
+        guard canPersist else { return }
         let belongsToShelf = isPersistedBookshelfEntry || defaults.bool(forKey: "bs_autoAddOnRead")
         let readingEventTime = Date()
         let readingSourceID = currentChapter.sourceID
         guard (try? await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)) == true else { return }
-        if !isStopped, actualReadingGate.canRecordProgressSave(source: .actualReading) {
-            LastActualReadingStore.shared.record(
-                bookID: bookID,
-                sourceID: readingSourceID,
-                mediaKind: "video",
-                isLocal: false,
-                lastReadAt: readingEventTime,
-                source: .actualReading
-            )
-        }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: readingSourceID,
+            mediaKind: "video",
+            isLocal: false,
+            lastReadAt: readingEventTime,
+            source: .actualReading
+        )
         // 数据库对书架标记只升不降，这里也只升不降：并发的加入书架不会被旧保存冲掉。
         if belongsToShelf { didJoinBookshelf() }
     }

@@ -12,11 +12,10 @@ enum AutoResumeLastReadingPolicy {
     static func shouldResume(
         isEnabled: Bool,
         isUITesting: Bool,
-        allowInUITesting: Bool = false,
         hasPendingExternalNavigation: Bool,
         hasActiveRoute: Bool
     ) -> Bool {
-        guard isEnabled, (!isUITesting || allowInUITesting), !hasPendingExternalNavigation, !hasActiveRoute else {
+        guard isEnabled, !isUITesting, !hasPendingExternalNavigation, !hasActiveRoute else {
             return false
         }
         return true

@@ -935,9 +935,7 @@ struct LocalBookReaderView: View {
                 return
             }
             isReaderVisible = false
-            let updateSource: LastActualReadingUpdateSource = actualReadingGate.canRecordProgressSave(source: .actualReading)
-                ? .actualReading : .inactiveSessionFlush
-            actualReadingGate.invalidate()
+            let updateSource = actualReadingGate.invalidateCapturingProgressSaveSource()
             LocalReaderPresentationState.shared.end()
             readingSession.end()
             autoReadSession.end()
@@ -2859,8 +2857,7 @@ struct LocalBookReaderView: View {
         }
     }
     private func openChapterEditor() {
-        let updateSource: LastActualReadingUpdateSource = actualReadingGate.canRecordProgressSave(source: .actualReading)
-            ? .actualReading : .inactiveSessionFlush
+        let updateSource = actualReadingGate.progressSaveUpdateSource
         Task {
             await library.saveProgress(
                 id: book.id,
@@ -3476,8 +3473,7 @@ struct LocalBookReaderView: View {
         let savedHeaderOffset = preferences.turnPageType == 3 ? currentChapterHeaderOffset : nil
         let savedSignature = currentLocalSublineLayoutSignature(forChapter: savedChapter)
         let eventTime = Date()
-        let updateSource: LastActualReadingUpdateSource = actualReadingGate.canRecordProgressSave(source: .actualReading)
-            ? .actualReading : .inactiveSessionFlush
+        let updateSource = actualReadingGate.progressSaveUpdateSource
         progressSaveTask?.cancel()
         progressSaveTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -3524,10 +3520,7 @@ struct LocalBookReaderView: View {
         let savedHeaderOffset = (shouldPersistSubline && preferences.turnPageType == 3) ? currentChapterHeaderOffset : nil
         let savedSignature = shouldPersistSubline ? currentLocalSublineLayoutSignature(forChapter: savedChapter) : nil
         let eventTime = Date()
-        let updateSource: LastActualReadingUpdateSource = readingUpdateSource ?? (
-            actualReadingGate.canRecordProgressSave(source: .actualReading)
-                ? .actualReading : .inactiveSessionFlush
-        )
+        let updateSource = readingUpdateSource ?? actualReadingGate.progressSaveUpdateSource
         if rollback == nil {
             lastScheduledProgressKey = progressSaveKey
         }
@@ -3922,10 +3915,7 @@ struct LocalBookReaderView: View {
         if book.format == .pdf {
             guard let pdf, pdf.pageCount > 0 else { return }
         }
-        guard let confirmedAt = actualReadingGate.confirmActualReading(
-            trigger: .textBodyVisible,
-            eventTime: eventTime
-        ) else {
+        guard let confirmedAt = actualReadingGate.confirmActualReading(eventTime: eventTime) else {
             return
         }
         LastActualReadingStore.shared.record(
@@ -3940,9 +3930,7 @@ struct LocalBookReaderView: View {
 
     private func finish() {
         isReaderVisible = false
-        let updateSource: LastActualReadingUpdateSource = actualReadingGate.canRecordProgressSave(source: .actualReading)
-            ? .actualReading : .inactiveSessionFlush
-        actualReadingGate.invalidate()
+        let updateSource = actualReadingGate.invalidateCapturingProgressSaveSource()
         readingSession.end()
         autoReadSession.end()
         if book.format == .epub {

@@ -88,7 +88,10 @@ final class AudioBookSessionStore: ObservableObject {
         }
 
         if let existing = activeViewModel, existing !== candidate {
-            Task { await existing.saveProgress(notifyBookshelf: true, readingUpdateSource: .inactiveSessionFlush) }
+            let wasConfirmed = existing.captureAndInvalidateForExit()
+            if wasConfirmed {
+                Task { await existing.saveProgress(notifyBookshelf: true, confirmedForExit: true) }
+            }
             existing.leave()
         }
 
@@ -99,7 +102,10 @@ final class AudioBookSessionStore: ObservableObject {
     func playerDidAppear(_ viewModel: AudioBookPlayerViewModel) {
         if activeViewModel !== viewModel, !viewModel.hasLeftSession {
             if let existing = activeViewModel {
-                Task { await existing.saveProgress(notifyBookshelf: true, readingUpdateSource: .inactiveSessionFlush) }
+                let wasConfirmed = existing.captureAndInvalidateForExit()
+                if wasConfirmed {
+                    Task { await existing.saveProgress(notifyBookshelf: true, confirmedForExit: true) }
+                }
                 existing.leave()
             }
             attach(viewModel)
@@ -120,7 +126,7 @@ final class AudioBookSessionStore: ObservableObject {
     func playerDidDisappear(_ viewModel: AudioBookPlayerViewModel) {
         visiblePlayerCount = max(0, visiblePlayerCount - 1)
         guard activeViewModel === viewModel, visiblePlayerCount == 0 else { return }
-        Task { await viewModel.saveProgress(notifyBookshelf: true, readingUpdateSource: .inactiveSessionFlush) }
+        Task { await viewModel.saveProgress(notifyBookshelf: true, readingUpdateSource: .actualReading) }
     }
 
     /// 有声书统一呈现：书架、详情页、目录都从这里打开播放器，由根视图以全屏方式呈现，
@@ -160,9 +166,10 @@ final class AudioBookSessionStore: ObservableObject {
         visiblePlayerCount = 0
         activeViewModel = nil
         viewModelCancellable = nil
+        let wasConfirmed = vm.captureAndInvalidateForExit()
         Task {
-            if savingProgress {
-                await vm.saveProgress(notifyBookshelf: true, readingUpdateSource: .inactiveSessionFlush)
+            if savingProgress && wasConfirmed {
+                await vm.saveProgress(notifyBookshelf: true, confirmedForExit: true)
             }
             vm.leave()
         }

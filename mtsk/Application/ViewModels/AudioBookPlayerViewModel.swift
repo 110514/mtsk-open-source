@@ -772,13 +772,20 @@ final class AudioBookPlayerViewModel: ObservableObject {
         !currentChapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    func captureAndInvalidateForExit() -> Bool {
+        actualReadingGate.invalidateCapturingProgressSaveSource() == .actualReading
+    }
+
     func saveProgress(
         notifyBookshelf: Bool = false,
-        readingUpdateSource: LastActualReadingUpdateSource = .actualReading
+        readingUpdateSource: LastActualReadingUpdateSource = .actualReading,
+        confirmedForExit: Bool = false
     ) async {
         guard hasPlayableChapter else { return }
+        let canPersist = confirmedForExit || (!hasLeftPlayer && actualReadingGate.canRecordProgressSave(source: readingUpdateSource))
+        guard canPersist else { return }
         // 开书后马上退出时，目录/进度仍可能在读取，不能用初始的零秒覆盖旧记录。
-        if progressRepository != nil, !hasReadResumeProgress || (isStarting && player == nil) { return }
+        if progressRepository != nil, !confirmedForExit, !hasReadResumeProgress || (isStarting && player == nil) { return }
         let wasInBookshelf = isPersistedBookshelfEntry
         let belongsToShelf = wasInBookshelf || defaults.bool(forKey: "bs_autoAddOnRead")
         // Capture the event before waiting for a queued database write.
@@ -786,16 +793,14 @@ final class AudioBookPlayerViewModel: ObservableObject {
         let readingSourceID = currentChapter.sourceID
         do {
             try await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)
-            if !hasLeftPlayer, actualReadingGate.canRecordProgressSave(source: readingUpdateSource) {
-                LastActualReadingStore.shared.record(
-                    bookID: bookID,
-                    sourceID: readingSourceID,
-                    mediaKind: "audio",
-                    isLocal: false,
-                    lastReadAt: readingEventTime,
-                    source: readingUpdateSource
-                )
-            }
+            LastActualReadingStore.shared.record(
+                bookID: bookID,
+                sourceID: readingSourceID,
+                mediaKind: "audio",
+                isLocal: false,
+                lastReadAt: readingEventTime,
+                source: .actualReading
+            )
             // 数据库对书架标记只升不降，这里也只升不降：并发的加入书架不会被旧保存冲掉。
             if belongsToShelf {
                 isPersistedBookshelfEntry = true
@@ -1105,12 +1110,9 @@ final class AudioBookPlayerViewModel: ObservableObject {
         startPlayerPlaybackAutomatically()
     }
 
-    private func confirmActualAudioReadingIfPlaying() {
+    func confirmActualAudioReadingIfPlaying() {
         guard !hasLeftPlayer, hasPlayableChapter,
-              let confirmedTime = actualReadingGate.confirmActualReading(
-                  trigger: .audioPlaybackStarted,
-                  eventTime: Date()
-              ) else { return }
+              let confirmedTime = actualReadingGate.confirmActualReading(eventTime: Date()) else { return }
         LastActualReadingStore.shared.record(
             bookID: bookID,
             sourceID: currentChapter.sourceID,
