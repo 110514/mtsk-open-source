@@ -106,6 +106,9 @@ final class ReaderAutoReadSession: ObservableObject {
     private var mode = ReaderAutoReadMode.paged
     private var pageTask: Task<Void, Never>?
     private var chapterTask: Task<Void, Never>?
+    private var waitingChapterID: String?
+    private var waitingToken: UUID?
+    private var failedTargetChapterID: String?
     private var dwell: PageDwell?
 
     private struct PageDwell {
@@ -146,8 +149,11 @@ final class ReaderAutoReadSession: ObservableObject {
         updateMode(engine.autoReadMode)
         phase = .running
         if case let .chapterFailed(previousIndex) = previousPhase {
-            reachedBoundary(after: previousIndex, retry: true)
+            let retryTargetID = failedTargetChapterID
+            failedTargetChapterID = nil
+            reachedBoundary(after: previousIndex, targetChapterID: retryTargetID, retry: true)
         } else {
+            failedTargetChapterID = nil
             updatePlayback(in: engine)
         }
     }
@@ -162,6 +168,7 @@ final class ReaderAutoReadSession: ObservableObject {
         guard phase != .idle else { return }
         phase = .idle
         controlsCollapsed = false
+        failedTargetChapterID = nil
         cancelWork()
     }
 
@@ -197,23 +204,45 @@ final class ReaderAutoReadSession: ObservableObject {
         }
     }
 
-    func didPresentChapter(_ index: Int, in engine: any ReaderAutoReadEngine) {
+    func didPresentChapter(_ index: Int, chapterID: String? = nil, in engine: any ReaderAutoReadEngine) {
         guard self.engine === engine else { return }
-        if case let .chapterFailed(previousIndex) = phase, previousIndex != index { phase = .paused }
+        if case let .chapterFailed(previousIndex) = phase, previousIndex != index {
+            failedTargetChapterID = nil
+            phase = .paused
+        }
         guard phase.isAdvancing else { return }
         guard engine.autoReadMode == mode else {
             pause()
             return
         }
         if case let .waitingForChapter(target) = phase {
-            guard index == target else { return }
+            let matched: Bool
+            if let waitingID = waitingChapterID, !waitingID.isEmpty,
+               let presentedID = chapterID, !presentedID.isEmpty {
+                matched = (waitingID == presentedID)
+            } else {
+                matched = (index == target)
+            }
+            guard matched else { return }
+            chapterTask?.cancel()
             chapterTask = nil
+            waitingChapterID = nil
+            waitingToken = nil
             phase = .running
         }
         updatePlayback(in: engine)
     }
 
-    func reachedBoundary(after index: Int, retry: Bool = false) {
+    func remapWaitingChapterIndex(_ newIndex: Int, forChapterID chapterID: String) {
+        guard !chapterID.isEmpty,
+              case let .waitingForChapter(currentTarget) = phase,
+              waitingChapterID == chapterID else { return }
+        if currentTarget != newIndex {
+            phase = .waitingForChapter(newIndex)
+        }
+    }
+
+    func reachedBoundary(after index: Int, targetChapterID: String? = nil, retry: Bool = false) {
         guard phase == .running, let navigation = engine?.autoReadNavigation else { return }
         let target = navigation.nextChapter(index)
         if let target {
@@ -222,14 +251,26 @@ final class ReaderAutoReadSession: ObservableObject {
             phase = .finished
         }
         cancelWork()
+        failedTargetChapterID = nil
         guard let target else { return }
+        let waitToken = UUID()
+        waitingToken = waitToken
+        waitingChapterID = targetChapterID?.isEmpty == false ? targetChapterID : nil
         let openChapter = navigation.openChapter
         chapterTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let opened = await openChapter(index, target, retry)
-            guard let self, !Task.isCancelled, self.phase == .waitingForChapter(target) else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  self.waitingToken == waitToken,
+                  case .waitingForChapter = self.phase else { return }
             self.chapterTask = nil
-            if !opened { self.phase = .chapterFailed(index) }
+            if !opened {
+                self.failedTargetChapterID = self.waitingChapterID
+                self.waitingToken = nil
+                self.waitingChapterID = nil
+                self.phase = .chapterFailed(index)
+            }
         }
     }
 
@@ -270,6 +311,8 @@ final class ReaderAutoReadSession: ObservableObject {
         pageTask = nil
         chapterTask?.cancel()
         chapterTask = nil
+        waitingChapterID = nil
+        waitingToken = nil
         dwell = nil
         engine?.stopAutoReadScroll()
     }

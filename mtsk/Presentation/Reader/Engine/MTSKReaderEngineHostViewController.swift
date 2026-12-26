@@ -935,7 +935,11 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             let scroll = MTSKReadScrollContainer()
             scroll.scrollDelegate = self
             scroll.onAutoReadBoundary = { [weak self] chapterIndex in
-                self?.autoReadNavigation?.session.reachedBoundary(after: chapterIndex)
+                guard let self else { return }
+                self.autoReadNavigation?.session.reachedBoundary(
+                    after: chapterIndex,
+                    targetChapterID: self.autoReadNextChapterID(after: chapterIndex)
+                )
             }
             scroll.onAutoReadSelection = { [weak self] in self?.autoReadNavigation?.session.pause() }
             scroll.onAutoReadProgress = { [weak self] in self?.reportAutoReadScrollProgress() }
@@ -1096,6 +1100,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         self.repaginationAnchorTextOffset = nil
         self.totalChapterCount = totalChapterCount
         self.adjacentCandidates = adjacentCandidates
+        remapAutoReadWaitingChapterIfNeeded()
         hasUnpaginatedContent = true
         // store 推来了围绕新章的候选，以它为准。
         retainedLeftChapterIndex = nil
@@ -1181,6 +1186,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         // 推迟期间被跳过的分页必须在同一批候选再次到达时补做，否则排版编辑结束后相邻章永远没有页面。
         guard self.adjacentCandidates != candidates || adjacentPaginationWasDeferred else { return }
         self.adjacentCandidates = candidates
+        remapAutoReadWaitingChapterIfNeeded()
         guard view.bounds.width > 80, view.bounds.height > 120 else { return }
         sliceAdjacentChapters(for: view.bounds.size)
     }
@@ -2029,12 +2035,41 @@ extension MTSKReaderEngineHostViewController: ReaderAutoReadEngine {
               let navigation = autoReadNavigation, let page = pageContainer,
               page.canAdvanceAutomatically else { return false }
         let chapterIndex = page.currentChapterIndex
-        if page.hasPreparedAutomaticPage(nextChapterIndex: navigation.nextChapter(chapterIndex)) {
+        let nextIndex = navigation.nextChapter(chapterIndex)
+        if page.hasPreparedAutomaticPage(nextChapterIndex: nextIndex) {
             page.gotoNextPage(animated: page.motionPolicy.animatesTapAndProgrammatic)
         } else {
-            navigation.session.reachedBoundary(after: chapterIndex)
+            navigation.session.reachedBoundary(
+                after: chapterIndex,
+                targetChapterID: autoReadNextChapterID(after: chapterIndex, nextIndex: nextIndex)
+            )
         }
         return true
+    }
+
+    private func autoReadNextChapterID(after chapterIndex: Int, nextIndex: Int? = nil) -> String? {
+        guard let resolvedNext = nextIndex ?? autoReadNavigation?.nextChapter(chapterIndex) else { return nil }
+        if currentChapterIndex == resolvedNext, !currentChapterID.isEmpty {
+            return currentChapterID
+        }
+        guard let candidate = adjacentCandidates.first(where: { $0.chapterIndex == resolvedNext }) else {
+            return nil
+        }
+        let id = candidate.nativeChapterID ?? candidate.chapter.id
+        return id.isEmpty ? nil : id
+    }
+
+    private func remapAutoReadWaitingChapterIfNeeded() {
+        guard let session = autoReadNavigation?.session else { return }
+        if !currentChapterID.isEmpty {
+            session.remapWaitingChapterIndex(currentChapterIndex, forChapterID: currentChapterID)
+        }
+        for candidate in adjacentCandidates {
+            let id = candidate.nativeChapterID ?? candidate.chapter.id
+            if !id.isEmpty {
+                session.remapWaitingChapterIndex(candidate.chapterIndex, forChapterID: id)
+            }
+        }
     }
 
     func startAutoReadScroll(pace: Int) {

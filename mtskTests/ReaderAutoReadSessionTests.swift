@@ -388,4 +388,99 @@ struct ReaderAutoReadSessionTests {
         #expect(overtaken.apply(keepScreenOn: false, isAdvancing: false, currentSystemValue: false) == false)
         #expect(overtaken.restoreIfUnchanged(currentSystemValue: true) == nil)
     }
+
+    // MARK: - 目录重编号与暂停后旧任务防护
+
+    @Test @MainActor func remapWaitingChapterIndexAndPresentationByChapterID() async {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let session = ReaderAutoReadSession(defaults: defaults)
+        let engine = MockAutoReadEngine(mode: .scroll)
+        var continuations: [CheckedContinuation<Bool, Never>] = []
+
+        engine.autoReadNavigation = ReaderAutoReadNavigation(
+            session: session,
+            nextChapter: { $0 == 0 ? 4 : nil },
+            openChapter: { _, _, _ in
+                await withCheckedContinuation { continuations.append($0) }
+            }
+        )
+
+        session.attach(engine)
+        session.start()
+        session.reachedBoundary(after: 0, targetChapterID: "ch-4")
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(4))
+
+        // 目录刷新将 ch-4 重编号为 6 后，等待状态同步更新为 6；不匹配 ID 不得改写等待目标。
+        session.remapWaitingChapterIndex(6, forChapterID: "ch-4")
+        #expect(session.phase == .waitingForChapter(6))
+        session.remapWaitingChapterIndex(9, forChapterID: "other-id")
+        #expect(session.phase == .waitingForChapter(6))
+
+        // 同下标但章节 ID 不同时，不得误判为目标章已呈现。
+        session.didPresentChapter(6, chapterID: "ch-other", in: engine)
+        #expect(session.phase == .waitingForChapter(6))
+
+        // 重编号后若加载失败，仍须转入 chapterFailed(0) 并保留 failedTargetChapterID。
+        continuations.last?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .chapterFailed(0))
+
+        // 重试时即便未等到 remap，按稳定 chapterID 呈现仍可恢复 running。
+        session.start()
+        await Task.yield()
+        session.didPresentChapter(8, chapterID: "ch-4", in: engine)
+        #expect(session.phase == .running)
+        continuations.last?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .running)
+        session.end()
+    }
+
+    @Test @MainActor func pauseOrManualTakeoverPreventsLateTaskRestart() async {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let session = ReaderAutoReadSession(defaults: defaults)
+        let engine = MockAutoReadEngine(mode: .scroll)
+        var continuations: [CheckedContinuation<Bool, Never>] = []
+
+        engine.autoReadNavigation = ReaderAutoReadNavigation(
+            session: session,
+            nextChapter: { $0 + 1 },
+            openChapter: { _, _, _ in
+                await withCheckedContinuation { continuations.append($0) }
+            }
+        )
+
+        session.attach(engine)
+        session.start()
+        session.reachedBoundary(after: 0, targetChapterID: "ch-1")
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+
+        // 用户手动暂停后，旧异步任务即使返回失败也不得离开暂停态或重启滚动。
+        session.pause()
+        #expect(session.phase == .paused)
+        let oldContinuation = continuations.last
+        let startsBeforeLate = engine.startScrollPaces.count
+
+        // 恢复并开启新等待后，更旧任务的迟到结果也不得污染新等待。
+        session.start()
+        session.reachedBoundary(after: 0, targetChapterID: "ch-1")
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+        oldContinuation?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .waitingForChapter(1))
+        #expect(engine.startScrollPaces.count >= startsBeforeLate)
+
+        // 目标章先行呈现后，当前任务迟到的失败响应不得覆盖 running。
+        session.didPresentChapter(1, chapterID: "ch-1", in: engine)
+        #expect(session.phase == .running)
+        continuations.last?.resume(returning: false)
+        await Task.yield()
+        #expect(session.phase == .running)
+        session.end()
+    }
 }
