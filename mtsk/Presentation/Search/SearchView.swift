@@ -559,21 +559,36 @@ struct SearchView<Detail: View>: View {
     /// 历史/联想词标签。`padding`、`background` 必须在 Button 的 label 里面：写在 Button
     /// 外面时，只有文字本身是点击区域，点胶囊的空白处没反应。
     private func keywordChip(_ keyword: String) -> some View {
-        Button {
+        let isInk = AppSkinLayout.active.searchScope.isInk
+        return Button {
             isKeywordFocused = false
             localKeyword = keyword
             viewModel.keyword = keyword
             startSearch(immediately: true)
         } label: {
             Text(keyword)
-                .appFont(size: 14)
-                .foregroundStyle(.primary)
-                .padding(.horizontal, AppSpacing.compact)
-                .padding(.vertical, 6)
-                .background(Color(.systemGray5))
-                .clipShape(Capsule())
-                .contentShape(Capsule())
+                .appFont(size: 13.5)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .foregroundStyle(isInk ? InkPaper.ink : Color.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .frame(minWidth: 44, minHeight: 32)
+                .background {
+                    if isInk {
+                        Capsule(style: .continuous).fill(InkPaper.fill)
+                    } else {
+                        Capsule(style: .continuous)
+                            .fill(AppPalette.searchFieldBackground)
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(AppPalette.hairline, lineWidth: 0.5)
+                            )
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
         }
+        .buttonStyle(AppPressableButtonStyle())
     }
 
     /// 详情和选择书源是同级操作，避免详情按钮吞掉来源手势和 VoiceOver 焦点。
@@ -1094,15 +1109,64 @@ private struct FlexibleTagLayout<Content: View>: View {
     let content: (String) -> Content
 
     var body: some View {
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 72, maximum: 156), spacing: 8, alignment: .leading)],
-            alignment: .leading,
-            spacing: 8
-        ) {
-            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                content(tag)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        if #available(iOS 16.0, *) {
+            WrappingTagLayout {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    content(tag)
+                }
+            }
+        } else {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 84, maximum: 180), spacing: 8, alignment: .leading)],
+                alignment: .leading,
+                spacing: 10
+            ) {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    content(tag)
+                }
             }
         }
+    }
+}
+
+@available(iOS 16.0, *)
+private struct WrappingTagLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 10
+
+    @discardableResult
+    private func layout(
+        maxWidth: CGFloat?,
+        origin: CGPoint = .zero,
+        subviews: Subviews,
+        place: Bool
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let limit = maxWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let itemProposal = limit.map { ProposedViewSize(width: $0, height: nil) } ?? .unspecified
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+        for subview in subviews {
+            let measured = subview.sizeThatFits(itemProposal)
+            let size = CGSize(width: limit.map { min(measured.width, $0) } ?? measured.width, height: measured.height)
+            if x > 0, let limit, x + spacing + size.width > limit {
+                x = 0; y += rowH + lineSpacing; rowH = 0
+            }
+            let itemX = x > 0 ? x + spacing : 0
+            if place {
+                subview.place(at: CGPoint(x: origin.x + itemX, y: origin.y + y), anchor: .topLeading, proposal: ProposedViewSize(size))
+            }
+            x = itemX + size.width
+            rowH = max(rowH, size.height)
+            usedW = max(usedW, x)
+        }
+        return CGSize(width: limit ?? usedW, height: y + rowH)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        layout(maxWidth: proposal.width, subviews: subviews, place: false)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        layout(maxWidth: bounds.width, origin: bounds.origin, subviews: subviews, place: true)
     }
 }
