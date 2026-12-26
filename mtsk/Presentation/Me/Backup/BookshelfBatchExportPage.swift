@@ -132,8 +132,7 @@ struct BookshelfBatchExportPage: View {
                 Text("多选书架书籍逐本刷新目录并导出整本 TXT 或 EPUB，最终打包为 ZIP。导出中可取消，失败项会保留用于重试。")
             }
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("书架批量导出")
         .navigationBarTitleDisplayMode(.inline)

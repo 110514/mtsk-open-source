@@ -114,8 +114,7 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
 /// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，按
 /// `RootNavigationMechanism.current` 选择驱动方式——iOS 16.x（含 16.4–16.7）把根栈绑定到
 /// `RootNavigationCoordinator.path`（path 驱动），目的地用值注册（见 `rootRouteDestination`）；
-/// iOS 17+ 普通 `NavigationStack`（目的地由 `compatibleNavigationDestination` 的 isPresented
-/// 驱动）；iOS 15 回退 `NavigationView`。
+/// iOS 17+ 普通 `NavigationStack`（原生可选路由绑定），iOS 15 回退 `NavigationView`。
 /// 背景：iOS 16 上 isPresented 包装不可靠——16.0–16.3 在主题重建视图 / 嵌套 / 栈 stale
 /// 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退 App 才能进）；16.4–16.7
 /// 在 `compatibleNavigationDestination(item:)` 里退回隐藏的 `NavigationLink(isActive:)`，
@@ -727,7 +726,7 @@ struct RootView: View {
                 case .announcement:
                     AnnouncementPage()
                 case .about:
-                    AboutPage(viewModel: makeMeViewModel())
+                    AboutPage()
                 case .shelfGroups:
                     let counts = shelfCounts
                     BookshelfGroupManagerView(
@@ -3759,7 +3758,8 @@ private struct BookshelfVideoReaderView: View {
 extension View {
     /// 根栈路由目的地注册：由 `RootNavigationMechanism.current` 决定。iOS 16.x 用值注册
     /// （`navigationDestination(for:)`，与 `PathBoundNavigationRoot` 的 path 驱动配对）；
-    /// iOS 17+ / iOS 15 维持 `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// iOS 17+ 直接绑定路由，避免每次重算根视图时重新构造布尔绑定、反复求值目的地。
+    /// iOS 15 仍沿用隐藏的 NavigationLink。
     /// iOS 16 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
     /// （点搜索、设置没反应，大退 App 才能进）；16.4–16.7 的兼容包装实际是隐藏的
     /// `NavigationLink(isActive:)`，与 NavigationStack 混用时代码驱动的 pop 会留下
@@ -3772,6 +3772,8 @@ extension View {
         if #available(iOS 16.0, *) {
             if RootNavigationMechanism.usesPathDrivenStack {
                 self.navigationDestination(for: AppRoute.self, destination: destination)
+            } else if #available(iOS 17.0, *) {
+                self.navigationDestination(item: route, destination: destination)
             } else {
                 self.compatibleNavigationDestination(item: route, destination: destination)
             }

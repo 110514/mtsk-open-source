@@ -31,7 +31,6 @@ struct ReaderTopBar: View {
     let onBookmark: () -> Void
     let onMore: () -> Void
 
-    private static let inkIconSize: CGFloat = 44
     private static let inkIconSpacing: CGFloat = 2
 
     @ViewBuilder
@@ -45,10 +44,15 @@ struct ReaderTopBar: View {
     }
 
     private var inkBody: some View {
-        let titleInset = 2 * (Self.inkIconSize + Self.inkIconSpacing)
-            + max(horizontalInsets.leading, horizontalInsets.trailing)
-        return ZStack {
-            VStack(spacing: 1) {
+        AppBarSlots(
+            leading: inkIconButton(
+                systemImage: "chevron.backward",
+                accessibilityLabel: "返回",
+                accessibilityIdentifier: backAccessibilityIdentifier,
+                action: onBack
+            )
+            .padding(.leading, horizontalInsets.leading),
+            center: VStack(spacing: 1) {
                 Text(bookTitle)
                     .appChromeFont(size: 15.5, weight: .semibold)
                     .foregroundStyle(InkReader.text)
@@ -64,29 +68,9 @@ struct ReaderTopBar: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(bookTitle)
             .accessibilityIdentifier(titleAccessibilityIdentifier)
-            .accessibilityValue(chapterAccessibilityValue ?? chapterTitle)
-            .padding(.horizontal, titleInset)
-
-            HStack(spacing: Self.inkIconSpacing) {
-                inkIconButton(
-                    systemImage: "chevron.left",
-                    accessibilityLabel: "返回",
-                    accessibilityIdentifier: backAccessibilityIdentifier,
-                    action: onBack
-                )
-                Spacer(minLength: 0)
-                if let trailingAccessory {
-                    trailingAccessory
-                }
-                if showsBookmark {
-                    ReaderTopBarBookmarkButton(
-                        isBookmarked: isBookmarked,
-                        accessibilityLabel: bookmarkAccessibilityLabel,
-                        action: onBookmark
-                    )
-                    .accessibilityIdentifier(bookmarkAccessibilityIdentifier)
-                    .disabled(isBookmarkDisabled)
-                }
+            .accessibilityValue(chapterAccessibilityValue ?? chapterTitle),
+            trailing: HStack(spacing: Self.inkIconSpacing) {
+                accessoryAndBookmark
                 inkIconButton(
                     systemImage: "ellipsis",
                     accessibilityLabel: moreAccessibilityLabel,
@@ -94,9 +78,10 @@ struct ReaderTopBar: View {
                     action: onMore
                 )
             }
-            .padding(.leading, horizontalInsets.leading)
-            .padding(.trailing, horizontalInsets.trailing)
-        }
+            .padding(.trailing, horizontalInsets.trailing),
+            gap: AppSpacing.xSmall,
+            minimumSymmetricCenterWidth: 144
+        )
         .padding(.horizontal, 6)
         .frame(height: ReadingChromeStyle.topBarHeight)
     }
@@ -117,18 +102,7 @@ struct ReaderTopBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier(titleAccessibilityIdentifier)
                 .accessibilityValue(chapterAccessibilityValue ?? chapterTitle)
-            if let trailingAccessory {
-                trailingAccessory
-            }
-            if showsBookmark {
-                ReaderTopBarBookmarkButton(
-                    isBookmarked: isBookmarked,
-                    accessibilityLabel: bookmarkAccessibilityLabel,
-                    action: onBookmark
-                )
-                .accessibilityIdentifier(bookmarkAccessibilityIdentifier)
-                .disabled(isBookmarkDisabled)
-            }
+            accessoryAndBookmark
             classicIconButton(
                 assetName: "target_more",
                 highlightedAssetName: "target_more_hl",
@@ -141,6 +115,22 @@ struct ReaderTopBar: View {
         .padding(.leading, horizontalInsets.leading)
         .padding(.trailing, horizontalInsets.trailing)
         .frame(height: ReadingChromeStyle.topBarHeight)
+    }
+
+    @ViewBuilder
+    private var accessoryAndBookmark: some View {
+        if let trailingAccessory {
+            trailingAccessory
+        }
+        if showsBookmark {
+            ReaderTopBarBookmarkButton(
+                isBookmarked: isBookmarked,
+                accessibilityLabel: bookmarkAccessibilityLabel,
+                action: onBookmark
+            )
+            .accessibilityIdentifier(bookmarkAccessibilityIdentifier)
+            .disabled(isBookmarkDisabled)
+        }
     }
 
     private var bookmarkAccessibilityLabel: String {
@@ -160,8 +150,7 @@ struct ReaderTopBar: View {
             Image(systemName: systemImage)
                 .appChromeFont(size: 17, weight: .medium)
                 .foregroundStyle(InkReader.text.opacity(0.88))
-                .frame(width: Self.inkIconSize, height: Self.inkIconSize)
-                .contentShape(Rectangle())
+                .appControlTarget()
         }
         .buttonStyle(InkReaderPressStyle())
         .accessibilityLabel(accessibilityLabel)

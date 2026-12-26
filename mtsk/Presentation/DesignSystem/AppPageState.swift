@@ -67,74 +67,43 @@ struct AppPageStateView: View {
         }
     }
 
+    @ViewBuilder
+    private var indicator: some View {
+        if kind == .loading {
+            ProgressView()
+        } else if AppSkinLayout.active.pageState.isInk {
+            inkStateIcon(tint: kind == .error ? InkPaper.accent : InkPaper.inkSecondary)
+        } else {
+            Image(systemName: resolvedSymbolName)
+                .font(.system(size: 30))
+                .foregroundStyle(kind == .error ? AppPalette.warning : Color.secondary)
+                .accessibilityHidden(true)
+        }
+    }
+
     var body: some View {
         VStack(spacing: AppSpacing.small) {
-            switch kind {
-            case .loading:
-                ProgressView()
-                if let title {
-                    Text(title)
-                        .appFont(size: 14, weight: .medium)
-                        .foregroundStyle(InkPaper.secondaryStyle)
-                        .multilineTextAlignment(.center)
-                }
-                if let message {
-                    Text(message)
-                        .appFont(size: 13)
-                        .foregroundStyle(InkPaper.secondaryStyle)
-                        .multilineTextAlignment(.center)
-                }
-            case .empty:
-                if AppSkinLayout.active.pageState.isInk {
-                    inkStateIcon(tint: InkPaper.inkSecondary)
-                } else {
-                    Image(systemName: resolvedSymbolName)
-                        .font(.system(size: 30, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-                if let title {
-                    Text(title)
-                        .appFont(size: 16, weight: .semibold)
-                        .foregroundStyle(InkPaper.primaryStyle)
-                        .multilineTextAlignment(.center)
-                }
-                if let message {
-                    Text(message)
-                        .appFont(size: 14)
-                        .foregroundStyle(InkPaper.secondaryStyle)
-                        .multilineTextAlignment(.center)
-                }
-            case .error:
-                if AppSkinLayout.active.pageState.isInk {
-                    inkStateIcon(tint: InkPaper.accent)
-                } else {
-                    Image(systemName: resolvedSymbolName)
-                        .font(.system(size: 30, weight: .regular))
-                        .foregroundStyle(AppPalette.warning)
-                        .accessibilityHidden(true)
-                }
-                if let title {
-                    Text(title)
-                        .appFont(size: 16, weight: .semibold)
-                        .foregroundStyle(InkPaper.primaryStyle)
-                        .multilineTextAlignment(.center)
-                }
-                if let message {
-                    Text(message)
-                        .appFont(size: 14)
-                        .foregroundStyle(InkPaper.secondaryStyle)
-                        .multilineTextAlignment(.center)
-                }
+            indicator
+            if let title {
+                Text(title)
+                    .appFont(size: kind == .loading ? 14 : 16, weight: kind == .loading ? .medium : .semibold)
+                    .foregroundStyle(kind == .loading ? InkPaper.secondaryStyle : InkPaper.primaryStyle)
+                    .accessibilityAddTraits(.isHeader)
             }
-
+            if let message {
+                Text(message)
+                    .appFont(size: kind == .loading ? 13 : 14)
+                    .foregroundStyle(InkPaper.secondaryStyle)
+                    .frame(maxWidth: 480)
+            }
             if (actionTitle != nil && action != nil) || (secondaryActionTitle != nil && secondaryAction != nil) {
-                HStack(spacing: AppSpacing.compact) {
+                AppAdaptivePair(.actions) {
                     if let actionTitle, let action {
                         Button(actionTitle, action: action)
                             .buttonStyle(AppPrimaryButtonStyle())
                             .accessibilityIdentifier(actionAccessibilityIdentifier)
                     }
+                } second: {
                     if let secondaryActionTitle, let secondaryAction {
                         Button(secondaryActionTitle, action: secondaryAction)
                             .buttonStyle(AppSecondaryButtonStyle())
@@ -144,6 +113,7 @@ struct AppPageStateView: View {
                 .padding(.top, AppSpacing.small)
             }
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, AppSpacing.standard)
         .padding(.vertical, surfaceStyle == .card ? AppSpacing.large : AppSpacing.extraLarge)

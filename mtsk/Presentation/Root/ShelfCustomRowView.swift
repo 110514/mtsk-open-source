@@ -61,17 +61,24 @@ enum ShelfCustomRowMetrics {
     // 与 BookshelfSelectionButton 的列表勾选区等宽。
     static let selectionMarkWidth = AppSpacing.extraLarge
 
-    private static func columnCount(_ width: CGFloat) -> Int { max(1, Int(width / 360)) }
-
-    static func columns(for width: CGFloat) -> [GridItem] {
-        Array(repeating: GridItem(.flexible(minimum: 0), spacing: 0, alignment: .top), count: columnCount(width))
+    private static func columnCount(_ width: CGFloat, size: DynamicTypeSize) -> Int {
+        let minimum = AppWideLayout.feedColumnWidth(for: size, standard: 360)
+        return max(1, Int(width / minimum))
     }
 
-    static func columnWidth(_ width: CGFloat) -> CGFloat { width / CGFloat(columnCount(width)) }
+    static func columns(for width: CGFloat, size: DynamicTypeSize) -> [GridItem] {
+        let item = GridItem(.flexible(minimum: 0), spacing: 0, alignment: .top)
+        return Array(repeating: item, count: columnCount(width, size: size))
+    }
 
-    static func infoWidth(viewportWidth: CGFloat, editing: Bool) -> CGFloat {
+    static func columnWidth(_ width: CGFloat, size: DynamicTypeSize) -> CGFloat {
+        width / CGFloat(columnCount(width, size: size))
+    }
+
+    static func infoWidth(viewportWidth: CGFloat, editing: Bool, size: DynamicTypeSize) -> CGFloat {
         let selection = editing ? selectionMarkWidth + AppSpacing.standard : 0
-        return max(1, columnWidth(viewportWidth) - selection - 2 * horizontalInset - coverWidth - coverTextSpacing)
+        let available = columnWidth(viewportWidth, size: size) - selection - 2 * horizontalInset
+        return max(1, available - coverWidth - coverTextSpacing)
     }
 
     static func rowContentWidth(infoWidth: CGFloat) -> CGFloat {
@@ -86,7 +93,7 @@ enum ShelfCustomRowMetrics {
         var labels: [ShelfCustomField: NSAttributedString] = [:]
         let layout = ShelfRowLayoutEngine.layout(
             configuration: configuration, values: values,
-            canvasWidth: infoWidth(viewportWidth: viewportWidth, editing: editing)
+            canvasWidth: infoWidth(viewportWidth: viewportWidth, editing: editing, size: size)
         ) { field, text, style in
             let label = ShelfRowTextRenderer.attributedText(text, style: style, size: size)
             assert(labels[field] == nil)

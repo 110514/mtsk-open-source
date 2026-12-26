@@ -18,6 +18,18 @@
 | 文件、分享、系统选取 | `fileImporter`、`fileExporter`、[SystemSharePresenter](../mtsk/Presentation/Me/SystemSharePresenter.swift) | 格式识别与校验交给文件模块。保留 iPad 锚点、取消和权限处理 |
 | 翻页、播放 | 沿用 UIKit 的 `UIPageViewController`、系统滚动和既有音视频表面 | 仿真卷页需要正反面，微光、纸页等用专门图层效果。保留核心排版、进度和选择行为 |
 
+### 宽度、文字和触控
+
+依据 [Apple 布局指南](https://developer.apple.com/design/human-interface-guidelines/layout)，让内容适应可用空间、安全区与文字尺寸。下列数值是本项目的布局选择。
+
+- 分组设置页使用 `appSettingsSurface()`，最大宽度 760 pt。详情、目录和阅读面板内容使用 `appReadableWidth()`，默认最大宽度 720 pt。内容居中时，主题画布和底栏背景仍可铺满窗口。透明首页沿用透明底，iOS 16 继续使用现有背景兼容入口。
+- 搜索和发现的书名独占一行区域，来源和书架状态排在下方。列表保持懒加载，列数随宽度及字号调整。书架正文测量、真实行和编辑预览共用列宽。书封按用户的每行数量优先缩减间隙，空间不足时临时减列，恢复宽度后按原偏好显示。
+- 标题和数值优先尝试横排。`AppAdaptivePair` 在 iOS 16 起用 `ViewThatFits` 检查可用宽度，辅助字号改为上下排列。iOS 15 按窗口和字号回退。候选布局只放标签或已绑定动作的按钮，输入框和异步任务保持单一实例。
+- 顶栏按两侧操作区的实际宽度给标题留位。自绘按钮优先在标签内给出至少 44 × 44 pt 的触控区域。图表等密集交互应同时提供等价的列表入口。避免把次级操作的手势嵌在整行按钮中。
+- 复查时覆盖 320 pt 窄屏、常规手机横竖屏、平板分屏、辅助字号、长英文和 VoiceOver。逐主题检查搜索详情和来源选择、书架预览、阅读面板、目录首章、媒体控件和贡献者每日列表。检查滚动和返回后的位置、单次操作与转场。
+
+实现参考了 [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) 的 UIKit 列表按可用宽度测量文字，以及 [IceCubesApp](https://github.com/Dimillian/IceCubesApp) 的 SwiftUI 行适配。前者采用 MIT 许可，后者采用 AGPL-3.0 许可。结合 [NetNewsWire 发布记录](https://github.com/Ranchero-Software/NetNewsWire/releases) 和 [IceCubesApp 分屏反馈](https://github.com/Dimillian/IceCubesApp/issues/1059)，验收时需要检查缩放窗口后的阅读位置和控件可达性。本项目沿用 SwiftUI 和已有的 UIKit 排版实现，未引入这两个项目的源码或依赖。
+
 ## 2. 玻璃与可读性
 
 [AppGlass](../mtsk/Presentation/DesignSystem/AppGlass.swift) 提供 `appGlass(in:tint:fallback:interactive:)` 和 `AppGlassGroup`。当前实现通过版本判断在 iOS 26 及以上调用系统玻璃，较低版本使用传入的底色或系统材质。P0 扫描发现直接调用 `.appGlass(` 的文件包括 [DiscoverSourcePickerView](../mtsk/Presentation/Discover/DiscoverSourcePickerView.swift)、[LocalComicReaderView](../mtsk/Presentation/LocalBooks/LocalComicReaderView.swift) 和 [ReaderReturnToSpeechCapsule](../mtsk/Presentation/Reader/ReaderReturnToSpeechCapsule.swift)。直接命中数不能代表全部系统材质用量。
@@ -30,6 +42,8 @@
 ## 3. 动画、手势和可访问性
 
 ### 普通页面
+
+根页面通过 `RootNavigationCoordinator` 推入目的地。iOS 17 起直接把可选的 `AppRoute` 绑定到 `navigationDestination(item:)`，避免在视图更新时重新构造布尔绑定。iOS 16 保留路径驱动的栈，iOS 15 保留兼容链接。调整根路由时，检查滚动设置后进入「关于我们」、打开搜索后返回原标签、连续切换发现和书架，以及详情页返回后再次进入。
 
 使用 [AppMotion](../mtsk/App/AppMotion.swift) 的 `navigation`、`interactiveNavigation`、`panel`、`overlay`、`drawer` 等语义入口。优先让系统负责导航、菜单、键盘和弹窗动画。明确每次转场唯一的状态驱动方，避免给同一状态叠加隐式动画和多次 `withAnimation`。页面重排本身不应被当作新一次用户操作。
 

@@ -113,7 +113,7 @@ struct LANReadingSheet: View {
             connectionSettingsSection.inkListRowSurface()
         }
         .listStyle(.insetGrouped)
-        .inkScrollBackground()
+        .appSettingsSurface()
     }
 
     private var serviceSwitchSection: some View {

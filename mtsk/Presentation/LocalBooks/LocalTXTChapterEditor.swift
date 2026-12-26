@@ -211,6 +211,7 @@ struct LocalTXTChapterEditor: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .disabled(isApplying)
             .overlay {
                 if isApplying {

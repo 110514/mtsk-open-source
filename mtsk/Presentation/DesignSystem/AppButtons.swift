@@ -36,8 +36,7 @@ struct AppBackButton: View {
                 }
             }
             .foregroundStyle(tint)
-            .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
-            .contentShape(Rectangle())
+            .appControlTarget()
         }
         .buttonStyle(AppPressableButtonStyle())
         .accessibilityLabel(resolvedAccessibilityLabel)

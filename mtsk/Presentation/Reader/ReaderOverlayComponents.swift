@@ -124,138 +124,86 @@ struct ReaderToolbarPanelHeader: View {
     var trailingAccessory: AnyView? = nil
     let onClose: () -> Void
 
-    @ViewBuilder
+    private var usesInk: Bool { AppSkinLayout.active.readerChrome.isInk }
+
     var body: some View {
-        if AppSkinLayout.active.readerChrome.isInk {
-            inkBody
-        } else {
-            classicBody
-        }
-    }
-
-    /// 新版：顶部一枚把手，标题居中加粗；返回是朱砂文字，关闭是圆形浅底按钮。
-    private var inkBody: some View {
-        ZStack {
-                Text(title)
-                    .appChromeFont(size: 16, weight: .semibold)
-                    .foregroundStyle(InkReader.text)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.horizontal, 90)
-
-                HStack(spacing: 0) {
-                    if let onBack {
-                        Button(action: {
-                            AppHaptics.light()
-                            onBack()
-                        }) {
-                            HStack(spacing: 3) {
-                                Image(systemName: "chevron.left")
-                                    .appChromeFont(size: 13, weight: .bold)
-                                Text(backTitle ?? "返回").lineLimit(1)
-                            }
-                            .appChromeFont(size: 14, weight: .medium)
-                            .foregroundStyle(InkReader.accent)
-                            .frame(minHeight: 40)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InkReaderPressStyle())
-                        .accessibilityIdentifier("reader.panel.back")
-                    }
-
-                    Spacer()
-
-                    if let trailingAccessory {
-                        trailingAccessory
-                    }
-
-                    Button(action: {
-                        AppHaptics.light()
-                        onClose()
-                    }) {
-                        Image(systemName: "xmark")
-                            .appChromeFont(size: 12, weight: .bold)
-                            .foregroundStyle(InkReader.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(InkReader.fillStrong))
-                            .frame(width: 44, height: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InkReaderPressStyle())
-                    .accessibilityLabel("关闭")
-                    .accessibilityIdentifier("reader.panel.close")
-                }
-            }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-        // 总高与经典一致（面板高度分配按 44pt 预留头部），把手叠在顶部不占高度。
-        .frame(height: 44)
-        .overlay(alignment: .top) {
-            Capsule()
-                .fill(ReadingChromeStyle.onChrome(0.22))
-                .frame(width: 36, height: 4.5)
-                .padding(.top, 5)
-        }
-    }
-
-    private var classicBody: some View {
-        ZStack {
-            Text(title)
-                .appChromeFont(size: 16, weight: .medium)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.88))
+        AppBarSlots(
+            leading: backButton,
+            center: Text(title)
+                .appChromeFont(size: 16, weight: usesInk ? .semibold : .medium)
+                .foregroundStyle(usesInk ? InkReader.text : ReadingChromeStyle.onChrome(0.88))
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.horizontal, 80)
-
-            HStack(spacing: 0) {
-                if let onBack {
-                    Button(action: {
-                        AppHaptics.light()
-                        onBack()
-                    }) {
-                        HStack(spacing: AppSpacing.xSmall) {
-                            Image(systemName: "chevron.left")
-                                .appChromeFont(size: 14, weight: .semibold)
-                            Text(backTitle ?? "返回").lineLimit(1)
-                        }
-                        .appChromeFont(size: 14)
-                        .foregroundStyle(ReadingChromeStyle.accent)
-                        .frame(minHeight: 44)
-                    }
-                    .accessibilityIdentifier("reader.panel.back")
-                }
-
-                Spacer()
-
-                if let trailingAccessory {
-                    trailingAccessory
-                }
-
-                Button(action: {
-                    AppHaptics.light()
-                    onClose()
-                }) {
-                    Image(systemName: "xmark")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.68))
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("关闭")
-                .accessibilityIdentifier("reader.panel.close")
-            }
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, AppSpacing.standard)
-        .frame(height: 44)
-        .background(ReaderSettingsStyle.panelBackground)
+                .minimumScaleFactor(0.85)
+                .padding(.top, AppSpacing.xSmall)
+                .accessibilityAddTraits(.isHeader),
+            trailing: HStack(spacing: 0) {
+                if let trailingAccessory { trailingAccessory }
+                closeButton
+            },
+            gap: AppSpacing.small,
+            minimumSymmetricCenterWidth: 128
+        )
+        .padding(.horizontal, usesInk ? AppSpacing.compact : AppSpacing.standard)
+        .frame(height: AppControlMetrics.minimumTouchTarget)
+        .background(usesInk ? Color.clear : ReaderSettingsStyle.panelBackground)
         .overlay(alignment: .top) {
             Capsule()
                 .fill(ReadingChromeStyle.onChrome(0.22))
                 .frame(width: 36, height: 4.5)
                 .padding(.top, 5)
+                .allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(ReadingChromeStyle.hairline).frame(height: 1)
+            if !usesInk {
+                Rectangle().fill(ReadingChromeStyle.hairline).frame(height: 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var backButton: some View {
+        if let onBack {
+            panelButton(action: onBack) {
+                HStack(spacing: AppSpacing.xSmall) {
+                    Image(systemName: "chevron.backward")
+                        .appChromeFont(size: usesInk ? 13 : 14, weight: usesInk ? .bold : .semibold)
+                    Text(backTitle ?? "返回")
+                        .lineLimit(1)
+                        .frame(maxWidth: 72, alignment: .leading)
+                }
+                .appChromeFont(size: 14, weight: usesInk ? .medium : .regular)
+                .foregroundStyle(usesInk ? InkReader.accent : ReadingChromeStyle.accent)
+                .appControlTarget()
+            }
+            .accessibilityIdentifier("reader.panel.back")
+        }
+    }
+
+    private var closeButton: some View {
+        panelButton(action: onClose) {
+            Image(systemName: "xmark")
+                .appChromeFont(size: usesInk ? 12 : 15, weight: usesInk ? .bold : .medium)
+                .foregroundStyle(usesInk ? InkReader.secondary : ReadingChromeStyle.onChrome(0.68))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(usesInk ? InkReader.fillStrong : Color.clear))
+                .appControlTarget()
+        }
+        .accessibilityLabel("关闭")
+        .accessibilityIdentifier("reader.panel.close")
+    }
+
+    @ViewBuilder
+    private func panelButton<Label: View>(action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
+        let button = Button {
+            AppHaptics.light()
+            action()
+        } label: {
+            label()
+        }
+        if usesInk {
+            button.buttonStyle(InkReaderPressStyle())
+        } else {
+            button.buttonStyle(.plain)
         }
     }
 }
@@ -1482,7 +1430,7 @@ struct ReaderActionChoiceSheet: View {
                 }
                 .inkListRowSurface()
             }
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

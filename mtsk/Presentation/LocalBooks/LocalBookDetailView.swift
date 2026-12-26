@@ -165,6 +165,7 @@ struct LocalBookInfoEditorSheet: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .disabled(isSaving)
             .navigationTitle("编辑书籍信息")
             .navigationBarTitleDisplayMode(.inline)

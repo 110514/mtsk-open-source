@@ -9,8 +9,9 @@ struct AppTopBarTitleView: View {
             .accessibilityAddTraits(.isHeader)
             .font(AppTypography.topBarTitle)
             .foregroundStyle(InkPaper.primaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.78)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .minimumScaleFactor(0.9)
             .allowsTightening(true)
     }
 }
@@ -45,6 +46,48 @@ struct AppTopBarCenterInsets: Equatable, Sendable {
     }
 }
 
+/// 只负责布局，不决定按钮外观与操作。页面和阅读器面板共用同一套边缘测量与居中逻辑。
+struct AppBarSlots<Leading: View, Center: View, Trailing: View>: View {
+    let leading: Leading
+    let center: Center
+    let trailing: Trailing
+    var gap: CGFloat = AppSpacing.topBarActionGap
+    var minimumSymmetricCenterWidth: CGFloat = 180
+
+    @State private var barWidth: CGFloat = 0
+    @State private var leadingWidth: CGFloat = 0
+    @State private var trailingWidth: CGFloat = 0
+
+    var body: some View {
+        let centerInsets = AppTopBarCenterInsets.resolve(
+            barWidth: barWidth,
+            leadingWidth: leadingWidth,
+            trailingWidth: trailingWidth,
+            gap: gap,
+            minimumSymmetricCenterWidth: minimumSymmetricCenterWidth
+        )
+        // 中间的分段选择器或多行标题也参与高度计算，避免顶栏侵入下方内容。
+        ZStack {
+            HStack(spacing: gap) {
+                leading
+                    .background(SideWidthReader<LeadingWidthKey>())
+                Spacer(minLength: 0)
+                trailing
+                    .background(SideWidthReader<TrailingWidthKey>())
+            }
+            .background(SideWidthReader<BarWidthKey>())
+
+            center
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.leading, centerInsets.leading)
+                .padding(.trailing, centerInsets.trailing)
+        }
+        .onPreferenceChange(BarWidthKey.self) { barWidth = $0 }
+        .onPreferenceChange(LeadingWidthKey.self) { leadingWidth = $0 }
+        .onPreferenceChange(TrailingWidthKey.self) { trailingWidth = $0 }
+    }
+}
+
 /// Shared top bar for feature surfaces that need custom leading, center, and trailing
 /// actions while retaining the app's unified navigation presentation.
 ///
@@ -57,10 +100,6 @@ struct AppTopBar<Leading: View, Center: View, Trailing: View>: View {
     private let trailing: Trailing
     private let showsDivider: Bool
     private let background: Color
-
-    @State private var barWidth: CGFloat = 0
-    @State private var leadingWidth: CGFloat = 0
-    @State private var trailingWidth: CGFloat = 0
 
     init(
         showsDivider: Bool = true,
@@ -140,28 +179,7 @@ struct AppTopBar<Leading: View, Center: View, Trailing: View>: View {
     }
 
     var body: some View {
-        let centerInsets = AppTopBarCenterInsets.resolve(
-            barWidth: barWidth,
-            leadingWidth: leadingWidth,
-            trailingWidth: trailingWidth
-        )
-        HStack(spacing: AppSpacing.topBarActionGap) {
-            leading
-                .background(SideWidthReader<LeadingWidthKey>())
-            Spacer(minLength: 0)
-            trailing
-                .background(SideWidthReader<TrailingWidthKey>())
-        }
-        .background(SideWidthReader<BarWidthKey>())
-        .overlay(alignment: .center) {
-            center
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.leading, centerInsets.leading)
-                .padding(.trailing, centerInsets.trailing)
-        }
-        .onPreferenceChange(BarWidthKey.self) { barWidth = $0 }
-        .onPreferenceChange(LeadingWidthKey.self) { leadingWidth = $0 }
-        .onPreferenceChange(TrailingWidthKey.self) { trailingWidth = $0 }
+        AppBarSlots(leading: leading, center: center, trailing: trailing)
         .frame(minHeight: AppControlMetrics.topBarMinimumHeight)
         .padding(.horizontal, AppSpacing.topBarHorizontal)
         .padding(.top, AppSpacing.topBarTop)
@@ -229,11 +247,7 @@ struct AppTopBarIconButton: View {
             Image(systemName: systemImage)
                 .font(font)
                 .foregroundStyle(tint)
-                .frame(
-                    minWidth: AppControlMetrics.minimumTouchTarget,
-                    minHeight: AppControlMetrics.minimumTouchTarget
-                )
-                .contentShape(Rectangle())
+                .appControlTarget()
         }
         .buttonStyle(AppPressableButtonStyle())
         .accessibilityLabel(accessibilityLabel)

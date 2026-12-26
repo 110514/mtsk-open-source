@@ -34,6 +34,7 @@ enum ShelfPreviewSample: String, CaseIterable, Identifiable {
 }
 
 struct ShelfLayoutPreview: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let width: CGFloat
     let presentation: ShelfRowPresentation
     let sample: ShelfPreviewSample
@@ -46,7 +47,8 @@ struct ShelfLayoutPreview: View {
         ShelfCustomListRow(presentation: presentation, highlightedField: selected, selectField: select) {
             ShelfPreviewCover(title: String(sample.values.title.prefix(4)))
         }
-        .frame(width: ShelfCustomRowMetrics.columnWidth(width))
+        // 多字段行的内容宽度可超出列宽，预览与真实书架都只在列内横向滚动。
+        .frame(width: ShelfCustomRowMetrics.columnWidth(width, size: typeSize))
         .frame(maxWidth: .infinity)
         .background(Self.backgroundColor)
     }
@@ -105,7 +107,7 @@ enum ShelfCoverPreviewMetrics {
             viewportWidth: viewportWidth, appearance: appearance,
             isAccessibilitySize: size.isAccessibilitySize, booksPerRow: configuration.booksPerRow
         )
-        let presentations = samples.map { sample in
+        let presentations = samples.prefix(columnCount(layout)).map { sample in
             ShelfCoverTextMetrics.presentation(
                 viewportWidth: viewportWidth, appearance: appearance, itemWidth: layout.itemWidth,
                 size: size, configuration: configuration, values: sample.values

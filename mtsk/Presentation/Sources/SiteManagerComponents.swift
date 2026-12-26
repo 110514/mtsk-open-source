@@ -374,7 +374,7 @@ struct SiteCheckSheet: View {
                     }
                 }
             }
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("检测站点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

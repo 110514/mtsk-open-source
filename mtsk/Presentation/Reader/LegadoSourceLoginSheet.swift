@@ -271,6 +271,7 @@ struct LegadoSourceLoginSheet: View {
             }
 
         }
+        .appSettingsSurface()
     }
 
     @ViewBuilder

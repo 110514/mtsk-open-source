@@ -13,8 +13,7 @@ struct DengxiaButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .medium)
             .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 20)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(InkPaper.accent))
             .opacity(configuration.isPressed ? 0.6 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: configuration.isPressed)
@@ -24,8 +23,7 @@ struct DengxiaButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .medium)
             .foregroundStyle(InkPaper.ink)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 20)
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(InkPaper.outline, lineWidth: 0.75))
             .opacity(configuration.isPressed ? 0.55 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: configuration.isPressed)
