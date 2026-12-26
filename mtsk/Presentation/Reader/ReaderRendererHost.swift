@@ -77,6 +77,7 @@ struct ReaderRendererHost: View {
     var mediaHTML: String = ""
     var contentTitle: String = ""
     var onInlineAction: ((String, String, String, String) -> Void)? = nil
+    var paragraphLayer: ReaderParagraphLayer? = nil
     var inlineMediaViewFactory: ReaderInlineMediaViewFactory? = nil
     var backgroundTheme: ReaderThemeOption? = nil
     var viewportInsets: UIEdgeInsets? = nil
@@ -160,6 +161,7 @@ struct ReaderRendererHost: View {
             mediaHTML: mediaHTML,
             contentTitle: contentTitle,
             onInlineAction: onInlineAction,
+            paragraphLayer: paragraphLayer,
             inlineMediaViewFactory: inlineMediaViewFactory,
             backgroundTheme: backgroundTheme,
             viewportInsets: viewportInsets,

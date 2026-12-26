@@ -65,7 +65,7 @@ enum XBSRequestBuilder {
         }
         let key: String
         switch params.actionID {
-        case .chapterContent: key = "url"
+        case .chapterContent, .paraCount: key = "url"
         case .bookDetail, .chapterList: key = "detailUrl"
         case .searchShudan, .shudanDetail, .shupingList, .shupingHome: key = "id"
         case .searchBook, .bookWorld, .shudanList, .relatedWord: return .result(nil)
@@ -114,6 +114,16 @@ enum XBSRequestBuilder {
                 // 首次请求时脚本里的 `result` 是 undefined，不是 null。
                 arguments: [scriptConfig(config, source: source), params.dictionary] + (result.map { [$0] } ?? [])
             )
+            // XBSPlus 的两个派生动作也接受 method/body，按原生请求参数送入同一传输层。
+            if config.actionID == .paraCount || config.isParagraphList,
+               var info = value as? [String: Any], (info["method"] as? String)?.uppercased() == "POST" {
+                info["POST"] = true
+                if let body = info["body"], info["httpParams"] == nil {
+                    info["httpParams"] = body
+                    if body is String { info["requestCreateType"] = 1 }
+                }
+                return .dictionary(info)
+            }
             return try requestInfo(fromScriptResult: value)
         }
 
