@@ -1,6 +1,38 @@
 import Foundation
 
 enum ReaderCatalogCoordinator {
+    enum AdjacentChapterResolution: Equatable, Sendable {
+        case chapter(index: Int, chapter: ChapterItem)
+        case boundary
+
+        var index: Int? {
+            switch self {
+            case .chapter(let index, _):
+                return index
+            case .boundary:
+                return nil
+            }
+        }
+
+        var chapter: ChapterItem? {
+            switch self {
+            case .chapter(_, let chapter):
+                return chapter
+            case .boundary:
+                return nil
+            }
+        }
+    }
+
+    struct ReadableNeighborhood: Equatable, Sendable {
+        let centerIndex: Int
+        let previous: AdjacentChapterResolution
+        let next: AdjacentChapterResolution
+
+        var previousIndex: Int? { previous.index }
+        var nextIndex: Int? { next.index }
+    }
+
     /// Resolve the book identity once for a catalog scan. Book IDs may contain
     /// several kilobytes of source JSON encoded as a data URL.
     struct NavigationClassifier {
@@ -39,6 +71,71 @@ enum ReaderCatalogCoordinator {
 
         func isReadable(_ chapter: ChapterItem) -> Bool {
             !chapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isNavigation(chapter)
+        }
+
+        func adjacentReadableChapter(
+            direction: ReaderChapterDirection,
+            from sourceIndex: Int,
+            in chapters: [ChapterItem]
+        ) -> AdjacentChapterResolution {
+            guard !chapters.isEmpty else { return .boundary }
+            switch direction {
+            case .previous:
+                guard sourceIndex > 0 else { return .boundary }
+                var cursor = min(sourceIndex - 1, chapters.count - 1)
+                while cursor >= 0 {
+                    if isReadable(chapters[cursor]) {
+                        return .chapter(index: cursor, chapter: chapters[cursor])
+                    }
+                    cursor -= 1
+                }
+                return .boundary
+            case .next:
+                guard sourceIndex < chapters.count - 1 else { return .boundary }
+                var cursor = max(sourceIndex + 1, 0)
+                while cursor < chapters.count {
+                    if isReadable(chapters[cursor]) {
+                        return .chapter(index: cursor, chapter: chapters[cursor])
+                    }
+                    cursor += 1
+                }
+                return .boundary
+            }
+        }
+
+        func readableNeighborhood(
+            around centerIndex: Int,
+            in chapters: [ChapterItem]
+        ) -> ReadableNeighborhood {
+            guard !chapters.isEmpty else {
+                return ReadableNeighborhood(centerIndex: 0, previous: .boundary, next: .boundary)
+            }
+            let clampedCenter = min(max(centerIndex, 0), chapters.count - 1)
+            return ReadableNeighborhood(
+                centerIndex: clampedCenter,
+                previous: adjacentReadableChapter(direction: .previous, from: clampedCenter, in: chapters),
+                next: adjacentReadableChapter(direction: .next, from: clampedCenter, in: chapters)
+            )
+        }
+
+        /// 计算从锚点到候选索引之间需要跨越的可读章节跳数（忽略分卷、空链与导航项）。
+        func logicalReadableDistance(
+            from anchorIndex: Int,
+            to candidateIndex: Int,
+            in chapters: [ChapterItem]
+        ) -> Int {
+            guard !chapters.isEmpty else { return 0 }
+            let clampedAnchor = min(max(anchorIndex, 0), chapters.count - 1)
+            let clampedCandidate = min(max(candidateIndex, 0), chapters.count - 1)
+            if clampedAnchor == clampedCandidate { return 0 }
+            let range = clampedCandidate > clampedAnchor
+                ? (clampedAnchor + 1)...clampedCandidate
+                : clampedCandidate...(clampedAnchor - 1)
+            var count = 0
+            for index in range where isReadable(chapters[index]) {
+                count += 1
+            }
+            return count
         }
     }
 
