@@ -119,7 +119,8 @@ extension LocalBook {
                 title: chapter.title,
                 url: chapter.path,
                 bookUrl: id,
-                index: index
+                index: index,
+                volumeTitle: chapter.volumeTitle
             )
         }
     }

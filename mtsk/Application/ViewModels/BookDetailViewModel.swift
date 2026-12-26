@@ -1051,7 +1051,13 @@ final class BookDetailViewModel: ObservableObject {
 
         if let list = chapterListViewModel {
             let catalogChanged = latest.format != .pdf && (latest.chapters != current.chapters || latest.navigation != current.navigation)
-            if list.detail != latestDetail || catalogChanged {
+            if catalogChanged, list.detail.sourceID == latestDetail.sourceID {
+                list.applyLocalCatalogUpdate(
+                    detail: latestDetail,
+                    chapters: latest.detailChapters,
+                    progress: latestProgress
+                )
+            } else if list.detail != latestDetail || catalogChanged {
                 chapterListViewModelKey = nil
                 prepareChapterListViewModel(
                     for: latestDetail,

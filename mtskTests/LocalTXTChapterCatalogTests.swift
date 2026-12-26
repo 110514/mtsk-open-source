@@ -134,6 +134,29 @@ struct LocalTXTChapterCatalogTests {
         defer { try? FileManager.default.removeItem(at: volumeFixture.dir) }
         let volumeCatalog = try LocalTXTChapterCatalog.build(from: volumeFixture.file)
         #expect(volumeCatalog.chapters.map(\.title) == ["第一卷 崛起 · 第一章 初遇", "第二章 启程"])
+        #expect(volumeCatalog.chapters.map(\.volumeTitle) == ["第一卷 崛起", "第一卷 崛起"])
+
+        let multiVolumeText = """
+        第一卷 崛起
+
+        第一章 初遇
+        正文一。
+
+        第二章 启程
+        正文二。
+
+        第二卷 破局
+
+        第三章 新篇
+        正文三。
+
+        第四章 归途
+        正文四。
+        """
+        let multiVolumeFixture = try makeTempTXT(multiVolumeText)
+        defer { try? FileManager.default.removeItem(at: multiVolumeFixture.dir) }
+        let multiVolumeCatalog = try LocalTXTChapterCatalog.build(from: multiVolumeFixture.file)
+        #expect(multiVolumeCatalog.chapters.map(\.volumeTitle) == ["第一卷 崛起", "第一卷 崛起", "第二卷 破局", "第二卷 破局"])
 
         let tocText = """
         第一章 A
@@ -150,6 +173,7 @@ struct LocalTXTChapterCatalogTests {
         defer { try? FileManager.default.removeItem(at: tocFixture.dir) }
         let tocCatalog = try LocalTXTChapterCatalog.build(from: tocFixture.file)
         #expect(tocCatalog.chapters.map(\.title) == ["第一章 A", "第二章 B"])
+        #expect(tocCatalog.chapters.map(\.volumeTitle) == [nil, nil])
     }
 
     @Test func overlongChapterContinuationPreservesTitleWhileChapterlessKeepsGenericLabel() throws {

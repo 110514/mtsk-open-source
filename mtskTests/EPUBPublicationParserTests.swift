@@ -460,4 +460,330 @@ struct EPUBPublicationParserTests {
         #expect(layout.isEntirelyFixed)
         #expect(layout.containsFixedPage)
     }
+
+    @Test func nestedNavAndNCXPreserveVolumeHierarchy() throws {
+        // 1. EPUB 3 nested <nav epub:type="toc">
+        let navDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: navDir) }
+        try writeStandardContainer(in: navDir)
+        try writeText("OEBPS/content.opf", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>分卷 EPUB3</dc:title>
+          </metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="v2" href="v2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="c1"/>
+            <itemref idref="c2"/>
+            <itemref idref="v2"/>
+            <itemref idref="c3"/>
+          </spine>
+        </package>
+        """, in: navDir)
+        try writeText("OEBPS/nav.xhtml", """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc">
+            <ol>
+              <li>
+                <a href="c1.xhtml">第一卷 起源</a>
+                <ol>
+                  <li><a href="c1.xhtml">第一章 初遇</a></li>
+                  <li><a href="c2.xhtml">第二章 启程</a></li>
+                </ol>
+              </li>
+              <li>
+                <a href="v2.xhtml">第二卷 破局</a>
+                <ol>
+                  <li><a href="c3.xhtml">第三章 暗流</a></li>
+                </ol>
+              </li>
+            </ol>
+          </nav>
+        </body></html>
+        """, in: navDir)
+        for name in ["c1.xhtml", "c2.xhtml", "v2.xhtml", "c3.xhtml"] {
+            try writeText("OEBPS/\(name)", "<html><body><p>正文</p></body></html>", in: navDir)
+        }
+        let navResult = try EPUBPublicationParser.parse(at: navDir, fallbackTitle: "回退")
+        #expect(navResult.navigation.map(\.title) == ["第一章 初遇", "第二章 启程", "第二卷 破局", "第三章 暗流"])
+        #expect(navResult.navigation.map(\.volumeTitle) == ["第一卷 起源", "第一卷 起源", "第二卷 破局", "第二卷 破局"])
+
+        // 2. EPUB 2 nested toc.ncx
+        let ncxDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: ncxDir) }
+        try writeStandardContainer(in: ncxDir)
+        try writeText("OEBPS/content.opf", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>分卷 EPUB2</dc:title>
+          </metadata>
+          <manifest>
+            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+            <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine toc="ncx">
+            <itemref idref="c1"/>
+            <itemref idref="c2"/>
+            <itemref idref="c3"/>
+          </spine>
+        </package>
+        """, in: ncxDir)
+        try writeText("OEBPS/toc.ncx", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+          <navMap>
+            <navPoint id="v1" playOrder="1">
+              <navLabel><text>第一卷 江南</text></navLabel>
+              <content src="c1.xhtml"/>
+              <navPoint id="c1" playOrder="2">
+                <navLabel><text>第一章 风起</text></navLabel>
+                <content src="c1.xhtml"/>
+              </navPoint>
+              <navPoint id="c2" playOrder="3">
+                <navLabel><text>第二章 听雨</text></navLabel>
+                <content src="c2.xhtml"/>
+              </navPoint>
+            </navPoint>
+            <navPoint id="v2" playOrder="4">
+              <navLabel><text>第二卷 塞北</text></navLabel>
+              <content src="c3.xhtml"/>
+              <navPoint id="c3" playOrder="5">
+                <navLabel><text>第三章 踏雪</text></navLabel>
+                <content src="c3.xhtml"/>
+              </navPoint>
+            </navPoint>
+          </navMap>
+        </ncx>
+        """, in: ncxDir)
+        for name in ["c1.xhtml", "c2.xhtml", "c3.xhtml"] {
+            try writeText("OEBPS/\(name)", "<html><body><p>正文</p></body></html>", in: ncxDir)
+        }
+        let ncxResult = try EPUBPublicationParser.parse(at: ncxDir, fallbackTitle: "回退")
+        #expect(ncxResult.navigation.map(\.title) == ["第一章 风起", "第二章 听雨", "第三章 踏雪"])
+        #expect(ncxResult.navigation.map(\.volumeTitle) == ["第一卷 江南", "第一卷 江南", "第二卷 塞北"])
+    }
+
+    @Test func parseNavigationIsReadOnlyAndDoesNotRewriteObfuscatedFonts() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeStandardContainer(in: dir)
+        try writeText("META-INF/encryption.xml", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <EncryptedData>
+            <EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+            <CipherData><CipherReference URI="OEBPS/font.otf"/></CipherData>
+          </EncryptedData>
+        </encryption>
+        """, in: dir)
+        try writeText("OEBPS/content.opf", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:identifier id="uid">urn:uuid:12345678-1234-1234-1234-1234567890ab</dc:identifier>
+            <dc:title>只读导航测试</dc:title>
+          </metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+        </package>
+        """, in: dir)
+        let originalFontBytes = Data(repeating: 0xAA, count: 64)
+        try originalFontBytes.write(to: dir.appendingPathComponent("OEBPS/font.otf"))
+        try writeText("OEBPS/nav.xhtml", """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc"><ol>
+            <li><span>第一卷</span><ol>
+              <li><a href="c1.xhtml">第一章</a></li>
+              <li><a href="c2.xhtml">第二章</a></li>
+            </ol></li>
+          </ol></nav>
+        </body></html>
+        """, in: dir)
+        try writeText("OEBPS/c1.xhtml", "<html><body><p>A</p></body></html>", in: dir)
+        try writeText("OEBPS/c2.xhtml", "<html><body><p>B</p></body></html>", in: dir)
+
+        let navResult = try EPUBPublicationParser.parseNavigation(at: dir)
+        let afterBytes = try Data(contentsOf: dir.appendingPathComponent("OEBPS/font.otf"))
+        #expect(afterBytes == originalFontBytes)
+        #expect(navResult.navigation.map(\.volumeTitle) == ["第一卷", "第一卷"])
+
+        // Non-standard flat <nav> without direct <ol>/<ul> still falls back to direct <a> links.
+        try writeText("OEBPS/nav.xhtml", """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc">
+            <a href="c1.xhtml">第一章</a>
+            <a href="c2.xhtml">第二章</a>
+          </nav>
+        </body></html>
+        """, in: dir)
+        let flatResult = try EPUBPublicationParser.parseNavigation(at: dir)
+        #expect(flatResult.navigation.map(\.path) == ["OEBPS/c1.xhtml", "OEBPS/c2.xhtml"])
+        #expect(flatResult.navigation.map(\.title) == ["第一章", "第二章"])
+    }
+
+    @Test func flatNavIsEnrichedFromHierarchicalNCXOnlyWhenPathsAndOrderMatch() throws {
+        // 1. Compatible order + #fragment preserved
+        let flatNav = [
+            LocalBook.Chapter(path: "OEBPS/c1.xhtml#toc_1", title: "第一章"),
+            LocalBook.Chapter(path: "OEBPS/c1.xhtml#toc_2", title: "第二章"),
+            LocalBook.Chapter(path: "OEBPS/c2.xhtml", title: "第三章")
+        ]
+        let nestedNCX = [
+            LocalBook.Chapter(path: "OEBPS/c1.xhtml#toc_1", title: "第一章", volumeTitle: "第一卷 起源"),
+            LocalBook.Chapter(path: "OEBPS/c1.xhtml#toc_2", title: "第二章", volumeTitle: "第一卷 起源"),
+            LocalBook.Chapter(path: "OEBPS/c2.xhtml", title: "第三章", volumeTitle: "第二卷 破局")
+        ]
+        let merged = EPUBPublicationParser.enrichFlatNavigation(flatNav, withHierarchical: nestedNCX)
+        #expect(merged.map(\.volumeTitle) == ["第一卷 起源", "第一卷 起源", "第二卷 破局"])
+        #expect(merged.map(\.path) == flatNav.map(\.path))
+
+        // 2. Inverted order must abort enrichment and keep original flat NAV
+        let invertedNCX = [nestedNCX[2], nestedNCX[1], nestedNCX[0]]
+        let unchanged = EPUBPublicationParser.enrichFlatNavigation(flatNav, withHierarchical: invertedNCX)
+        #expect(unchanged == flatNav)
+        #expect(unchanged.allSatisfy { $0.volumeTitle == nil })
+    }
+
+    @Test func flatEPUBVolumeGroupingHandlesPrefaceAndSixVolumesWhileGuardingFalsePositives() {
+        var entries: [LocalBook.Chapter] = (1...57).map {
+            LocalBook.Chapter(path: "pre_\($0).xhtml", title: "第\($0)章")
+        }
+        for vol in 1...6 {
+            entries.append(LocalBook.Chapter(path: "vol_\(vol).xhtml", title: "第\(vol)卷"))
+            entries.append(LocalBook.Chapter(path: "v\(vol)_c1.xhtml", title: "第\(57 + (vol - 1) * 2 + 1)章"))
+            entries.append(LocalBook.Chapter(path: "v\(vol)_c2.xhtml", title: "第\(57 + (vol - 1) * 2 + 2)章"))
+        }
+        let grouped = EPUBPublicationParser.applyFlatVolumeGrouping(to: entries)
+        #expect(grouped.count == entries.count)
+        #expect(grouped.prefix(57).allSatisfy { $0.volumeTitle == nil })
+        #expect(grouped[57].path == "vol_1.xhtml")
+        #expect(grouped[57].volumeTitle == "第1卷")
+        #expect(grouped[58].volumeTitle == "第1卷")
+        #expect(grouped[59].volumeTitle == "第1卷")
+        #expect(grouped[60].volumeTitle == "第2卷")
+        #expect(Set(grouped.compactMap(\.volumeTitle)).count == 6)
+
+        // Tankobon list without chapter children must stay ungrouped
+        let tankobon = [
+            LocalBook.Chapter(path: "v1.xhtml", title: "第一卷"),
+            LocalBook.Chapter(path: "v2.xhtml", title: "第二卷"),
+            LocalBook.Chapter(path: "v3.xhtml", title: "第三卷")
+        ]
+        #expect(EPUBPublicationParser.applyFlatVolumeGrouping(to: tankobon).allSatisfy { $0.volumeTitle == nil })
+
+        // Modified noun phrases like "第一卷的秘密" must not trigger flat volume grouping
+        let nounPhrases = [
+            LocalBook.Chapter(path: "c1.xhtml", title: "第一卷的秘密"),
+            LocalBook.Chapter(path: "c2.xhtml", title: "普通章节二"),
+            LocalBook.Chapter(path: "c3.xhtml", title: "普通章节三")
+        ]
+        #expect(EPUBPublicationParser.applyFlatVolumeGrouping(to: nounPhrases).allSatisfy { $0.volumeTitle == nil })
+        #expect(!CatalogVolumeTitleParser.isFlatEPUBVolumePageTitle("第一卷的秘密"))
+    }
+
+    @Test func epubCatalogValidationPreservesReadableTargetsAndBridgesOnlyWithinVolume() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeText("c1.xhtml", "<p id=\"a\">1a</p><p id=\"b\">1b</p>", in: dir)
+        try writeText("c2.xhtml", "<p>2</p>", in: dir)
+        try writeText("bonus.xhtml", "<p>bonus</p>", in: dir)
+
+        let existing = LocalBook(
+            id: String(repeating: "e", count: 64),
+            title: "T",
+            author: "",
+            format: .epub,
+            chapters: [
+                .init(path: "c1.xhtml", title: "C1"),
+                .init(path: "extra.xhtml", title: "Extra"),
+                .init(path: "c2.xhtml", title: "C2")
+            ],
+            navigation: [
+                .init(path: "c1.xhtml", title: "C1", volumeTitle: "第一卷"),
+                .init(path: "c2.xhtml", title: "C2", volumeTitle: "第一卷")
+            ],
+            coverPath: nil,
+            importedAt: Date()
+        )
+        #expect(existing.catalogEntries.map(\.volumeTitle) == ["第一卷", "第一卷", "第一卷"])
+
+        // Spine fallback preserves c2.xhtml even when omitted from navigation, so validation succeeds.
+        try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+            existing: existing,
+            candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
+            contentsURL: dir
+        )
+
+        // Dropping a non-spine readable document must throw.
+        var existingWithBonus = existing
+        existingWithBonus.navigation.append(.init(path: "bonus.xhtml", title: "Bonus", volumeTitle: "第一卷"))
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existingWithBonus,
+                candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
+                contentsURL: dir
+            )
+        }
+
+        // Dropping one of two distinct readable #fragment anchors in the same document must throw.
+        var existingWithAnchors = existing
+        existingWithAnchors.navigation = [
+            .init(path: "c1.xhtml#a", title: "A", volumeTitle: "第一卷"),
+            .init(path: "c1.xhtml#b", title: "B", volumeTitle: "第一卷")
+        ]
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existingWithAnchors,
+                candidateNavigation: [.init(path: "c1.xhtml#a", title: "A")],
+                contentsURL: dir
+            )
+        }
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existingWithAnchors,
+                candidateNavigation: [.init(path: "c1.xhtml", title: "C1")],
+                contentsURL: dir
+            )
+        }
+        // Preserving both anchors (even with updated volume metadata) succeeds.
+        try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+            existing: existingWithAnchors,
+            candidateNavigation: [
+                .init(path: "c1.xhtml#a", title: "A", volumeTitle: "卷一"),
+                .init(path: "c1.xhtml#b", title: "B", volumeTitle: "卷一")
+            ],
+            contentsURL: dir
+        )
+
+        // Empty candidate when old navigation was non-empty must throw.
+        #expect(throws: (any Error).self) {
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: existing,
+                candidateNavigation: [],
+                contentsURL: dir
+            )
+        }
+
+        // Unlisted page between different volumes stays unbridged (no cross-boundary leak).
+        var split = existing
+        split.navigation = [
+            .init(path: "c1.xhtml", title: "C1", volumeTitle: "第一卷"),
+            .init(path: "c2.xhtml", title: "C2", volumeTitle: "第二卷")
+        ]
+        #expect(split.catalogEntries.map(\.volumeTitle) == ["第一卷", nil, "第二卷"])
+    }
 }

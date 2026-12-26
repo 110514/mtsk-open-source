@@ -174,6 +174,21 @@ final class ChapterListViewModel: ObservableObject {
         }
     }
 
+    /// 本地书目录刷新（如 EPUB 导航补齐分卷）后就地更新当前快照，让已打开的目录页即时生效。
+    func applyLocalCatalogUpdate(
+        detail: BookDetailModel,
+        chapters: [ChapterItem],
+        progress: ReadingProgressEntry?
+    ) {
+        self.detail = detail
+        self.catalogSnapshot = ChapterCatalogSnapshot(chapters: chapters)
+        self.didAttemptInitialLoad = true
+        self.progress = progress
+        if let progress {
+            isPersistedBookshelfEntry = progress.isInBookshelf
+        }
+    }
+
     func hydrateBookExtraIfNeeded() async {
         guard let bookExtraRepository else { return }
         let expectedBookID = bookID
