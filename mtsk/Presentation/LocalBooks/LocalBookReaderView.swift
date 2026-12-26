@@ -488,6 +488,13 @@ struct LocalBookReaderView: View {
                     value: localCatalogJumpPhase != nil && panel == nil
                 )
                 .zIndex(15)
+                if !usesOriginalEPUB,
+                   let adjacentStatus = paging.adjacentLoadStatus,
+                   localCatalogJumpPhase == nil,
+                   panel == nil {
+                    localAdjacentLoadOverlay(adjacentStatus, floatingVisible: floatingVisible, bottomBarHeight: bottomBarHeight)
+                        .zIndex(12)
+                }
                 if let renderedPanel {
                     if renderedPanel == .contents {
                         ReaderCatalogSwipeDismissContainer(
@@ -576,6 +583,9 @@ struct LocalBookReaderView: View {
         .onChangeCompat(of: webError) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: paging.error) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: isCurrentNativeContentReady) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: effectiveFanjianMode) { _ in paging.cancelAdjacentLoad() }
+        .onChangeCompat(of: pdfDisplayModeRaw) { _ in paging.cancelAdjacentLoad() }
+        .onChangeCompat(of: preferences.turnPageType) { _ in paging.cancelAdjacentLoad() }
         .onChangeCompat(of: usesOriginalEPUB) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: isClosingEPUB) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: typographyEditorSession != nil) { _ in syncLocalReadingSession() }
@@ -934,6 +944,7 @@ struct LocalBookReaderView: View {
             LocalReaderPresentationState.shared.end()
             readingSession.end()
             autoReadSession.end()
+            paging.cancelAdjacentLoad()
             cancelLocalCatalogJump()
             catalogSession.invalidate()
             isCatalogInteractiveDismissing = false
@@ -1252,11 +1263,20 @@ struct LocalBookReaderView: View {
                 guard !Task.isCancelled, bookID == annotationBookID else { return }
                 autoReadSession.pause()
                 jumpToLastPage = false
-                let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
-                let opened = await paging.prepareChapter(descriptor.index, transform: transform, pdfDisplayMode: pdfDisplayMode)
+                let transform = localTextTransform
+                let result = await paging.prepareChapter(
+                    descriptor.index,
+                    count: chapterCount,
+                    transform: transform,
+                    pdfDisplayMode: pdfDisplayMode
+                )
                 guard !Task.isCancelled, bookID == annotationBookID else { return }
+                guard case .ready = result else {
+                    showReaderToast("暂时无法打开听书进度所在章节")
+                    return
+                }
                 goToChapter(descriptor.index, offset: saved.textOffset)
-                guard opened, chapter == descriptor.index, let content = paging.chapters[descriptor.index] else {
+                guard chapter == descriptor.index, let content = paging.chapters[descriptor.index] else {
                     showReaderToast("暂时无法打开听书进度所在章节")
                     return
                 }
@@ -1528,6 +1548,7 @@ struct LocalBookReaderView: View {
     private func open(_ target: Panel, returningToParent: Bool = false) {
         autoReadSession.pause()
         updateSwipeGestureHint(nil)
+        if target == .contents { paging.cancelAdjacentLoad() }
         if localCatalogJumpPhase != nil { cancelLocalCatalogJump(restoreRollback: true) }
         if target == .contents {
             // 与在线一致：每次打开目录都从头开始，不保留上次的搜索词和分段，并一次性解析锁定退出方向。
@@ -1670,14 +1691,25 @@ struct LocalBookReaderView: View {
         }
     }
 
+    private var localTextTransform: ReadAloudTextTransform {
+        ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
+    }
+
     private var displayedLocalChapter: (index: Int, content: LocalBookPublicationChapter, isHoldingFallback: Bool)? {
-        if let current = paging.chapters[chapter], current.pdfDisplayMode == pdfDisplayMode {
+        let expectedTransform = localTextTransform
+        let expectedMode = pdfDisplayMode
+        if paging.loadedTransform == expectedTransform,
+           paging.loadedPDFDisplayMode == expectedMode,
+           let current = paging.chapters[chapter],
+           current.pdfDisplayMode == expectedMode {
             return (index: chapter, content: current, isHoldingFallback: false)
         }
         if activeLocalCatalogJump != nil,
+           paging.loadedTransform == expectedTransform,
+           paging.loadedPDFDisplayMode == expectedMode,
            let fallbackIndex = lastVisibleLocalChapterIndex ?? activeLocalCatalogJump?.rollbackPosition?.chapter,
            let fallback = paging.chapters[fallbackIndex],
-           fallback.pdfDisplayMode == pdfDisplayMode {
+           fallback.pdfDisplayMode == expectedMode {
             return (index: fallbackIndex, content: fallback, isHoldingFallback: true)
         }
         return nil
@@ -3329,8 +3361,14 @@ struct LocalBookReaderView: View {
     }
 
     private func openAutoReadChapter(_ index: Int) async -> Bool {
-        let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
-        guard (0..<chapterCount).contains(index), await paging.prepareChapter(index, transform: transform, pdfDisplayMode: pdfDisplayMode),
+        let transform = localTextTransform
+        guard (0..<chapterCount).contains(index),
+              case .ready = await paging.prepareChapter(
+                index,
+                count: chapterCount,
+                transform: transform,
+                pdfDisplayMode: pdfDisplayMode
+              ),
               !Task.isCancelled else { return false }
         goToChapter(index, fromAutoRead: true)
         return true
@@ -3347,6 +3385,7 @@ struct LocalBookReaderView: View {
     ) {
         guard (0..<chapterCount).contains(index) else { return }
         slideLoad.pending = nil
+        paging.cancelAdjacentLoad()
         if !fromAutoRead { autoReadSession.pause() }
         if !deferProgressSave && activeLocalCatalogJump == nil && book.format != .epub { save() }
         if deferProgressSave {
@@ -3398,6 +3437,76 @@ struct LocalBookReaderView: View {
             goToChapter(max(0, chapterCount - 1))
         }
     }
+    @ViewBuilder
+    private func localAdjacentLoadOverlay(
+        _ status: LocalAdjacentLoadStatus,
+        floatingVisible: Bool,
+        bottomBarHeight: CGFloat
+    ) -> some View {
+        VStack {
+            Spacer()
+            switch status {
+            case let .loading(direction, _):
+                HStack(spacing: AppSpacing.small) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text(direction == .previous ? "正在加载上一章…" : "正在加载下一章…")
+                        .appChromeFont(size: 13, weight: .medium)
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, AppSpacing.compact)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.68), in: Capsule())
+                .padding(.bottom, floatingVisible ? bottomBarHeight + 18 : 36)
+            case let .failed(direction, targetIndex, message):
+                ReaderMessageCard(
+                    iconName: "exclamationmark.triangle.fill",
+                    title: direction == .previous ? "上一章加载失败" : "下一章加载失败",
+                    message: message,
+                    suggestion: "可继续阅读当前章，或稍后重试。",
+                    actions: [
+                        ReaderActionDescriptor(
+                            title: "重试",
+                            systemImage: "arrow.clockwise",
+                            prominence: .primary,
+                            accessibilityIdentifier: "local.reader.adjacent.retry"
+                        ) {
+                            requestLocalAdjacentEdge(direction: direction, targetIndex: targetIndex)
+                        },
+                        ReaderActionDescriptor(
+                            title: "关闭",
+                            role: .cancel,
+                            prominence: .secondary,
+                            accessibilityIdentifier: "local.reader.adjacent.dismiss"
+                        ) {
+                            paging.dismissAdjacentLoadError()
+                        }
+                    ],
+                    compact: true
+                )
+                .padding(.horizontal, AppSpacing.standard)
+                .padding(.bottom, floatingVisible ? bottomBarHeight + 18 : 36)
+            }
+        }
+        .transition(.appMoveFade(edge: .bottom))
+    }
+
+    private func requestLocalAdjacentEdge(direction: LocalAdjacentDirection, targetIndex: Int) {
+        let transform = localTextTransform
+        let mode = pdfDisplayMode
+        let count = chapterCount
+        Task { @MainActor in
+            _ = await paging.prepareAdjacentEdge(
+                direction: direction,
+                targetIndex: targetIndex,
+                count: count,
+                transform: transform,
+                pdfDisplayMode: mode
+            )
+        }
+    }
+
     private func turnAtEdge(_ step: Int) {
         let request = slideLoad.pending
         let baseChapter = (preferences.turnPageType == 3 && request == nil)
@@ -3406,11 +3515,8 @@ struct LocalBookReaderView: View {
         let target = baseChapter + step
         guard (0..<chapterCount).contains(target) else { slideLoad.pending = nil; return }
         if preferences.turnPageType == 3, request == nil {
-            let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
-            let mode = pdfDisplayMode
-            Task {
-                _ = await paging.prepareChapter(target, transform: transform, pdfDisplayMode: mode)
-            }
+            let direction: LocalAdjacentDirection = step < 0 ? .previous : .next
+            requestLocalAdjacentEdge(direction: direction, targetIndex: target)
             return
         }
         request?.target = target

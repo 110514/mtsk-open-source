@@ -6,7 +6,7 @@ import ImageIO
 import UIKit
 
 /// A chapter has one UTF-16 coordinate system for pagination, anchors and speech.
-struct LocalBookPublicationChapter: Sendable {
+struct LocalBookPublicationChapter: Equatable, Sendable {
     struct FootnoteData: Identifiable, Equatable, Sendable {
         let id: String
         let title: String
@@ -81,8 +81,20 @@ struct LocalBookPublicationChapter: Sendable {
     }
 }
 
+protocol LocalBookChapterReading: Sendable {
+    func chapter(
+        at index: Int,
+        transform: ReadAloudTextTransform,
+        pdfDisplayMode: LocalPDFDisplayMode
+    ) async throws -> LocalBookPublicationChapter
+
+    func resolveFootnote(
+        _ note: LocalBookPublicationChapter.FootnoteData
+    ) async throws -> LocalBookPublicationChapter.FootnoteData?
+}
+
 /// Parsing, local image decoding and PDF rendering never run on the UI actor.
-actor LocalBookPublicationReader {
+actor LocalBookPublicationReader: LocalBookChapterReading {
     private struct CacheKey: Hashable {
         let index: Int
         let pdfDisplayMode: LocalPDFDisplayMode
