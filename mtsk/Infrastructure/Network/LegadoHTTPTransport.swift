@@ -400,6 +400,7 @@ final class LegadoHTTPTransport: @unchecked Sendable {
     private let inFlight = LegadoHostInFlightCounter()
     private let lock = NSLock()
     private var sessions: [SessionKey: URLSession] = [:]
+    private var pathObserverID: UUID?
     private let diagnosticObserverLock = NSLock()
     private var _diagnosticObserver: (any LegadoHTTPTransportDiagnosticObserver)?
 
@@ -446,14 +447,32 @@ final class LegadoHTTPTransport: @unchecked Sendable {
             queue.underlyingQueue = DispatchQueue(label: "mtsk.legado.http.transport.callbacks", qos: .userInitiated)
             self.callbackQueue = queue
         }
+        self.pathObserverID = NetworkPathGenerationMonitor.shared.addObserver { [weak self] _, _ in
+            self?.invalidateAllSessionsForNetworkChange()
+        }
     }
 
     deinit {
+        if let pathObserverID {
+            NetworkPathGenerationMonitor.shared.removeObserver(pathObserverID)
+        }
         lock.lock()
         let sessions = self.sessions.values
         self.sessions.removeAll()
         lock.unlock()
         sessions.forEach { $0.finishTasksAndInvalidate() }
+    }
+
+    func invalidateAllSessionsForNetworkChange() {
+        tlsActivity.clearAll()
+        lock.lock()
+        let retired = Array(sessions.values)
+        sessions.removeAll()
+        lock.unlock()
+        guard !retired.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.retiredSessionGrace) {
+            retired.forEach { $0.finishTasksAndInvalidate() }
+        }
     }
 
     func load(_ request: LegadoHTTPRequest) async throws -> LegadoHTTPResponse {
@@ -602,6 +621,82 @@ final class LegadoHTTPTransport: @unchecked Sendable {
     ) async throws -> LegadoHTTPResponse {
         let session = session(for: request.policy)
         let preparedRequest = makeURLRequest(from: request)
+        let host = preparedRequest.url?.host
+        let stallHost: String? = (session.delegate is LegadoHTTPRedirectDelegate
+            && preparedRequest.url?.scheme?.lowercased() == "https"
+            && request.policy.timeout >= LegadoStalledConnectionPolicy.stallInterval * 2) ? host : nil
+
+        let startedAt = Date()
+        let stallState = stallHost == nil ? nil : AsyncStallReplayState()
+        let watchdogTask: Task<Void, Never>? = stallHost.flatMap { host in
+            guard let stallState else { return nil }
+            return Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(LegadoStalledConnectionPolicy.stallInterval * 1_000_000_000))
+                guard let self, !Task.isCancelled,
+                      let currentTask = stallState.activeTask,
+                      currentTask.response == nil,
+                      currentTask.countOfBytesReceived == 0,
+                      LegadoStalledConnectionPolicy.shouldRetry(
+                          url: preparedRequest.url, startedAt: startedAt, now: Date(),
+                          lastHandshake: self.tlsActivity.lastHandshake(host: host),
+                          lastResponse: self.tlsActivity.lastResponse(host: host),
+                          timeout: request.policy.timeout
+                      ) else { return }
+                let fresh = self.replaceSession(session, for: request.policy)
+                self.tlsActivity.clear(host: host)
+                if LegadoStalledConnectionPolicy.isReplaySafe(method: preparedRequest.httpMethod),
+                   let taskToCancel = stallState.beginReplay(on: fresh) {
+                    self.slowRequestLog?("[net.retry] async host=\(host) no response for \(Int(LegadoStalledConnectionPolicy.stallInterval))s; replaced the session and retrying on a fresh connection")
+                    taskToCancel.cancel()
+                } else {
+                    self.slowRequestLog?("[net.retry] async host=\(host) no response for \(Int(LegadoStalledConnectionPolicy.stallInterval))s; replaced the session, \(preparedRequest.httpMethod ?? "?") not replayed")
+                }
+            }
+        }
+        defer { watchdogTask?.cancel() }
+
+        do {
+            let response = try await performDataTaskOnce(
+                on: session,
+                preparedRequest: preparedRequest,
+                request: request,
+                observation: observation,
+                onTaskCreated: { stallState?.install($0) }
+            )
+            stallState?.finish()
+            return response
+        } catch {
+            watchdogTask?.cancel()
+            if !Task.isCancelled, let freshSession = stallState?.consumeReplaySession() {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                let remainingTimeout = max(12, request.policy.timeout - elapsed)
+                var replayRequest = preparedRequest
+                replayRequest.timeoutInterval = remainingTimeout
+                do {
+                    return try await performDataTaskOnce(
+                        on: freshSession,
+                        preparedRequest: replayRequest,
+                        request: request,
+                        observation: observation
+                    )
+                } catch {
+                    invalidateSessionIfConnectionFailure(freshSession, policy: request.policy, host: host, error: error)
+                    throw error
+                }
+            }
+            stallState?.finish()
+            invalidateSessionIfConnectionFailure(session, policy: request.policy, host: host, error: error)
+            throw error
+        }
+    }
+
+    private func performDataTaskOnce(
+        on session: URLSession,
+        preparedRequest: URLRequest,
+        request: LegadoHTTPRequest,
+        observation: DiagnosticRequestObservation?,
+        onTaskCreated: ((URLSessionDataTask) -> Void)? = nil
+    ) async throws -> LegadoHTTPResponse {
         let cancellation = HTTPTaskCancellation()
         let credentials = session.configuration.urlCredentialStorage
         let privacyDelegate = request.verifiesAnonymousHTTP && Self.hasNoSessionCredentials(credentials)
@@ -638,6 +733,7 @@ final class LegadoHTTPTransport: @unchecked Sendable {
                 }
                 registerNetworkMetrics(for: task, observation: observation, in: session)
                 cancellation.install(task)
+                onTaskCreated?(task)
                 privacyDelegate?.beginPrivacyCheck(for: task, prepared: preparedRequest)
                 task.resume()
             }
@@ -697,10 +793,11 @@ final class LegadoHTTPTransport: @unchecked Sendable {
             task.resume()
             return (task, box)
         }
-        var (task, box) = start(on: session)
+        var activeSession = session
+        var (task, box) = start(on: activeSession)
         let startedAt = Date()
         // 只有带我们 delegate 的会话才看得到握手和响应记录；看不到就不判定，免得把慢服务器当成死连接。
-        var canDetectStall = session.delegate is LegadoHTTPRedirectDelegate
+        var canDetectStall = activeSession.delegate is LegadoHTTPRedirectDelegate
 
         // 分片等待：脚本在规则引擎里同步执行时，调用它的 Swift 任务被取消（用户切换书源/分类）后，
         // 不能傻等满超时（默认 60 秒）——被取消却仍在阻塞的脚本会占着协作线程池的线程，
@@ -745,6 +842,8 @@ final class LegadoHTTPTransport: @unchecked Sendable {
                 // 在调用线程上记，不依赖回调队列：已收到响应却超时，说明回调没送达（回调队列被堵）。
                 slowRequestLog?("[net.timeout] host=\(preparedRequest.url?.host ?? "?") state=\(task.state.rawValue) response=\(task.response != nil) received=\(task.countOfBytesReceived) sent=\(task.countOfBytesSent) callbackQueue=\(callbackQueue.operationCount) inFlightHost=\(inFlight.count(inFlightHost)) inFlightAll=\(inFlight.total)")
                 task.cancel()
+                _ = replaceSession(activeSession, for: request.policy)
+                if let host = preparedRequest.url?.host { tlsActivity.clear(host: host) }
                 throw ReaderError.jsTimeout("HTTP transport timed out")
             }
             // 已收到响应头或任何字节：连接是活的（可能只是正文下得慢），不再判定。
@@ -761,9 +860,11 @@ final class LegadoHTTPTransport: @unchecked Sendable {
                 // 连接没有任何回应：换掉整个会话（连同那条死连接），后续请求不再排到它上面。
                 // 只重放幂等请求：时间戳证明不了服务器没处理过，POST 重放可能重复执行（如按次计数的正文）。
                 canDetectStall = false
-                let fresh = replaceSession(session, for: request.policy)
+                let fresh = replaceSession(activeSession, for: request.policy)
+                tlsActivity.clear(host: host)
                 if LegadoStalledConnectionPolicy.isReplaySafe(method: preparedRequest.httpMethod) {
                     task.cancel()
+                    activeSession = fresh
                     (task, box) = start(on: fresh)
                     slowRequestLog?("[net.retry] host=\(host) no response for \(Int(LegadoStalledConnectionPolicy.stallInterval))s; replaced the session and retrying on a fresh connection")
                 } else {
@@ -771,7 +872,13 @@ final class LegadoHTTPTransport: @unchecked Sendable {
                 }
             }
         }
-        let response = try box.result.get()
+        let response: LegadoHTTPResponse
+        do {
+            response = try box.result.get()
+        } catch {
+            invalidateSessionIfConnectionFailure(activeSession, policy: request.policy, host: preparedRequest.url?.host, error: error, checkTaskCancellation: false)
+            throw error
+        }
         if let reuseKey { reuse?.store(response, for: reuseKey) }
         return response
     }
@@ -1059,9 +1166,26 @@ final class LegadoHTTPTransport: @unchecked Sendable {
             NSURLErrorCannotFindHost,
             NSURLErrorCannotConnectToHost,
             NSURLErrorNetworkConnectionLost,
-            NSURLErrorDNSLookupFailed,
-            NSURLErrorNotConnectedToInternet
+            NSURLErrorDNSLookupFailed
         ].contains(nsError.code)
+    }
+
+    /// 传输层连接故障（含断网、丢连接、超时、TLS 失败）：淘汰缓存会话并清除主机活跃时间戳，
+    /// 避免网络恢复后重试继续排到旧连接池的死 HTTP/2 连接上。
+    private func invalidateSessionIfConnectionFailure(
+        _ session: URLSession,
+        policy: LegadoHTTPPolicy,
+        host: String?,
+        error: Error,
+        checkTaskCancellation: Bool = true
+    ) {
+        if checkTaskCancellation, Task.isCancelled { return }
+        let nsError = error as NSError
+        let isFailure = isRecoverable(error)
+            || (nsError.domain == NSURLErrorDomain && [NSURLErrorNotConnectedToInternet, NSURLErrorSecureConnectionFailed].contains(nsError.code))
+        guard isFailure else { return }
+        _ = replaceSession(session, for: policy)
+        if let host { tlsActivity.clear(host: host) }
     }
 
     private func shouldRetry(response: LegadoHTTPResponse, policy: LegadoHTTPPolicy) -> Bool {
@@ -1108,6 +1232,40 @@ private final class HTTPTaskCancellation: @unchecked Sendable {
         let task = task
         lock.unlock()
         task?.cancel()
+    }
+}
+
+/// Coordinates async 15s stall detection with `loadOnce` without double-resuming a continuation.
+private final class AsyncStallReplayState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var replaySession: URLSession?
+    private var finished = false
+
+    var activeTask: URLSessionDataTask? { lock.withLock { finished ? nil : task } }
+
+    func install(_ task: URLSessionDataTask) {
+        lock.withLock { if !finished { self.task = task } }
+    }
+
+    func beginReplay(on session: URLSession) -> URLSessionDataTask? {
+        lock.withLock {
+            guard !finished, replaySession == nil, let current = task else { return nil }
+            replaySession = session
+            return current
+        }
+    }
+
+    func consumeReplaySession() -> URLSession? {
+        lock.withLock {
+            let pending = replaySession
+            replaySession = nil; finished = true; task = nil
+            return pending
+        }
+    }
+
+    func finish() {
+        lock.withLock { finished = true; task = nil; replaySession = nil }
     }
 }
 
@@ -1633,6 +1791,23 @@ final class LegadoTLSActivityTracker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return responses[host.lowercased()]
+    }
+
+    /// 断网或传输层连接故障后清掉该主机的历史活跃时间戳，避免重连后踩中死连接被 60s 窗口误判为“连接尚活”。
+    func clear(host: String) {
+        let key = host.lowercased()
+        lock.lock()
+        handshakes.removeValue(forKey: key)
+        responses.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    /// 网络路径切换或断线恢复时清空全部主机活跃记录，防止旧网络响应压制新连接的停滞检测。
+    func clearAll() {
+        lock.lock()
+        handshakes.removeAll()
+        responses.removeAll()
+        lock.unlock()
     }
 }
 
