@@ -22,6 +22,8 @@ struct ReadingDataHealthTests {
         let rootURLs = [
             "https://example.com/book/123",
             "https://example.com/novel/456.html",
+            "https://example.com/read/book/123",
+            "https://example.com/read/book/123/catalog",
             "https://example.com/123",
             "https://example.com/book/123/catalog",
             "https://www.example.com/123_456/index.html"
