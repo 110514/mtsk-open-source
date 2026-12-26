@@ -118,7 +118,9 @@ final class LocalBookReaderController: ObservableObject {
         if book.format != .pdf, !opensOriginal, !comicBookIDs.contains(book.id), !book.chapters.isEmpty {
             let store = LocalBookPagingStore(book: book)
             let initialChapter = min(max(0, readerInitialChapter ?? book.chapterIndex), max(0, book.chapters.count - 1))
-            let transform = ReadAloudTextTransform(rawValue: UserDefaults.standard.integer(forKey: "fanjianZi")) ?? .original
+            let effectiveFanjianMode = book.fanjianMode.flatMap { (0...2).contains($0) ? $0 : nil }
+                ?? UserDefaults.standard.integer(forKey: "fanjianZi")
+            let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
             Task { await store.load(index: initialChapter, count: book.chapters.count, transform: transform) }
             preloadedPaging = (book.id, store)
         } else {
