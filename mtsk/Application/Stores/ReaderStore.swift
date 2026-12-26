@@ -1291,8 +1291,16 @@ final class ReaderStore: ObservableObject {
 
     /// See `goToPreviousChapter(from:)`.
     @discardableResult
-    func goToNextChapter(from baseIndex: Int, retry: Bool = false) async -> Bool {
-        guard let targetIndex = readableChapterIndex(after: baseIndex) else { return false }
+    func goToNextChapter(from baseIndex: Int, retry: Bool = false, autoReadTargetID: String? = nil) async -> Bool {
+        let targetIndex: Int
+        if let autoReadTargetID {
+            guard let offset = catalogSnapshot.firstOffsetByID[autoReadTargetID],
+                  isReadableChapterCandidate(chapters[offset]) else { return false }
+            targetIndex = offset
+        } else {
+            guard let offset = readableChapterIndex(after: baseIndex) else { return false }
+            targetIndex = offset
+        }
         return await transitionToChapter(
             chapters[targetIndex],
             offset: 0,

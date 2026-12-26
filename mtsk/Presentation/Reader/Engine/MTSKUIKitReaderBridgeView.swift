@@ -674,7 +674,11 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                 }
                 self.parent.onPageSelectionChange(selection)
                 if host.currentChapterIndex == chapterIndex {
-                    host.autoReadNavigation?.session.didPresentChapter(chapterIndex, in: host)
+                    host.autoReadNavigation?.session.didPresentChapter(
+                        chapterIndex,
+                        chapterID: resolvedChapterID,
+                        in: host
+                    )
                 }
             }
         }
