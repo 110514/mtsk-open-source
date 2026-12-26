@@ -58,7 +58,8 @@ private func makeStubChapter(
 final class LocalBookPagingStoreTests: XCTestCase {
     func testAdjacentEdgeFailureIsNonBlockingAndRetryRecoversToReady() async {
         actor Gate {
-            var remainingFailures = 1
+            // 第 1 次为 load 预取失败，第 2 次为首次明确触边失败，第 3 次重试成功。
+            var remainingFailures = 2
 
             func shouldFail(index: Int) -> Bool {
                 guard index == 1, remainingFailures > 0 else { return false }
@@ -167,18 +168,34 @@ final class LocalBookPagingStoreTests: XCTestCase {
         XCTAssertNil(store.error)
 
         let started = expectation(description: "adjacent read started")
+        actor EdgeSignalGate {
+            private var armed = false
+            private var fulfilled = false
+            func arm() { armed = true }
+            func consumeIfArmed() -> Bool {
+                guard armed, !fulfilled else { return false }
+                fulfilled = true
+                return true
+            }
+        }
+        let signalGate = EdgeSignalGate()
         let slowReader = StubLocalChapterReader { index, _, mode in
             if index == 0 {
                 return makeStubChapter(index: 0, pdfDisplayMode: mode)
             }
             if index == 1 {
-                started.fulfill()
-                try await Task.sleep(nanoseconds: 5_000_000_000)
+                if await signalGate.consumeIfArmed() {
+                    started.fulfill()
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+                throw StubLocalChapterError.readFailed("prefetch failed before explicit edge")
             }
             throw StubLocalChapterError.readFailed("should be cancelled")
         }
         let slowStore = LocalBookPagingStore(reader: slowReader)
         await slowStore.load(index: 0, count: 2, transform: .original, pdfDisplayMode: .original)
+        XCTAssertNil(slowStore.chapters[1])
+        await signalGate.arm()
 
         let task = Task {
             await slowStore.prepareAdjacentEdge(
@@ -195,6 +212,56 @@ final class LocalBookPagingStoreTests: XCTestCase {
         XCTAssertEqual(outcome, .cancelled)
         XCTAssertNil(slowStore.adjacentLoadStatus)
         XCTAssertNil(slowStore.error)
+    }
+
+    func testStaleLoadLateNeighborFailureDoesNotOverwriteNewConfiguration() async {
+        let oldCh0Parked = expectation(description: "old ch0 suspended")
+        actor ContinuationBox {
+            private var continuation: CheckedContinuation<LocalBookPublicationChapter, Error>?
+            func store(_ cont: CheckedContinuation<LocalBookPublicationChapter, Error>) {
+                continuation = cont
+            }
+            func resume(throwing error: Error) {
+                continuation?.resume(throwing: error)
+                continuation = nil
+            }
+        }
+        let box = ContinuationBox()
+        let reader = StubLocalChapterReader { index, transform, mode in
+            if transform == .original {
+                if index == 0 {
+                    return try await withCheckedThrowingContinuation { cont in
+                        Task {
+                            await box.store(cont)
+                            oldCh0Parked.fulfill()
+                        }
+                    }
+                }
+                return makeStubChapter(index: index, text: "原文-\(index)", pdfDisplayMode: mode)
+            }
+            return makeStubChapter(index: index, text: "繁体-\(index)", pdfDisplayMode: mode)
+        }
+        let store = LocalBookPagingStore(reader: reader)
+
+        let oldLoad = Task {
+            await store.load(index: 1, count: 3, transform: .original, pdfDisplayMode: .original)
+        }
+        await fulfillment(of: [oldCh0Parked], timeout: 1.0)
+
+        await store.load(index: 1, count: 3, transform: .traditional, pdfDisplayMode: .original)
+        XCTAssertEqual(store.loadedTransform, .traditional)
+        XCTAssertEqual(store.chapters[1]?.text, "繁体-1")
+        XCTAssertEqual(store.chapters[2]?.text, "繁体-2")
+        XCTAssertEqual(store.chapters[0]?.text, "繁体-0")
+
+        await box.resume(throwing: StubLocalChapterError.readFailed("stale neighbor failure"))
+        await oldLoad.value
+
+        XCTAssertEqual(store.loadedTransform, .traditional)
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.chapters[0]?.text, "繁体-0")
+        XCTAssertEqual(store.chapters[1]?.text, "繁体-1")
+        XCTAssertEqual(store.chapters[2]?.text, "繁体-2")
     }
 
     func testCurrentChapterLoadFailureStillWritesBlockingError() async {

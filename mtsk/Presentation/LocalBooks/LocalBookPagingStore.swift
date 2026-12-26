@@ -215,27 +215,47 @@ final class LocalBookPagingStore: ObservableObject {
             if chapters[index] == nil {
                 let current = try await worker.chapter(at: index, transform: transform, pdfDisplayMode: pdfDisplayMode)
                 try Task.checkCancellation()
-                guard ticket == request else { return }
+                guard ticket == request,
+                      loadedTransform == transform,
+                      loadedPDFDisplayMode == pdfDisplayMode else { return }
                 chapters[index] = current
             }
-            var updated = chapters
-            var didChangeNeighbors = false
+            var prefetchedNeighbors: [Int: LocalBookPublicationChapter] = [:]
             for adjacent in [index + 1, index - 1] where (0..<count).contains(adjacent) {
-                if updated[adjacent] == nil,
-                   let value = try? await worker.chapter(at: adjacent, transform: transform, pdfDisplayMode: pdfDisplayMode) {
+                guard chapters[adjacent] == nil else { continue }
+                do {
+                    let value = try await worker.chapter(at: adjacent, transform: transform, pdfDisplayMode: pdfDisplayMode)
                     try Task.checkCancellation()
-                    guard ticket == request else { return }
-                    updated[adjacent] = value
-                    didChangeNeighbors = true
+                    guard ticket == request,
+                          loadedTransform == transform,
+                          loadedPDFDisplayMode == pdfDisplayMode else { return }
+                    prefetchedNeighbors[adjacent] = value
+                } catch is CancellationError {
+                    return
+                } catch {
+                    try Task.checkCancellation()
+                    guard ticket == request,
+                          loadedTransform == transform,
+                          loadedPDFDisplayMode == pdfDisplayMode else { return }
                 }
             }
-            let trimmed = updated.filter { abs($0.key - index) <= 1 }
-            if didChangeNeighbors || trimmed.count != chapters.count {
+            try Task.checkCancellation()
+            guard ticket == request,
+                  loadedTransform == transform,
+                  loadedPDFDisplayMode == pdfDisplayMode else { return }
+            var merged = chapters
+            for (chapterIndex, content) in prefetchedNeighbors where merged[chapterIndex] == nil {
+                merged[chapterIndex] = content
+            }
+            let trimmed = merged.filter { abs($0.key - index) <= 1 }
+            if trimmed != chapters {
                 chapters = trimmed
             }
         } catch is CancellationError {
         } catch {
-            guard ticket == request else { return }
+            guard ticket == request,
+                  loadedTransform == transform,
+                  loadedPDFDisplayMode == pdfDisplayMode else { return }
             self.error = error.localizedDescription
         }
     }
