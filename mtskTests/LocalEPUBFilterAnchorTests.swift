@@ -30,7 +30,7 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let part1Body = adjacent ? "" : (1...24).map { idx in
+        let part1Body = (1...24).map { idx in
             "<p>第一部分正文第 \(idx) 段：山雨欲来风满楼，长街青石映着檐角孤灯，这一节本身占满前两页正文，确保即便把广告全部清除，下一节标题依然位于后续页而非第 0 页。</p>"
         }.joined(separator: "\n")
         let beforePart2Ads = (1...80).map { idx in
