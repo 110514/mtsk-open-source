@@ -31,7 +31,7 @@ struct PremiumEntrySection: View {
         } footer: {
             Text(store.isSelfSignedBuild
                  ? String(localized: "此自签版本已开放全部功能，无需购买。")
-                 : String(localized: "解锁多人朗读、自定义第三方听书语音与语音包，以及灯下主题、自定义主题与字体、备份导出等权益。阅读、书源与 iOS 系统朗读保持免费。"))
+                 : String(localized: "解锁多人朗读、自定义第三方听书语音与语音包，以及灯下主题、自定义主题与字体、局域网阅读、备份导出等权益。阅读、书源与 iOS 系统朗读保持免费。"))
         }
     }
 

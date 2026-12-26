@@ -71,6 +71,7 @@ enum PremiumFeature: String, CaseIterable, Sendable, Hashable {
     case backupExport
     case iCloudBackup
     case webDAVAutoSync
+    case lanReading
     case unlimitedBatchCache
     case officialAIListening
 
@@ -78,7 +79,7 @@ enum PremiumFeature: String, CaseIterable, Sendable, Hashable {
         switch self {
         case .themeImport, .premiumThemes, .customFonts, .readerWallpaper, .readerBookAppearance, .alternateAppIcons,
              .multiRoleListening, .customThirdPartyTTS, .officialUnlimitedListening, .dialogueHighlight,
-             .backupExport, .iCloudBackup, .webDAVAutoSync, .unlimitedBatchCache:
+             .backupExport, .iCloudBackup, .webDAVAutoSync, .lanReading, .unlimitedBatchCache:
             return .pro
         case .officialAIListening:
             return .aiListening
@@ -100,6 +101,7 @@ enum PremiumFeature: String, CaseIterable, Sendable, Hashable {
         case .backupExport: return "导出备份与书库"
         case .iCloudBackup: return "iCloud 备份与恢复"
         case .webDAVAutoSync: return "WebDAV 后台自动同步"
+        case .lanReading: return String(localized: "局域网阅读")
         case .unlimitedBatchCache: return "批量缓存不限章节"
         case .officialAIListening: return "官方 AI 听书"
         }
@@ -108,7 +110,7 @@ enum PremiumFeature: String, CaseIterable, Sendable, Hashable {
     static func marketedFeatures(for entitlement: PremiumEntitlement) -> [PremiumFeature] {
         [.multiRoleListening, .customThirdPartyTTS,
          .premiumThemes, .themeImport, .customFonts, .readerWallpaper, .readerBookAppearance, .alternateAppIcons,
-         .dialogueHighlight, .backupExport, .iCloudBackup]
+         .dialogueHighlight, .lanReading, .backupExport, .iCloudBackup]
             .filter { $0.requiredEntitlement == entitlement }
     }
 

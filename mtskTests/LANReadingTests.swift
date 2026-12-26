@@ -205,6 +205,59 @@ struct LANReadingTests {
         )
         #expect(missing == .missing)
     }
+
+    @MainActor
+    @Test func lanReadingRequiresProEntitlementAndStopsOnDowngrade() async {
+        #expect(PremiumFeature.lanReading.requiredEntitlement == .pro)
+        #expect(PremiumFeature.marketedFeatures(for: .pro).contains(.lanReading))
+
+        let client = LANEntitlementTestClient()
+        let store = EntitlementStore(client: client, buildPolicy: .storeKit)
+        await store.refreshEntitlements()
+        let suite = "lan-pro-gate-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: PremiumAvailability.entryVisibleKey)
+        let gate = PremiumGate(entitlements: store, defaults: defaults)
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lan-pro-lib-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LocalBookLibrary(rootURL: root)
+        let service = LANReadingService(library: library, makeOnlineReading: { nil }, premiumGate: gate)
+
+        #expect(!gate.allows(.lanReading))
+        #expect(!service.isEntitlementAllowed)
+        service.start()
+        #expect(!service.isSharing)
+        #expect(service.errorMessage?.contains("Pro") == true)
+
+        var stoppedCount = 0
+        let skinStore = AppSkinStore(defaults: defaults)
+        PremiumDowngradeActions.register(
+            on: gate,
+            skinStore: skinStore,
+            onStopLANReading: { stoppedCount += 1 },
+            defaults: defaults
+        )
+        gate.applyDowngradeIfNeeded()
+        #expect(stoppedCount == 1)
+
+        await client.setSnapshots([.init(productID: PremiumProduct.proLifetime.rawValue)])
+        await store.refreshEntitlements()
+        #expect(gate.allows(.lanReading))
+        #expect(service.isEntitlementAllowed)
+    }
+}
+
+private actor LANEntitlementTestClient: PremiumStoreClient {
+    private var snapshots: [PremiumTransactionSnapshot] = []
+    func setSnapshots(_ next: [PremiumTransactionSnapshot]) { snapshots = next }
+    func currentEntitlements() async -> [PremiumTransactionSnapshot] { snapshots }
+    func loadProducts(ids: [String]) async throws -> [PremiumProductInfo] { [] }
+    func sync() async throws {}
+    func purchase(productID: String) async throws -> PremiumPurchaseOutcome { .cancelled }
+    nonisolated func transactionUpdates() -> AsyncStream<PremiumTransactionDelivery> { AsyncStream { $0.finish() } }
 }
 
 private func makeOnlineProgress(

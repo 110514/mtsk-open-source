@@ -111,7 +111,8 @@ final class DependencyContainer: ObservableObject {
                     fetchList: self.fetchChapterListUseCase,
                     fetchContent: self.fetchChapterContentUseCase
                 )
-            }
+            },
+            premiumGate: premiumGate
         )
         lanReadingServiceStorage = service
         return service

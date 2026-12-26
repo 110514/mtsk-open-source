@@ -11,13 +11,15 @@ struct HomeImportActions {
     let onImportDocument: () -> Void
     let onWiFiTransfer: () -> Void
     let onLANReading: () -> Void
+    var showsLANProBadge: Bool = false
 
     /// 把每个动作交给调用方延后执行（例如等底部导航栏的导入浮层收起后再展示系统文件选择器）。
     func deferred(_ schedule: @escaping (@escaping () -> Void) -> Void) -> HomeImportActions {
         HomeImportActions(
             onImportDocument: { schedule(onImportDocument) },
             onWiFiTransfer: { schedule(onWiFiTransfer) },
-            onLANReading: { schedule(onLANReading) }
+            onLANReading: { schedule(onLANReading) },
+            showsLANProBadge: showsLANProBadge
         )
     }
 
@@ -33,7 +35,10 @@ struct HomeImportMenuItems: View {
             Label("导入书籍或书源", systemImage: "square.and.arrow.down")
         }
         Button(action: actions.onLANReading) {
-            Label("局域网阅读", systemImage: "desktopcomputer")
+            Label(
+                actions.showsLANProBadge ? String(localized: "局域网阅读 · Pro") : String(localized: "局域网阅读"),
+                systemImage: "desktopcomputer"
+            )
         }
         .accessibilityIdentifier("lanReading.open")
     }
