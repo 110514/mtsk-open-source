@@ -3519,44 +3519,12 @@ struct LocalBookReaderView: View {
             requestLocalAdjacentEdge(direction: direction, targetIndex: target)
             return
         }
-        let transform = localTextTransform
-        let mode = pdfDisplayMode
-        let count = chapterCount
-        let sourceChapter = chapter
-        Task { @MainActor in
-            let result = await paging.prepareChapter(
-                target,
-                count: count,
-                transform: transform,
-                pdfDisplayMode: mode
-            )
-            guard !Task.isCancelled else {
-                if let request, slideLoad.pending === request {
-                    slideLoad.finish(request, success: false)
-                }
-                return
-            }
-            guard request == nil || slideLoad.pending === request, chapter == sourceChapter else {
-                if let request, slideLoad.pending === request {
-                    slideLoad.finish(request, success: false)
-                }
-                return
-            }
-            switch result {
-            case .ready:
-                request?.target = target
-                changeChapter(step, lastPage: step < 0)
-                // 本地书没有独立网络回调，加载失败会进入错误页，成功仍须等目标页落定。
-                if let request {
-                    slideLoad.pending = request
-                    slideLoad.finish(request, success: true)
-                }
-            case let .failed(message):
-                if let request { slideLoad.finish(request, success: false) }
-                showReaderToast(message)
-            case .cancelled, .staleConfiguration, .outOfBounds:
-                if let request { slideLoad.finish(request, success: false) }
-            }
+        request?.target = target
+        changeChapter(step, lastPage: step < 0)
+        // 本地书没有独立网络回调，加载失败会进入错误页，成功仍须等目标页落定。
+        if let request {
+            slideLoad.pending = request
+            slideLoad.finish(request, success: true)
         }
     }
 

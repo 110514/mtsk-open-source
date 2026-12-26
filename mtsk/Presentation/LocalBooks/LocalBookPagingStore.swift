@@ -39,6 +39,27 @@ final class LocalBookPagingStore: ObservableObject {
         worker = reader
     }
 
+    private func isLoadedConfiguration(
+        transform: ReadAloudTextTransform,
+        pdfDisplayMode: LocalPDFDisplayMode
+    ) -> Bool {
+        loadedTransform != nil && loadedTransform == transform && loadedPDFDisplayMode == pdfDisplayMode
+    }
+
+    private func isCurrentRequest(
+        _ requestTicket: Int,
+        transform: ReadAloudTextTransform,
+        pdfDisplayMode: LocalPDFDisplayMode
+    ) -> Bool {
+        ticket == requestTicket && isLoadedConfiguration(transform: transform, pdfDisplayMode: pdfDisplayMode)
+    }
+
+    private func clearAdjacentStateIfCurrent(_ token: UUID) {
+        guard adjacentTicket == token else { return }
+        adjacentLoadStatus = nil
+        adjacentTask = nil
+    }
+
     func resolveFootnote(_ note: LocalBookPublicationChapter.FootnoteData) async -> LocalBookPublicationChapter.FootnoteData? {
         try? await worker.resolveFootnote(note)
     }
@@ -50,9 +71,7 @@ final class LocalBookPagingStore: ObservableObject {
         pdfDisplayMode: LocalPDFDisplayMode = .original
     ) async -> LocalChapterPreparationResult {
         guard count > 0, (0..<count).contains(index) else { return .outOfBounds }
-        guard loadedTransform != nil,
-              loadedTransform == transform,
-              loadedPDFDisplayMode == pdfDisplayMode else {
+        guard isLoadedConfiguration(transform: transform, pdfDisplayMode: pdfDisplayMode) else {
             return .staleConfiguration
         }
         if let existing = chapters[index], existing.pdfDisplayMode == pdfDisplayMode {
@@ -66,9 +85,7 @@ final class LocalBookPagingStore: ObservableObject {
                 pdfDisplayMode: pdfDisplayMode
             )
             if Task.isCancelled { return .cancelled }
-            guard ticket == requestTicket,
-                  loadedTransform == transform,
-                  loadedPDFDisplayMode == pdfDisplayMode else {
+            guard isCurrentRequest(requestTicket, transform: transform, pdfDisplayMode: pdfDisplayMode) else {
                 return .staleConfiguration
             }
             chapters[index] = content
@@ -77,9 +94,7 @@ final class LocalBookPagingStore: ObservableObject {
             return .cancelled
         } catch {
             if Task.isCancelled { return .cancelled }
-            guard ticket == requestTicket,
-                  loadedTransform == transform,
-                  loadedPDFDisplayMode == pdfDisplayMode else {
+            guard isCurrentRequest(requestTicket, transform: transform, pdfDisplayMode: pdfDisplayMode) else {
                 return .staleConfiguration
             }
             return .failed(error.localizedDescription)
@@ -97,9 +112,7 @@ final class LocalBookPagingStore: ObservableObject {
             cancelAdjacentLoad()
             return .outOfBounds
         }
-        guard loadedTransform != nil,
-              loadedTransform == transform,
-              loadedPDFDisplayMode == pdfDisplayMode else {
+        guard isLoadedConfiguration(transform: transform, pdfDisplayMode: pdfDisplayMode) else {
             cancelAdjacentLoad()
             return .staleConfiguration
         }
@@ -122,45 +135,29 @@ final class LocalBookPagingStore: ObservableObject {
                     transform: transform,
                     pdfDisplayMode: pdfDisplayMode
                 )
-                if Task.isCancelled {
-                    if self.adjacentTicket == token {
-                        self.adjacentLoadStatus = nil
-                        self.adjacentTask = nil
-                    }
+                guard !Task.isCancelled else {
+                    self.clearAdjacentStateIfCurrent(token)
                     return .cancelled
                 }
                 guard self.adjacentTicket == token else { return .cancelled }
-                guard self.ticket == requestTicket,
-                      self.loadedTransform == transform,
-                      self.loadedPDFDisplayMode == pdfDisplayMode else {
-                    self.adjacentLoadStatus = nil
-                    self.adjacentTask = nil
+                guard self.isCurrentRequest(requestTicket, transform: transform, pdfDisplayMode: pdfDisplayMode) else {
+                    self.clearAdjacentStateIfCurrent(token)
                     return .staleConfiguration
                 }
                 self.chapters[targetIndex] = content
-                self.adjacentLoadStatus = nil
-                self.adjacentTask = nil
+                self.clearAdjacentStateIfCurrent(token)
                 return .ready(content)
             } catch is CancellationError {
-                if self.adjacentTicket == token {
-                    self.adjacentLoadStatus = nil
-                    self.adjacentTask = nil
-                }
+                self.clearAdjacentStateIfCurrent(token)
                 return .cancelled
             } catch {
-                if Task.isCancelled {
-                    if self.adjacentTicket == token {
-                        self.adjacentLoadStatus = nil
-                        self.adjacentTask = nil
-                    }
+                guard !Task.isCancelled else {
+                    self.clearAdjacentStateIfCurrent(token)
                     return .cancelled
                 }
                 guard self.adjacentTicket == token else { return .cancelled }
-                guard self.ticket == requestTicket,
-                      self.loadedTransform == transform,
-                      self.loadedPDFDisplayMode == pdfDisplayMode else {
-                    self.adjacentLoadStatus = nil
-                    self.adjacentTask = nil
+                guard self.isCurrentRequest(requestTicket, transform: transform, pdfDisplayMode: pdfDisplayMode) else {
+                    self.clearAdjacentStateIfCurrent(token)
                     return .staleConfiguration
                 }
                 let message = error.localizedDescription
@@ -215,9 +212,7 @@ final class LocalBookPagingStore: ObservableObject {
             if chapters[index] == nil {
                 let current = try await worker.chapter(at: index, transform: transform, pdfDisplayMode: pdfDisplayMode)
                 try Task.checkCancellation()
-                guard ticket == request,
-                      loadedTransform == transform,
-                      loadedPDFDisplayMode == pdfDisplayMode else { return }
+                guard isCurrentRequest(request, transform: transform, pdfDisplayMode: pdfDisplayMode) else { return }
                 chapters[index] = current
             }
             var prefetchedNeighbors: [Int: LocalBookPublicationChapter] = [:]
@@ -226,23 +221,17 @@ final class LocalBookPagingStore: ObservableObject {
                 do {
                     let value = try await worker.chapter(at: adjacent, transform: transform, pdfDisplayMode: pdfDisplayMode)
                     try Task.checkCancellation()
-                    guard ticket == request,
-                          loadedTransform == transform,
-                          loadedPDFDisplayMode == pdfDisplayMode else { return }
+                    guard isCurrentRequest(request, transform: transform, pdfDisplayMode: pdfDisplayMode) else { return }
                     prefetchedNeighbors[adjacent] = value
                 } catch is CancellationError {
                     return
                 } catch {
                     try Task.checkCancellation()
-                    guard ticket == request,
-                          loadedTransform == transform,
-                          loadedPDFDisplayMode == pdfDisplayMode else { return }
+                    guard isCurrentRequest(request, transform: transform, pdfDisplayMode: pdfDisplayMode) else { return }
                 }
             }
             try Task.checkCancellation()
-            guard ticket == request,
-                  loadedTransform == transform,
-                  loadedPDFDisplayMode == pdfDisplayMode else { return }
+            guard isCurrentRequest(request, transform: transform, pdfDisplayMode: pdfDisplayMode) else { return }
             var merged = chapters
             for (chapterIndex, content) in prefetchedNeighbors where merged[chapterIndex] == nil {
                 merged[chapterIndex] = content
@@ -253,9 +242,7 @@ final class LocalBookPagingStore: ObservableObject {
             }
         } catch is CancellationError {
         } catch {
-            guard ticket == request,
-                  loadedTransform == transform,
-                  loadedPDFDisplayMode == pdfDisplayMode else { return }
+            guard isCurrentRequest(request, transform: transform, pdfDisplayMode: pdfDisplayMode) else { return }
             self.error = error.localizedDescription
         }
     }
