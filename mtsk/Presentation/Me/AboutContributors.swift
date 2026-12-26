@@ -246,21 +246,35 @@ private struct ContributorList: View {
         HStack(spacing: 11) {
             ContributorAvatar(person: person)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: person.login).font(.body.weight(.semibold))
-                    .minimumScaleFactor(typeSize.isAccessibilitySize ? 1 : 0.84)
-                    .lineLimit(2).allowsTightening(true)
-                HStack(spacing: 8) {
-                    Text("+\(person.additions)").foregroundStyle(ContributionInk.added)
-                    Text("−\(person.deletions)").foregroundStyle(ContributionInk.removed)
-                }.font(.footnote.weight(.medium)).monospacedDigit()
+                // 先给两项行数留整行空间。大字号时将统计值移到账号下方。
+                HStack(spacing: 6) {
+                    Text(verbatim: person.login).font(.body.weight(.semibold))
+                        .minimumScaleFactor(typeSize.isAccessibilitySize ? 1 : 0.84)
+                        .lineLimit(2).allowsTightening(true)
+                    Spacer(minLength: 0)
+                    if typeSize < .xxLarge { value(person).fixedSize(horizontal: true, vertical: false) }
+                }
+                Group {
+                    if typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 3) { lineCounts(person) }
+                    } else {
+                        HStack(spacing: 8) { lineCounts(person) }
+                    }
+                }
+                .font(.footnote.weight(.medium)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.8)
                 if typeSize >= .xxLarge { value(person) }
             }
-            Spacer(minLength: 0)
-            if typeSize < .xxLarge { value(person) }
             AboutChevron()
         }
         .padding(.horizontal, 15).padding(.vertical, 10).frame(minHeight: 67)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func lineCounts(_ person: ContributorSnapshot.Person) -> some View {
+        Text("+\(person.additions)").foregroundStyle(ContributionInk.added)
+        Text("−\(person.deletions)").foregroundStyle(ContributionInk.removed)
     }
 
     private func value(_ person: ContributorSnapshot.Person) -> some View {
