@@ -34,6 +34,42 @@ enum LocalCatalogJumpDecision {
         return true
     }
 
+    static func canAutoCompleteOnSafetyTimeout(
+        target: LocalCatalogJumpTarget,
+        hasBlockingError: Bool,
+        currentChapterIndex: Int,
+        isChapterContentLoaded: Bool
+    ) -> Bool {
+        guard !target.usesOriginalEPUB,
+              !target.requiresAnchorConfirmation,
+              !hasBlockingError,
+              currentChapterIndex == target.expectedChapterIndex,
+              isChapterContentLoaded else {
+            return false
+        }
+        return true
+    }
+
+    static func canCompleteReflowCatalogJump(
+        target: LocalCatalogJumpTarget,
+        chapterIndex: Int,
+        currentChapterIndex: Int,
+        hasBlockingError: Bool,
+        fromConfirmedSelection: Bool,
+        isRestoringClampedPosition: Bool
+    ) -> Bool {
+        guard !target.usesOriginalEPUB,
+              target.expectedChapterIndex == chapterIndex,
+              currentChapterIndex == chapterIndex,
+              !hasBlockingError else {
+            return false
+        }
+        if target.requiresAnchorConfirmation {
+            return fromConfirmedSelection && !isRestoringClampedPosition
+        }
+        return true
+    }
+
     static func awaitsInitialTargetConfirmation(
         hasInitialChapter: Bool,
         isEPUB: Bool,
@@ -87,6 +123,10 @@ struct LocalCatalogJumpTarget: Equatable {
     let usesOriginalEPUB: Bool
     let retryAction: RetryAction
     let rollbackPosition: LocalReadingPositionSnapshot?
+
+    var requiresAnchorConfirmation: Bool {
+        expectedFragment != nil || expectedAnchorOffset != nil
+    }
 
     init(
         generation: Int,

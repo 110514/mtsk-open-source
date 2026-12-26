@@ -202,4 +202,60 @@ enum LocalBookFilteredContentResolver {
         let span = max(1, visiblePageUTF16Length)
         return visiblePageOffset <= anchor && anchor < visiblePageOffset + span
     }
+
+    static func resolveVisibleResourcePath(
+        baseChapterPath: String?,
+        catalogPaths: [String],
+        in resolved: ReaderContentFilter.FilteredTextResult?,
+        visiblePageOffset: Int,
+        visiblePageUTF16Length: Int,
+        pendingTargetPath: String?,
+        currentResourcePath: String?
+    ) -> String? {
+        guard let baseChapterPath else { return currentResourcePath }
+        let baseDoc = LocalBookFiles.documentPath(baseChapterPath)
+        let visStart = max(0, visiblePageOffset)
+        let visEnd = visStart + max(1, visiblePageUTF16Length)
+
+        func sameDocumentFragment(_ path: String?) -> String? {
+            guard let path,
+                  LocalBookFiles.documentPath(path) == baseDoc,
+                  let hashIndex = path.firstIndex(of: "#") else { return nil }
+            let fragment = path[path.index(after: hashIndex)...]
+            return fragment.isEmpty ? nil : String(fragment)
+        }
+
+        if let resolved {
+            if let fragment = sameDocumentFragment(pendingTargetPath),
+               let offset = anchorOffset(forFragment: fragment, in: resolved),
+               visStart <= offset && offset < visEnd {
+                return pendingTargetPath
+            }
+            if let fragment = sameDocumentFragment(currentResourcePath),
+               let offset = anchorOffset(forFragment: fragment, in: resolved),
+               visStart <= offset && offset < visEnd {
+                return currentResourcePath
+            }
+            let anchoredCatalog: [(path: String, offset: Int)] = catalogPaths.compactMap { path in
+                guard let fragment = sameDocumentFragment(path),
+                      let offset = anchorOffset(forFragment: fragment, in: resolved) else {
+                    return nil
+                }
+                return (path: path, offset: offset)
+            }.sorted { $0.offset < $1.offset }
+            if let active = anchoredCatalog.last(where: { $0.offset <= visStart }) {
+                return active.path
+            }
+            if let firstVisible = anchoredCatalog.first(where: { visStart <= $0.offset && $0.offset < visEnd }) {
+                return firstVisible.path
+            }
+            if let fragment = sameDocumentFragment(pendingTargetPath),
+               anchorOffset(forFragment: fragment, in: resolved) != nil {
+                return pendingTargetPath
+            }
+        } else if sameDocumentFragment(currentResourcePath) != nil {
+            return currentResourcePath
+        }
+        return baseChapterPath
+    }
 }

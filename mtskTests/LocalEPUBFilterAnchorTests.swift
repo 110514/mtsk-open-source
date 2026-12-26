@@ -538,4 +538,394 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
             )
         )
     }
+
+    private struct TwoPartEPUBFixture {
+        let rootURL: URL
+        let libraryURL: URL
+        let book: LocalBook
+        let chapter: LocalBookPublicationChapter
+        let resolved: ReaderContentFilter.FilteredTextResult
+        let part1Offset: Int
+        let part2Offset: Int
+        let catalogEntries: [ChapterItem]
+    }
+
+    private func makeTwoPartEPUBFixture(idSuffix: String = UUID().uuidString) async throws -> TwoPartEPUBFixture {
+        let rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-fragment-review-\(idSuffix)", isDirectory: true)
+        let libraryURL = rootURL.appendingPathComponent("Library", isDirectory: true)
+        let bookID = "epub-two-part-\(idSuffix)"
+        let bookDir = libraryURL.appendingPathComponent(bookID, isDirectory: true)
+        let contentsDir = bookDir.appendingPathComponent("contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+
+        let part1Body = (1...24).map { idx in
+            "<p>第一部分正文第 \(idx) 段：长街青石映着檐角孤灯，内容足够跨越数页，确保两个锚点位于不同分页。</p>"
+        }.joined(separator: "\n")
+        let part2Body = (1...24).map { idx in
+            "<p>第二部分正文第 \(idx) 段：山风拂过旧卷残页，翻至此处后应持续保持第二部分目录高亮与重开进度。</p>"
+        }.joined(separator: "\n")
+        let xhtml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><title>合集章</title></head>
+        <body>
+          <h2 id="part1">第一部分标题</h2>
+          \(part1Body)
+          <h2 id="part2">第二部分标题</h2>
+          \(part2Body)
+        </body>
+        </html>
+        """
+        try Data(xhtml.utf8).write(to: contentsDir.appendingPathComponent("ch1.xhtml"))
+
+        let book = LocalBook(
+            id: bookID,
+            title: "双片段锚点测试书",
+            author: "Tester",
+            format: .epub,
+            chapters: [.init(path: "ch1.xhtml", title: "合集章")],
+            navigation: [
+                .init(path: "ch1.xhtml#part1", title: "第一部分"),
+                .init(path: "ch1.xhtml#part2", title: "第二部分")
+            ],
+            coverPath: nil,
+            importedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        try JSONEncoder().encode([book]).write(to: libraryURL.appendingPathComponent("library.json"))
+
+        let reader = LocalBookPublicationReader(book: book, directoryURL: bookDir)
+        let chapter = try await reader.chapter(at: 0)
+        let noFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: []))
+        let resolved = LocalBookFilteredContentResolver.resolve(
+            text: chapter.text,
+            anchors: chapter.anchors,
+            filter: noFilter,
+            allowsFilter: true
+        )
+        let part1Offset = try XCTUnwrap(LocalBookFilteredContentResolver.anchorOffset(forFragment: "part1", in: resolved))
+        let part2Offset = try XCTUnwrap(LocalBookFilteredContentResolver.anchorOffset(forFragment: "part2", in: resolved))
+        let catalogEntries = book.catalogEntries.enumerated().map { index, item in
+            ChapterItem(sourceID: "local", title: item.title, url: item.path, bookUrl: book.id, index: index, volumeTitle: item.volumeTitle)
+        }
+        return TwoPartEPUBFixture(
+            rootURL: rootURL,
+            libraryURL: libraryURL,
+            book: book,
+            chapter: chapter,
+            resolved: resolved,
+            part1Offset: part1Offset,
+            part2Offset: part2Offset,
+            catalogEntries: catalogEntries
+        )
+    }
+
+    private func makeAnchorTestHost(delegate: LocalEPUBFilterSpyHostDelegate) -> MTSKReaderEngineHostViewController {
+        let host = MTSKReaderEngineHostViewController()
+        host.delegate = delegate
+        host.requiresAttachedWindow = false
+        host.isViewportReady = true
+        host.turnPageType = 0
+        host.fontSize = 20
+        host.lineSpacing = 10
+        host.paragraphSpacing = 14
+        host.horizontalPadding = 20
+        host.topMargin = 40
+        host.bottomMargin = 40
+        host.pageTurnAnimationEnabled = false
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 390, height: 640)
+        host.view.layoutIfNeeded()
+        return host
+    }
+
+    func testSameFileFragmentTimeoutPreservesPart1RollbackUntilRetryConfirmsPart2() async throws {
+        let fixture = try await makeTwoPartEPUBFixture()
+        defer {
+            try? FileManager.default.removeItem(at: fixture.rootURL)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let library = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await library.load()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let savedPart1 = await library.saveProgress(
+            id: fixture.book.id,
+            chapter: 0,
+            progression: 0,
+            resourcePath: "ch1.xhtml#part1",
+            textOffset: fixture.part1Offset,
+            refreshShelf: true,
+            eventTime: t1,
+            readingUpdateSource: .actualReading
+        )
+        XCTAssertTrue(savedPart1)
+
+        let rollback = LocalReadingPositionSnapshot(
+            chapter: 0,
+            progression: 0,
+            resourcePath: "ch1.xhtml#part1",
+            targetPath: nil,
+            originalTargetPath: nil,
+            textOffset: fixture.part1Offset,
+            initialTextOffset: fixture.part1Offset,
+            legacyProgress: nil,
+            jumpToLastPage: false,
+            visiblePage: 0,
+            visiblePageCount: 2,
+            lastVisibleLocalChapterIndex: 0,
+            lastVisibleOriginalEPUBReady: nil,
+            hasConfirmedContent: true,
+            navigationRevision: 1
+        )
+        let jumpToPart2 = LocalCatalogJumpTarget(
+            generation: 1,
+            title: "第二部分",
+            expectedChapterIndex: 0,
+            expectedNavigationRevision: 2,
+            expectedOriginalDocumentPath: nil,
+            expectedFragment: "part2",
+            expectedAnchorOffset: fixture.part2Offset,
+            usesOriginalEPUB: false,
+            retryAction: .chapter(fixture.catalogEntries[1]),
+            rollbackPosition: rollback
+        )
+
+        // 第 0 章虽已缓存，但 #part2 锚点尚未真实定位时，5 秒安全超时绝不得自动放行。
+        XCTAssertFalse(
+            LocalCatalogJumpDecision.canAutoCompleteOnSafetyTimeout(
+                target: jumpToPart2,
+                hasBlockingError: false,
+                currentChapterIndex: 0,
+                isChapterContentLoaded: true
+            )
+        )
+        // 迟到的 #part1 页面与 clamped 回调均不得解除 #part2 跳转门禁。
+        XCTAssertFalse(
+            LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+                expectedChapterIndex: jumpToPart2.expectedChapterIndex,
+                usesOriginalEPUB: false,
+                selectionChapterIndex: 0,
+                expectedAnchorOffset: jumpToPart2.expectedAnchorOffset,
+                selectionVisibleStartOffset: fixture.part1Offset,
+                selectionVisibleLength: 200,
+                currentNavigationRevision: 2,
+                expectedNavigationRevision: jumpToPart2.expectedNavigationRevision
+            )
+        )
+        XCTAssertFalse(
+            LocalCatalogJumpDecision.canCompleteReflowCatalogJump(
+                target: jumpToPart2,
+                chapterIndex: 0,
+                currentChapterIndex: 0,
+                hasBlockingError: false,
+                fromConfirmedSelection: true,
+                isRestoringClampedPosition: true
+            )
+        )
+
+        // 超时失败阶段退出：保存链仍写回 #part1 回滚快照，不污染为 #part2。
+        let flushedRollback = await library.saveProgress(
+            id: fixture.book.id,
+            chapter: rollback.chapter,
+            progression: rollback.progression,
+            resourcePath: rollback.resourcePath,
+            textOffset: rollback.textOffset,
+            refreshShelf: true,
+            eventTime: t1.addingTimeInterval(6),
+            readingUpdateSource: .inactiveSessionFlush
+        )
+        XCTAssertTrue(flushedRollback)
+        let afterTimeoutExit = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await afterTimeoutExit.load()
+        let preserved = try XCTUnwrap(afterTimeoutExit.books.first { $0.id == fixture.book.id })
+        XCTAssertEqual(preserved.lastResourcePath, "ch1.xhtml#part1")
+        XCTAssertEqual(preserved.textOffset, fixture.part1Offset)
+
+        // 重试成功渲染到 #part2 页后才放行并落盘 #part2。
+        let retryTarget = LocalCatalogJumpTarget(
+            generation: 2,
+            title: "第二部分",
+            expectedChapterIndex: 0,
+            expectedNavigationRevision: 3,
+            expectedOriginalDocumentPath: nil,
+            expectedFragment: "part2",
+            expectedAnchorOffset: fixture.part2Offset,
+            usesOriginalEPUB: false,
+            retryAction: .chapter(fixture.catalogEntries[1]),
+            rollbackPosition: rollback
+        )
+        let delegate = LocalEPUBFilterSpyHostDelegate()
+        let host = makeAnchorTestHost(delegate: delegate)
+        host.updateContent(
+            text: fixture.resolved.text,
+            contentRevision: "epub-fragment-timeout-retry",
+            chapterTitle: "合集章",
+            chapterIndex: 0,
+            chapterID: "ch1",
+            chapterURL: fixture.chapter.path,
+            sourceID: "local",
+            initialPageIndex: 0,
+            initialTextOffset: fixture.part2Offset,
+            totalChapterCount: 1,
+            adjacentCandidates: []
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let visibleRange = try XCTUnwrap(host.currentVisibleSourceUTF16Range)
+        XCTAssertTrue(
+            LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+                expectedChapterIndex: retryTarget.expectedChapterIndex,
+                usesOriginalEPUB: false,
+                selectionChapterIndex: 0,
+                expectedAnchorOffset: retryTarget.expectedAnchorOffset,
+                selectionVisibleStartOffset: visibleRange.location,
+                selectionVisibleLength: visibleRange.length,
+                currentNavigationRevision: 3,
+                expectedNavigationRevision: retryTarget.expectedNavigationRevision
+            )
+        )
+        XCTAssertTrue(
+            LocalCatalogJumpDecision.canCompleteReflowCatalogJump(
+                target: retryTarget,
+                chapterIndex: 0,
+                currentChapterIndex: 0,
+                hasBlockingError: false,
+                fromConfirmedSelection: true,
+                isRestoringClampedPosition: false
+            )
+        )
+        let resolvedPath = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: fixture.book.catalogEntries.map(\.path),
+            in: fixture.resolved,
+            visiblePageOffset: visibleRange.location,
+            visiblePageUTF16Length: max(1, visibleRange.length),
+            pendingTargetPath: "ch1.xhtml#part2",
+            currentResourcePath: "ch1.xhtml#part1"
+        )
+        XCTAssertEqual(resolvedPath, "ch1.xhtml#part2")
+        let savedPart2 = await library.saveProgress(
+            id: fixture.book.id,
+            chapter: 0,
+            progression: 0.5,
+            resourcePath: resolvedPath,
+            textOffset: visibleRange.location,
+            refreshShelf: true,
+            eventTime: t1.addingTimeInterval(12),
+            readingUpdateSource: .actualReading
+        )
+        XCTAssertTrue(savedPart2)
+        let afterRetry = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await afterRetry.load()
+        let updated = try XCTUnwrap(afterRetry.books.first { $0.id == fixture.book.id })
+        XCTAssertEqual(updated.lastResourcePath, "ch1.xhtml#part2")
+        XCTAssertEqual(updated.textOffset, visibleRange.location)
+    }
+
+    func testSameFileFragmentRepeatCallbacksPreserveCatalogHighlightAndReopenProgress() async throws {
+        let fixture = try await makeTwoPartEPUBFixture()
+        defer {
+            try? FileManager.default.removeItem(at: fixture.rootURL)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let delegate = LocalEPUBFilterSpyHostDelegate()
+        let host = makeAnchorTestHost(delegate: delegate)
+        host.updateContent(
+            text: fixture.resolved.text,
+            contentRevision: "epub-fragment-repeat-callback",
+            chapterTitle: "合集章",
+            chapterIndex: 0,
+            chapterID: "ch1",
+            chapterURL: fixture.chapter.path,
+            sourceID: "local",
+            initialPageIndex: 0,
+            initialTextOffset: fixture.part2Offset,
+            totalChapterCount: 1,
+            adjacentCandidates: []
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let visibleRange = try XCTUnwrap(host.currentVisibleSourceUTF16Range)
+        let catalogPaths = fixture.book.catalogEntries.map(\.path)
+        let firstResolved = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: catalogPaths,
+            in: fixture.resolved,
+            visiblePageOffset: visibleRange.location,
+            visiblePageUTF16Length: max(1, visibleRange.length),
+            pendingTargetPath: "ch1.xhtml#part2",
+            currentResourcePath: "ch1.xhtml#part1"
+        )
+        XCTAssertEqual(firstResolved, "ch1.xhtml#part2")
+
+        // 模拟 targetPath 被清空后同一可见页再次回调（例如排版刷新），仍须停留在 #part2 目录项。
+        let repeatResolved = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: catalogPaths,
+            in: fixture.resolved,
+            visiblePageOffset: visibleRange.location,
+            visiblePageUTF16Length: max(1, visibleRange.length),
+            pendingTargetPath: nil,
+            currentResourcePath: firstResolved
+        )
+        XCTAssertEqual(repeatResolved, "ch1.xhtml#part2")
+        XCTAssertEqual(fixture.catalogEntries.first(where: { $0.url == repeatResolved })?.title, "第二部分")
+
+        // 继续在 #part2 内向后翻页仍归属 #part2；回到 #part1 区间则切回 #part1。
+        let deeperInPart2 = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: catalogPaths,
+            in: fixture.resolved,
+            visiblePageOffset: fixture.part2Offset + 120,
+            visiblePageUTF16Length: 180,
+            pendingTargetPath: nil,
+            currentResourcePath: repeatResolved
+        )
+        XCTAssertEqual(deeperInPart2, "ch1.xhtml#part2")
+        let backInPart1 = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: catalogPaths,
+            in: fixture.resolved,
+            visiblePageOffset: fixture.part1Offset,
+            visiblePageUTF16Length: 180,
+            pendingTargetPath: nil,
+            currentResourcePath: deeperInPart2
+        )
+        XCTAssertEqual(backInPart1, "ch1.xhtml#part1")
+
+        // 落盘并重开后仍保留 #part2 资源路径、偏移与目录高亮。
+        let library = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await library.load()
+        let saved = await library.saveProgress(
+            id: fixture.book.id,
+            chapter: 0,
+            progression: 0.6,
+            resourcePath: repeatResolved,
+            textOffset: visibleRange.location,
+            refreshShelf: true,
+            eventTime: Date(timeIntervalSince1970: 1_700_000_200),
+            readingUpdateSource: .actualReading
+        )
+        XCTAssertTrue(saved)
+        let reopened = LocalBookLibrary(rootURL: fixture.libraryURL)
+        await reopened.load()
+        let persisted = try XCTUnwrap(reopened.books.first { $0.id == fixture.book.id })
+        XCTAssertEqual(persisted.lastResourcePath, "ch1.xhtml#part2")
+        XCTAssertEqual(persisted.textOffset, visibleRange.location)
+        let reopenedResolved = LocalBookFilteredContentResolver.resolveVisibleResourcePath(
+            baseChapterPath: "ch1.xhtml",
+            catalogPaths: catalogPaths,
+            in: fixture.resolved,
+            visiblePageOffset: try XCTUnwrap(persisted.textOffset),
+            visiblePageUTF16Length: max(1, visibleRange.length),
+            pendingTargetPath: nil,
+            currentResourcePath: persisted.lastResourcePath
+        )
+        XCTAssertEqual(reopenedResolved, "ch1.xhtml#part2")
+        XCTAssertEqual(fixture.catalogEntries.first(where: { $0.url == reopenedResolved })?.title, "第二部分")
+    }
 }
