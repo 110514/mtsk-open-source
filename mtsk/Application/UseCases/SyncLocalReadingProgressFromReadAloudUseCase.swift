@@ -34,7 +34,8 @@ struct SyncLocalReadingProgressFromReadAloudUseCase {
             progression: progression,
             resourcePath: resourcePath,
             textOffset: offset,
-            refreshShelf: true
+            refreshShelf: true,
+            eventTime: listening.updatedAt
         )
         return true
     }

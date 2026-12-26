@@ -125,6 +125,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
     private let playbackClaim = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
     private nonisolated(unsafe) var ownershipObserver: NSObjectProtocol?
     private var playbackState = AudioBookPlaybackStateMachine()
+    private var actualReadingGate = ActualReadingSessionGate()
     private var hasLeftPlayer: Bool { playbackState.hasLeftPlayer }
     private var isStarting = false
     private var hasReadResumeProgress = false
@@ -232,6 +233,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
 
     /// 结束播放会话并交还锁屏按键与音频会话。
     func leave() {
+        actualReadingGate.invalidate()
         playbackState.leave()
         artworkTask?.cancel()
         artworkTask = nil
@@ -784,7 +786,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         let readingSourceID = currentChapter.sourceID
         do {
             try await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)
-            if !hasLeftPlayer {
+            if !hasLeftPlayer, actualReadingGate.canRecordProgressSave(source: readingUpdateSource) {
                 LastActualReadingStore.shared.record(
                     bookID: bookID,
                     sourceID: readingSourceID,
@@ -1095,11 +1097,28 @@ final class AudioBookPlayerViewModel: ObservableObject {
                     self.sustainBackgroundGapIfNeeded()
                 } else if status == .playing {
                     self.refreshAudiobookGapSustain()
+                    self.confirmActualAudioReadingIfPlaying()
                 }
             }
         }
 
         startPlayerPlaybackAutomatically()
+    }
+
+    private func confirmActualAudioReadingIfPlaying() {
+        guard !hasLeftPlayer, hasPlayableChapter,
+              let confirmedTime = actualReadingGate.confirmActualReading(
+                  trigger: .audioPlaybackStarted,
+                  eventTime: Date()
+              ) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: currentChapter.sourceID,
+            mediaKind: "audio",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
     }
 
     /// 缓冲完成、换章加载完成这类自动起播：页面已离开或刚给别的播放方让路时不起播。

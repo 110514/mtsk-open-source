@@ -214,12 +214,13 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
     @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey) private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
+    @AppStorage(LastActualReadingStore.storageKey) private var lastActualReadingStorageToken: Data = Data()
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
     @StateObject private var swipeSession = BookshelfSwipeSession()
+    @StateObject private var localReaderController = LocalBookReaderController(opensFromDetail: false)
     @ObservedObject private var rowCustomization = BookshelfRowCustomizationStore.shared
     @ObservedObject private var coverCustomization = BookshelfRowCustomizationStore.forCover
     @Environment(\.dynamicTypeSize) private var rowTypeSize
-    @State private var requestedLocalBookID: String?
     @State private var selectedOnlineBookIDs: Set<String> = []
     @State private var selectedLocalBookIDs: Set<String> = []
     @State private var isApplyingBookSelection = false
@@ -297,8 +298,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             // 无法把该 ScrollView 识别为主滚动视图（导致下滑不自动收起）。
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: isEditing ? [.sectionHeaders] : []) {
                 if showsResumeCard, selectedShelf == .primary, !isEditing,
-                   let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks,
-                                                     lastReading: LastActualReadingStore.shared.latest) {
+                   let book = Self.resolvedResumeBook(
+                       online: viewModel.books,
+                       local: localLibrary.books,
+                       storageToken: lastActualReadingStorageToken
+                   ) {
                     resumeButton(book)
                 }
                 // 首次加载完成前不显示刊头：继续阅读大卡会插在刊头上方，提前出现会被连带从上往下推移。
@@ -322,7 +326,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             isEditing: isEditing,
                             displayMode: displayMode,
                             viewportWidth: viewportWidth,
-                            requestedOpenBookID: $requestedLocalBookID,
+                            onOpenLocalBook: { book in localReaderController.open(book, in: localLibrary) },
                             customGroups: customGroups,
                             onToast: onToast,
                             onCreateGroupAndMove: onCreateGroupAndMoveLocal,
@@ -450,9 +454,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .onChangeCompat(of: selectedShelf) { _ in
             clearSelection()
-            requestedLocalBookID = nil
             showsShelfTopActions = false
             resetRevealedRow()
+        }
+        .fullScreenCover(item: $localReaderController.readingBook) { book in
+            LocalBookReaderCover(controller: localReaderController, book: book, library: localLibrary)
         }
         .onChangeCompat(of: viewModel.booksRevision) { _ in
             guard !viewModel.isShowingProvisionalBooks, !selectedOnlineBookIDs.isEmpty else { return }
@@ -614,6 +620,18 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         swipeSession.close(animated: false)
     }
 
+    private static func resolvedResumeBook(
+        online: [BookshelfItemViewData],
+        local: [LocalBook],
+        storageToken _: Data
+    ) -> ShelfResumeBook? {
+        ShelfResumeBook.latest(
+            online: online,
+            local: local,
+            lastReading: LastActualReadingStore.shared.latest
+        )
+    }
+
     private func resumeButton(_ book: ShelfResumeBook) -> some View {
         let kind: ReaderDestinationKind
         switch book {
@@ -625,7 +643,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             guard !BookshelfSwipeGate.isDrawerDragging, !BookshelfSwipeGate.shouldSuppressTap() else { return }
             switch book {
             case .online(let item): openReader(item)
-            case .local(let item): requestedLocalBookID = item.id
+            case .local(let item): localReaderController.open(item, in: localLibrary)
             }
         } label: {
             if ShelfCoverAppearanceKind.active.headerStyle == .masthead {

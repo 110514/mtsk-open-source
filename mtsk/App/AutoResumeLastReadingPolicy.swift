@@ -12,10 +12,11 @@ enum AutoResumeLastReadingPolicy {
     static func shouldResume(
         isEnabled: Bool,
         isUITesting: Bool,
+        allowInUITesting: Bool = false,
         hasPendingExternalNavigation: Bool,
         hasActiveRoute: Bool
     ) -> Bool {
-        guard isEnabled, !isUITesting, !hasPendingExternalNavigation, !hasActiveRoute else {
+        guard isEnabled, (!isUITesting || allowInUITesting), !hasPendingExternalNavigation, !hasActiveRoute else {
             return false
         }
         return true
@@ -45,23 +46,5 @@ enum AutoResumeLastReadingPolicy {
             return nil
         }
         return .online(onlineEntry)
-    }
-
-    /// 兼容旧签名：对比线上阅读进度（含小说/漫画/有声）与本地书最后阅读时间，返回最近阅读的目标。
-    /// 排序规则与 `ReadingWidgetPublisher.latest` 保持一致。
-    static func selectTarget(
-        online: ReadingProgressEntry?,
-        localBookID: String?,
-        localLastReadAt: Date?
-    ) -> Target? {
-        if let localBookID, !localBookID.isEmpty,
-           let localDate = localLastReadAt,
-           localDate >= (online?.updatedAt ?? .distantPast) {
-            return .local(bookID: localBookID)
-        }
-        if let online, !online.bookID.isEmpty, !online.chapterURL.isEmpty {
-            return .online(online)
-        }
-        return nil
     }
 }

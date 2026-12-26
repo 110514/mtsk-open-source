@@ -85,4 +85,151 @@ struct LocalBookProgressTests {
         let singlePage = book(chapters: 1, chapterIndex: 0, progression: 0, format: .pdf)
         #expect(singlePage.storedWholeBookProgress == 0)
     }
+
+    /// 无全局实际阅读记录时，B 未确认阅读就关闭（.inactiveSessionFlush）不得刷新 lastReadAt 或抢占 A 的续读。
+    @MainActor
+    @Test func unconfirmedInactiveFlushDoesNotAdvanceLastReadAtOrPreemptResume() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-progress-inactive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let fileA = root.appendingPathComponent("book-a.txt")
+        let fileB = root.appendingPathComponent("book-b.txt")
+        try Data("第1章\n甲书第一章正文内容。\n第2章\n甲书第二章正文内容。\n第3章\n甲书第三章正文内容。".utf8).write(to: fileA)
+        try Data("第1章\n乙书第一章正文内容。\n第2章\n乙书第二章正文内容。".utf8).write(to: fileB)
+
+        let library = LocalBookLibrary(rootURL: root.appendingPathComponent("Library", isDirectory: true))
+        await library.load()
+        try await library.importFile(fileA)
+        try await library.importFile(fileB)
+        let bookA = try #require(library.books.first { $0.title == "book-a" })
+        let bookB = try #require(library.books.first { $0.title == "book-b" })
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let savedA = await library.saveProgress(
+            id: bookA.id,
+            chapter: 2,
+            progression: 0.4,
+            resourcePath: nil,
+            textOffset: 80,
+            refreshShelf: true,
+            eventTime: t1,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedA)
+        LastActualReadingStore.shared.clear()
+
+        let savedB = await library.saveProgress(
+            id: bookB.id,
+            chapter: 1,
+            progression: 0.5,
+            resourcePath: nil,
+            textOffset: 120,
+            refreshShelf: true,
+            eventTime: t2,
+            readingUpdateSource: .inactiveSessionFlush
+        )
+        #expect(!savedB)
+
+        let reloaded = LocalBookLibrary(rootURL: root.appendingPathComponent("Library", isDirectory: true))
+        await reloaded.load()
+        let persistedB = try #require(reloaded.books.first { $0.id == bookB.id })
+        #expect(persistedB.lastReadAt == nil)
+        #expect(persistedB.chapterIndex == 0)
+        #expect(persistedB.textOffset == nil)
+
+        let candidates = reloaded.books.map {
+            ShelfResumeCandidate(
+                id: .local($0.id),
+                bookID: $0.id,
+                date: $0.lastReadAt ?? $0.importedAt,
+                hasPosition: $0.lastReadAt != nil
+            )
+        }
+        let chosen = ShelfResumeSelector.selectLatest(online: [], local: candidates, lastReading: nil)
+        #expect(chosen == .local(bookA.id))
+    }
+
+    /// 同书 t2 新位置已落盘后，迟到 t1 不得覆盖位置与时间；正常更晚的 t3 主动回退章节必须成功保存。
+    @MainActor
+    @Test func staleEventTimeIsRejectedAtomicallyWhileNewerBackwardJumpPersists() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-progress-stale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            LastActualReadingStore.shared.clear()
+        }
+        LastActualReadingStore.shared.clear()
+
+        let fileA = root.appendingPathComponent("book-a.txt")
+        let chaptersText = (1...6).map { "第\($0)章\n第\($0)章正文内容足够长以供定位。" }.joined(separator: "\n")
+        try Data(chaptersText.utf8).write(to: fileA)
+
+        let libURL = root.appendingPathComponent("Library", isDirectory: true)
+        let library = LocalBookLibrary(rootURL: libURL)
+        await library.load()
+        try await library.importFile(fileA)
+        let bookA = try #require(library.books.first { $0.title == "book-a" })
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_700_000_300)
+
+        let savedT2 = await library.saveProgress(
+            id: bookA.id,
+            chapter: 5,
+            progression: 0.8,
+            resourcePath: nil,
+            textOffset: 500,
+            refreshShelf: true,
+            eventTime: t2,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedT2)
+
+        let savedStaleT1 = await library.saveProgress(
+            id: bookA.id,
+            chapter: 2,
+            progression: 0.2,
+            resourcePath: nil,
+            textOffset: 100,
+            refreshShelf: true,
+            eventTime: t1,
+            readingUpdateSource: .actualReading
+        )
+        #expect(!savedStaleT1)
+
+        let afterStale = LocalBookLibrary(rootURL: libURL)
+        await afterStale.load()
+        let persistedAfterStale = try #require(afterStale.books.first { $0.id == bookA.id })
+        #expect(persistedAfterStale.chapterIndex == 5)
+        #expect(persistedAfterStale.textOffset == 500)
+        #expect(persistedAfterStale.lastReadAt == t2)
+
+        let savedBackT3 = await library.saveProgress(
+            id: bookA.id,
+            chapter: 1,
+            progression: 0.1,
+            resourcePath: nil,
+            textOffset: 40,
+            refreshShelf: true,
+            eventTime: t3,
+            readingUpdateSource: .actualReading
+        )
+        #expect(savedBackT3)
+
+        let afterBack = LocalBookLibrary(rootURL: libURL)
+        await afterBack.load()
+        let persistedAfterBack = try #require(afterBack.books.first { $0.id == bookA.id })
+        #expect(persistedAfterBack.chapterIndex == 1)
+        #expect(persistedAfterBack.textOffset == 40)
+        #expect(persistedAfterBack.lastReadAt == t3)
+    }
 }

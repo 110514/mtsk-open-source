@@ -75,6 +75,7 @@ final class VideoPlayerViewModel: ObservableObject {
     private var pendingSeek: TimeInterval?
     private var lastPositionSave = Date.distantPast
     private var isStopped = false
+    private var actualReadingGate = ActualReadingSessionGate()
     private var currentStream: VideoStream?
 
     init(
@@ -175,6 +176,9 @@ final class VideoPlayerViewModel: ObservableObject {
 
     func start() async {
         isStopped = false
+        if !actualReadingGate.isActive {
+            actualReadingGate.reset(active: true)
+        }
         accessFailure = nil
         // 只有一集时目录还没来，先取目录才知道从哪一集播；多集的种子可能只是「当前集 + 下一集」的开头前缀
         //（`readerOpeningPrefix`），先起播，再在后台换成完整目录。
@@ -224,6 +228,7 @@ final class VideoPlayerViewModel: ObservableObject {
     /// 离开播放页：记住位置、停掉网络与解码。
     func stop() {
         isStopped = true
+        actualReadingGate.invalidate()
         savePosition(force: true)
         loadTask?.cancel()
         player.pause()
@@ -445,10 +450,27 @@ final class VideoPlayerViewModel: ObservableObject {
         case .playing:
             phase = .playing
             playbackOwnership.claim(playbackClaim)
+            confirmActualVideoReadingIfPlaying()
         case .waitingToPlayAtSpecifiedRate: phase = .buffering
         case .paused: phase = player.currentItem?.status == .readyToPlay ? .paused : phase
         @unknown default: break
         }
+    }
+
+    private func confirmActualVideoReadingIfPlaying() {
+        guard !isStopped, player.currentItem != nil, hasPlayableChapter,
+              let confirmedTime = actualReadingGate.confirmActualReading(
+                  trigger: .videoPlaybackStarted,
+                  eventTime: Date()
+              ) else { return }
+        LastActualReadingStore.shared.record(
+            bookID: bookID,
+            sourceID: currentChapter.sourceID,
+            mediaKind: "video",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
     }
 
     private func refreshDuration() {
@@ -526,13 +548,16 @@ final class VideoPlayerViewModel: ObservableObject {
         let readingEventTime = Date()
         let readingSourceID = currentChapter.sourceID
         guard (try? await persistProgress(isInBookshelf: belongsToShelf, shouldCacheCover: false)) == true else { return }
-        LastActualReadingStore.shared.record(
-            bookID: bookID,
-            sourceID: readingSourceID,
-            mediaKind: "video",
-            isLocal: false,
-            lastReadAt: readingEventTime
-        )
+        if !isStopped, actualReadingGate.canRecordProgressSave(source: .actualReading) {
+            LastActualReadingStore.shared.record(
+                bookID: bookID,
+                sourceID: readingSourceID,
+                mediaKind: "video",
+                isLocal: false,
+                lastReadAt: readingEventTime,
+                source: .actualReading
+            )
+        }
         // 数据库对书架标记只升不降，这里也只升不降：并发的加入书架不会被旧保存冲掉。
         if belongsToShelf { didJoinBookshelf() }
     }

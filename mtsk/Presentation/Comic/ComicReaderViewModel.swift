@@ -194,6 +194,46 @@ final class ComicReaderViewModel: ObservableObject {
     private var retainedScrollChapters: Set<Int> = []
     /// 目录位置范围（不是章节编号）。保留一次反向跨章所需的邻章，避免交界处反复裁剪。
     private var scrollBufferRange: Range<Int>?
+    private var actualReadingGate = ActualReadingSessionGate()
+
+    var hasConfirmedActualReading: Bool { actualReadingGate.hasConfirmedActualReading }
+    var canRecordActualReadingProgressSave: Bool {
+        actualReadingGate.canRecordProgressSave(source: .actualReading)
+    }
+
+    func activateActualReadingSessionIfNeeded() {
+        guard !actualReadingGate.isActive else { return }
+        actualReadingGate.reset(active: true)
+    }
+
+    func invalidateActualReadingSession() {
+        actualReadingGate.invalidate()
+    }
+
+    /// 仅当当前可见目标页已真实显示非空漫画图片时确认「实际阅读」并立即记录。
+    @discardableResult
+    func confirmDisplayedImage(chapterIndex: Int, pageIndex: Int, eventTime: Date = Date()) -> Bool {
+        guard chapterIndex == currentChapterIndex,
+              pageIndex == currentPageIndex,
+              let manifest = manifests[chapterIndex] else { return false }
+        let wasConfirmed = actualReadingGate.hasConfirmedActualReading
+        guard let confirmedTime = actualReadingGate.confirmActualReading(
+            trigger: .comicImageDisplayed,
+            eventTime: eventTime
+        ) else { return false }
+        LastActualReadingStore.shared.record(
+            bookID: manifest.bookID,
+            sourceID: manifest.sourceID,
+            mediaKind: "comic",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
+        if !wasConfirmed {
+            publishProgress()
+        }
+        return true
+    }
 
     init(
         chapters: [ComicChapterDescriptor],
@@ -274,7 +314,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 首屏加载：当前章节 + 按设置预取相邻章节。
-    func loadInitial(startPage: Int = 0, startProgress: Float = 0.0) async {
+    @discardableResult
+    func loadInitial(startPage: Int = 0, startProgress: Float = 0.0) async -> Bool {
         await moveToChapter(currentChapterIndex, page: startPage, progressInPage: startProgress)
     }
 

@@ -22,6 +22,13 @@ final class AutoResumeLastReadingPolicyTests: XCTestCase {
             hasPendingExternalNavigation: false,
             hasActiveRoute: false
         ))
+        XCTAssertTrue(AutoResumeLastReadingPolicy.shouldResume(
+            isEnabled: true,
+            isUITesting: true,
+            allowInUITesting: true,
+            hasPendingExternalNavigation: false,
+            hasActiveRoute: false
+        ))
         XCTAssertFalse(AutoResumeLastReadingPolicy.shouldResume(
             isEnabled: true,
             isUITesting: false,
@@ -34,36 +41,6 @@ final class AutoResumeLastReadingPolicyTests: XCTestCase {
             hasPendingExternalNavigation: false,
             hasActiveRoute: true
         ))
-    }
-
-    func testSelectTargetPicksNewerBetweenOnlineAndLocal() {
-        let earlier = Date(timeIntervalSince1970: 1_700_000_000)
-        let later = Date(timeIntervalSince1970: 1_700_000_600)
-        let online = Self.makeOnlineEntry(bookID: "src::book-1", updatedAt: later)
-
-        XCTAssertEqual(
-            AutoResumeLastReadingPolicy.selectTarget(online: online, localBookID: "local-1", localLastReadAt: earlier),
-            .online(online)
-        )
-        XCTAssertEqual(
-            AutoResumeLastReadingPolicy.selectTarget(online: Self.makeOnlineEntry(bookID: "src::book-1", updatedAt: earlier), localBookID: "local-1", localLastReadAt: later),
-            .local(bookID: "local-1")
-        )
-    }
-
-    func testSelectTargetIgnoresUnreadLocalAndEmptyOnline() {
-        let online = Self.makeOnlineEntry(bookID: "src::book-1", updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
-        XCTAssertEqual(
-            AutoResumeLastReadingPolicy.selectTarget(online: online, localBookID: "local-1", localLastReadAt: nil),
-            .online(online)
-        )
-        XCTAssertNil(
-            AutoResumeLastReadingPolicy.selectTarget(online: nil, localBookID: "local-1", localLastReadAt: nil)
-        )
-        let emptyChapterOnline = Self.makeOnlineEntry(bookID: "src::book-1", chapterURL: "", updatedAt: Date())
-        XCTAssertNil(
-            AutoResumeLastReadingPolicy.selectTarget(online: emptyChapterOnline, localBookID: nil, localLastReadAt: nil)
-        )
     }
 
     @MainActor
@@ -181,6 +158,23 @@ final class AutoResumeLastReadingPolicyTests: XCTestCase {
             lastReadAt: openedAt.addingTimeInterval(1), source: .inactiveSessionFlush
         ))
         XCTAssertEqual(LastActualReadingStore(defaults: defaults).latest?.bookID, "second")
+    }
+
+    @MainActor
+    func testLateLocalEventTimeSaveDoesNotOverwriteNewerOpenedBook() throws {
+        let suiteName = "local-resume-late-save-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = LastActualReadingStore(defaults: defaults)
+        let bookAEvent = Date(timeIntervalSince1970: 1_700_000_100)
+        let bookBOpened = bookAEvent.addingTimeInterval(5)
+        XCTAssertTrue(store.record(
+            bookID: "local-b", sourceID: "", mediaKind: "text", isLocal: true, lastReadAt: bookBOpened
+        ))
+        XCTAssertFalse(store.record(
+            bookID: "local-a", sourceID: "", mediaKind: "text", isLocal: true, lastReadAt: bookAEvent
+        ))
+        XCTAssertEqual(store.latest?.bookID, "local-b")
     }
 
     func testSelectTargetFromLastActualReadingIgnoresUnreadAndRemovedBooks() {

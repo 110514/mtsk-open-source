@@ -12,7 +12,7 @@ struct LocalBookshelfSection: View {
     let isEditing: Bool
     let displayMode: BookshelfDisplayMode
     let viewportWidth: CGFloat
-    @Binding var requestedOpenBookID: String?
+    let onOpenLocalBook: (LocalBook) -> Void
     var customGroups: [BookshelfCustomGroup] = []
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
@@ -30,14 +30,12 @@ struct LocalBookshelfSection: View {
     let detailZoomNamespace: Namespace.ID
     let pinnedBookIDs: [String]
     let onTogglePin: (String) -> Void
-    /// 书架直接点书时由本分区呈现阅读器；详情页内的阅读由详情页自己呈现。
-    @StateObject private var reader = LocalBookReaderController(opensFromDetail: false)
     @State private var recognizingBook: LocalBook?
     @State private var detailBook: LocalBook?
     @State private var deletingBook: LocalBook?
 
     private func open(_ book: LocalBook) {
-        reader.open(book, in: library)
+        onOpenLocalBook(book)
     }
 
     private func handleBookTap(_ book: LocalBook) {
@@ -50,13 +48,6 @@ struct LocalBookshelfSection: View {
 
     private var listColumns: [GridItem] {
         ShelfCustomRowMetrics.columns(for: viewportWidth, size: rowTypeSize)
-    }
-
-    private var displayedBooks: [LocalBook] {
-        entries.compactMap { entry in
-            if case .local(let book) = entry { return book }
-            return nil
-        }
     }
 
     var body: some View {
@@ -81,15 +72,6 @@ struct LocalBookshelfSection: View {
                 authorSearchFactory: authorSearchFactory
             )
             .appZoomDestination(id: BookshelfShelfEntry.local(book).id, in: detailZoomNamespace)
-        }
-        .fullScreenCover(item: $reader.readingBook) { book in
-            // 纯图片 EPUB 按漫画打开（竖向滚动，轻点显示返回栏），其余走正文阅读器。
-            LocalBookReaderCover(controller: reader, book: book, library: library)
-        }
-        .onChangeCompat(of: requestedOpenBookID) { id in
-            guard let id else { return }
-            requestedOpenBookID = nil
-            if !isEditing, let book = displayedBooks.first(where: { $0.id == id }) { open(book) }
         }
         .alert("删除本地书籍？", isPresented: Binding(get: { deletingBook != nil }, set: { if !$0 { deletingBook = nil } }), presenting: deletingBook) { book in
             Button("取消", role: .cancel) { deletingBook = nil }

@@ -107,15 +107,6 @@ final class AudioBookSessionStore: ObservableObject {
             miniPillActivationSequence = MiniPillActivationClock.next()
         }
         visiblePlayerCount += 1
-        if activeViewModel === viewModel, !viewModel.hasLeftSession,
-           !viewModel.currentChapter.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            LastActualReadingStore.shared.record(
-                bookID: viewModel.bookID,
-                sourceID: viewModel.currentChapter.sourceID,
-                mediaKind: "audio",
-                isLocal: false
-            )
-        }
         guard activeViewModel === viewModel, startupTask == nil else { return }
         // Opening the first chapter belongs to the listening session so collapsing
         // the full-screen view during loading also keeps playback alive.
