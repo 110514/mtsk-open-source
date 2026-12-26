@@ -64,7 +64,6 @@ struct VideoPlayerView: View {
             // 只扣一次：内容高度扣掉顶部留白，padding 再补回，总高仍为容器高，底部边界不变。
             .frame(height: VideoFullscreenPolicy.contentHeight(containerHeight: proxy.size.height, topInset: topInset), alignment: .top)
             .padding(.top, topInset)
-            .ignoresSafeArea(.container, edges: .top)
             .onAppear {
                 if !landscape {
                     portraitTopSafeInset = max(portraitTopSafeInset, proxy.safeAreaInsets.top)
@@ -89,6 +88,9 @@ struct VideoPlayerView: View {
                 revealControls()
             }
         }
+        // 忽略顶部安全区必须加在 GeometryReader 本身：加在内层时容器仍从安全区下方起排，
+        // padding 再加一次顶部留白，竖屏顶部会空出双倍高度的白边（#137 回归）。
+        .ignoresSafeArea(.container, edges: .top)
         .background(Color(uiColor: .systemBackground))
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
