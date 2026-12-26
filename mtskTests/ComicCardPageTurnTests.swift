@@ -190,4 +190,154 @@ final class ComicCardPageTurnTests: XCTestCase {
         XCTAssertEqual(position ?? .nan, 0.6, accuracy: 0.0001)
         XCTAssertNil(ComicCardPageGeometry.normalizedPosition(centerX: 0, pageWidth: 0, viewportWidth: 0))
     }
+
+    // MARK: - 旧备份 / 配置恢复到已迁移设备
+
+    @MainActor
+    func testBackupRestoreLegacyPageTurnMaterializesDirectionOnMigratedDevice() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        let legacyCases: [(raw: String, expectedReversed: Bool)] = [
+            ("ltrNoGap", false), ("ltrGap", false), ("rtlNoGap", true), ("rtlGap", true)
+        ]
+        for item in legacyCases {
+            // 目标设备已经迁移为平移 + 多余方向：旧包只带 cr_pageType，必须按旧值纠正方向。
+            defaults.set(ComicPageTurnMode.paged.rawValue, forKey: pageKey)
+            defaults.set(!item.expectedReversed, forKey: reverseKey)
+            try BackupSettingsTransfer.apply(
+                [BackupSettingRecord(key: pageKey, kind: .string, value: item.raw)],
+                userDefaults: defaults,
+                migrationSafeArea: .zero,
+                emitNotifications: false
+            )
+            XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.paged.rawValue, item.raw)
+            XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, item.expectedReversed, item.raw)
+            let reloaded = ComicReaderSettings(defaults: defaults)
+            XCTAssertEqual(reloaded.pageTurn, .paged, item.raw)
+            XCTAssertEqual(reloaded.reversePageTurnDirection, item.expectedReversed, item.raw)
+        }
+    }
+
+    @MainActor
+    func testBackupRestoreOtherComicSettingKeepsPageTurnAndDirection() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        defaults.set(ComicPageTurnMode.card.rawValue, forKey: ComicReaderSettings.Key.pageTurn)
+        defaults.set(true, forKey: ComicReaderSettings.Key.reversePageTurnDirection)
+        try BackupSettingsTransfer.apply(
+            [BackupSettingRecord(key: ComicReaderSettings.Key.fastScroll, kind: .bool, value: "true")],
+            userDefaults: defaults,
+            migrationSafeArea: .zero,
+            emitNotifications: false
+        )
+        XCTAssertEqual(defaults.string(forKey: ComicReaderSettings.Key.pageTurn), ComicPageTurnMode.card.rawValue)
+        XCTAssertEqual(defaults.object(forKey: ComicReaderSettings.Key.reversePageTurnDirection) as? Bool, true)
+    }
+
+    @MainActor
+    func testBackupRestoreNewFormatHonorsExplicitAndPartialDirection() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        defaults.set(ComicPageTurnMode.card.rawValue, forKey: pageKey)
+        defaults.set(true, forKey: reverseKey)
+        try BackupSettingsTransfer.apply(
+            [
+                BackupSettingRecord(key: pageKey, kind: .string, value: ComicPageTurnMode.paged.rawValue),
+                BackupSettingRecord(key: reverseKey, kind: .bool, value: "false")
+            ],
+            userDefaults: defaults,
+            migrationSafeArea: .zero,
+            emitNotifications: false
+        )
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.paged.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, false)
+
+        try BackupSettingsTransfer.apply(
+            [BackupSettingRecord(key: reverseKey, kind: .bool, value: "true")],
+            userDefaults: defaults,
+            migrationSafeArea: .zero,
+            emitNotifications: false
+        )
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.paged.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, true)
+    }
+
+    @MainActor
+    func testConfigTransferLegacyPageTurnMaterializesDirectionInPreviewApplyAndUndo() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        let legacyCases: [(raw: String, expectedReversed: Bool)] = [
+            ("ltrNoGap", false), ("ltrGap", false), ("rtlNoGap", true), ("rtlGap", true)
+        ]
+        for item in legacyCases {
+            defaults.set(ComicPageTurnMode.paged.rawValue, forKey: pageKey)
+            defaults.set(!item.expectedReversed, forKey: reverseKey)
+            let package = ConfigTransferPackage(entries: [
+                ConfigTransferEntry(switchKey: pageKey, value: .string(item.raw))
+            ])
+            let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "legacy.mtskconfig")
+            XCTAssertEqual(
+                Set(preview.changes.map(\.key)),
+                [reverseKey],
+                "旧包 \(item.raw) 预览应体现推导出的方向写入"
+            )
+            // 即使只勾选翻页方式，旧包也需同时物化由该模式决定的方向。
+            let result = try ConfigTransferService.apply(package, to: defaults, selectedKeys: [pageKey])
+            XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.paged.rawValue, item.raw)
+            XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, item.expectedReversed, item.raw)
+            XCTAssertEqual(result.writtenCount, 1, item.raw)
+            XCTAssertEqual(result.undoSnapshot[reverseKey] ?? nil, ConfigTransferValue.bool(!item.expectedReversed), item.raw)
+            ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: defaults)
+            XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, !item.expectedReversed, item.raw)
+        }
+    }
+
+    @MainActor
+    func testConfigTransferOtherSettingKeepsDirectionAndNewFormatPartialWorks() throws {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        defaults.set(ComicPageTurnMode.card.rawValue, forKey: pageKey)
+        defaults.set(true, forKey: reverseKey)
+
+        let otherPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: ComicReaderSettings.Key.fastScroll, value: .bool(true))
+        ])
+        let otherPreview = try ConfigTransferService.preview(otherPackage, against: defaults, fileName: "other.mtskconfig")
+        XCTAssertFalse(otherPreview.differences.contains { $0.key == reverseKey || $0.key == pageKey })
+        _ = try ConfigTransferService.apply(otherPackage, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.card.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, true)
+
+        let directionOnlyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: reverseKey, value: .bool(false))
+        ])
+        _ = try ConfigTransferService.apply(directionOnlyPackage, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.card.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, false)
+
+        let newFormatPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: pageKey, value: .string(ComicPageTurnMode.paged.rawValue)),
+            ConfigTransferEntry(switchKey: reverseKey, value: .bool(true))
+        ])
+        _ = try ConfigTransferService.apply(newFormatPackage, to: defaults)
+        XCTAssertEqual(defaults.string(forKey: pageKey), ComicPageTurnMode.paged.rawValue)
+        XCTAssertEqual(defaults.object(forKey: reverseKey) as? Bool, true)
+    }
+
+    private func makeIsolatedDefaults() -> (UserDefaults, () -> Void) {
+        let suiteName = "ComicCardPageTurnTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            preconditionFailure("Unable to create isolated UserDefaults suite")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, { defaults.removePersistentDomain(forName: suiteName) })
+    }
 }

@@ -501,13 +501,43 @@ enum ConfigTransferService {
         return (accepted, ignored.sorted())
     }
 
+    /// 漫画翻页方式与反转方向联合恢复：旧版配置只有 `cr_pageType` 的四种旧模式，没有方向键。
+    /// 含翻页方式时由 `ComicPageTurnPreference` 同时推导规范模式与方向；缺少方向键时补入推导出的方向项，
+    /// 让预览、实际写入与撤销快照看到同一组落盘变化；仅含其它开关时原样返回，不改动模式或方向。
+    private static func resolvingComicPageTurnRestore(
+        _ entries: [(item: ConfigTransferSwitch, value: ConfigTransferValue)]
+    ) -> [(item: ConfigTransferSwitch, value: ConfigTransferValue)] {
+        let pageKey = ComicReaderSettings.Key.pageTurn
+        let reverseKey = ComicReaderSettings.Key.reversePageTurnDirection
+        guard let pageIndex = entries.firstIndex(where: { $0.item.key == pageKey }),
+              case .string(let storedMode) = entries[pageIndex].value else { return entries }
+        let reverseIndex = entries.firstIndex(where: { $0.item.key == reverseKey })
+        let explicitReversed: Bool?
+        if let reverseIndex, case .bool(let value) = entries[reverseIndex].value {
+            explicitReversed = value
+        } else {
+            explicitReversed = nil
+        }
+        let preference = ComicPageTurnPreference(storedMode: storedMode, storedReversed: explicitReversed)
+        var resolved = entries
+        resolved[pageIndex].value = .string(preference.mode.rawValue)
+        let directionValue = ConfigTransferValue.bool(preference.reversesDirection)
+        if let reverseIndex {
+            resolved[reverseIndex].value = directionValue
+        } else if let item = ConfigTransferCatalog.switchesByKey[reverseKey] {
+            resolved.insert((item: item, value: directionValue), at: pageIndex + 1)
+        }
+        return resolved
+    }
+
     /// 对比文件与当前设置，得到导入预览。**不写入任何东西。**
     static func preview(
         _ package: ConfigTransferPackage,
         against defaults: UserDefaults,
         fileName: String
     ) throws -> ConfigTransferPreview {
-        let (entries, ignored) = try validate(package)
+        let (validatedEntries, ignored) = try validate(package)
+        let entries = resolvingComicPageTurnRestore(validatedEntries)
         let differences = entries.map { entry -> ConfigTransferDifference in
             let local = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
             let change: ConfigTransferDifference.Change
@@ -549,8 +579,22 @@ enum ConfigTransferService {
         to defaults: UserDefaults,
         selectedKeys: Set<String>? = nil
     ) throws -> ConfigTransferImportResult {
-        let (entries, _) = try validate(package)
-        let targets = selectedKeys.map { keys in entries.filter { keys.contains($0.item.key) } } ?? entries
+        let (validatedEntries, _) = try validate(package)
+        let sourceHadReverseDirection = validatedEntries.contains {
+            $0.item.key == ComicReaderSettings.Key.reversePageTurnDirection
+        }
+        let entries = resolvingComicPageTurnRestore(validatedEntries)
+        var targets = selectedKeys.map { keys in entries.filter { keys.contains($0.item.key) } } ?? entries
+        // 旧包的方向由翻页方式本身决定、没有独立方向项：只要导入选择了翻页方式，
+        // 就必须同时写入推导方向；只勾选其它设置项时不追加方向项。
+        if !sourceHadReverseDirection,
+           targets.contains(where: { $0.item.key == ComicReaderSettings.Key.pageTurn }),
+           !targets.contains(where: { $0.item.key == ComicReaderSettings.Key.reversePageTurnDirection }),
+           let derivedDirection = entries.first(where: {
+               $0.item.key == ComicReaderSettings.Key.reversePageTurnDirection
+           }) {
+            targets.append(derivedDirection)
+        }
         guard !targets.isEmpty else { throw ConfigTransferError.nothingToImport }
         if targets.contains(where: { Self.isWebDAVAccountSetting($0.item.key) }) {
             WebDAVCredentialStore.rememberLegacyScope(in: defaults)
