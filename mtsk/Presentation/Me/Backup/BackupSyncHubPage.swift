@@ -63,8 +63,7 @@ struct CloudBackupPage: View {
                 .disabled(viewModel.isSyncingBackup)
             resetSection
         }
-        .appReadableListWidth()
-        .inkScrollBackground()
+        .appSettingsSurface()
         .tint(XiangseStyle.accent)
         .navigationTitle("备份与同步")
         .navigationBarTitleDisplayMode(.inline)

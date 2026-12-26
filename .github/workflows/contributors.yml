@@ -1,0 +1,51 @@
+name: Update contributor snapshot
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: publish-contributors
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    if: github.repository == 'cloudmantou/mtsk-open-source' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Check the generator
+        run: python3 -B -m unittest discover -s tools/tests -p test_contributors.py
+      - name: Generate public contributor data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/generate_contributors.py "$RUNNER_TEMP/Contributors.json"
+      - name: Publish only the snapshot outside main
+        shell: bash
+        run: |
+          set -eo pipefail
+          # Build a data-only tree without switching, staging or pushing the source branch.
+          branch=contributor-data
+          blob=$(git hash-object -w "${RUNNER_TEMP:?}/Contributors.json")
+          tree=$(printf '100644 blob %s\tContributors.json\n' "$blob" | git mktree)
+          parents=()
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            parent=$(git rev-parse "origin/$branch")
+            if [[ $(git rev-parse "$parent^{tree}") == "$tree" ]]; then exit 0; fi
+            parents=(-p "$parent")
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$tree" "${parents[@]}" -m "Update contributors for $(git rev-parse --short HEAD)")
+          git push origin "$commit:refs/heads/$branch"

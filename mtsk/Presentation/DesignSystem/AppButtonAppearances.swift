@@ -11,7 +11,7 @@
 //    以后加新的 AppSkinVariant，编译器会要求在每个组件族这里做出选择。
 //  - 页面只用 `AppPrimaryButtonStyle()` / `AppSecondaryButtonStyle()`，不判断变体。
 //
-//  本文件只做搬移：各外观的取值与改动前的 AppButtons.swift 逐项相同。
+//  触控尺寸、文字折行由 appActionLabel 统一管理。
 //
 
 import SwiftUI
@@ -47,8 +47,7 @@ struct ClassicButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .semibold)
             .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 18)
             .background(
                 RoundedRectangle(cornerRadius: AppRadius.button, style: .continuous)
                     .fill(XiangseStyle.readerAccent)
@@ -60,8 +59,7 @@ struct ClassicButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .medium)
             .foregroundStyle(XiangseStyle.accent)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 18)
             .background(
                 RoundedRectangle(cornerRadius: AppRadius.button, style: .continuous)
                     .fill(Color(.secondarySystemBackground))
@@ -76,8 +74,7 @@ struct InkButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .semibold)
             .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 20)
             .background(
                 Capsule(style: .continuous)
                     .fill(LinearGradient(colors: [InkPaper.accent.opacity(0.92), InkPaper.accent],
@@ -93,8 +90,7 @@ struct InkButtonAppearance: AppButtonAppearance {
         configuration.label
             .appFont(size: 15, weight: .semibold)
             .foregroundStyle(InkPaper.accent)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .appActionLabel(horizontalPadding: 20)
             .background(Capsule(style: .continuous).fill(InkPaper.accentSoft))
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: configuration.isPressed)

@@ -1095,8 +1095,11 @@ final class ReadAloudSessionStore: ObservableObject {
             guard let self else { return }
             // 中断结束允许恢复：只有 paused 才 resume，保持 phase 单一事实来源（审计 P1）
             // 期间有声书/视频接管了出声的，不再自己恢复。
+            // 若声音已自行恢复（phase 已是 playing），只重新同步锁屏/控制中心状态。
             if self.phase == .paused, self.playbackOwnership.acceptsRemoteCommands(for: .readAloud) {
                 self.resume()
+            } else if self.phase == .playing {
+                self.updateNowPlaying()
             }
         }
 
@@ -1109,6 +1112,9 @@ final class ReadAloudSessionStore: ObservableObject {
             guard let self else { return }
             // 锁屏/耳机按键只交给当前出声的播放器：有声书或视频在用时，暂停中的朗读不能被叫醒。
             guard self.playbackOwnership.acceptsRemoteCommands(for: .readAloud) else { return }
+            // 与有声书一致留痕：控制中心按钮无反应时，诊断日志能区分
+            // 是系统没把按键送到，还是送到了但被状态机当成无操作。
+            self.logDiagnostic("remoteCommand.\(cmd)", detail: "phase=\(self.phase)")
             switch cmd {
             case .play: self.resume()
             case .pause: self.pause()
@@ -2251,7 +2257,12 @@ final class ReadAloudSessionStore: ObservableObject {
     }
 
     func resume() {
-        guard phase != .playing else { return }
+        guard phase != .playing else {
+            // 已在播时收到锁屏/控制中心 Play，说明系统那边可能还停在暂停态：
+            // 重新发布 Now Playing 自愈，而不是直接返回让按钮成为死键。
+            updateNowPlaying()
+            return
+        }
         pauseAfterLoad = false
         // 加载尚未结束时只更新意图，完成回调负责真正起播。
         if chapterLoadTask != nil || isChapterTransitioning || synthesisTask != nil {

@@ -58,6 +58,7 @@ public final class MTSKReadScrollCell: UITableViewCell {
         textView.selectedRange = nil
         textView.speakingRange = nil
         textView.annotations = []
+        textView.setParagraphLayer(nil, chapterID: "", sourceID: "", range: NSRange())
     }
 
     public override func layoutSubviews() {
@@ -171,6 +172,10 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             || (selectionOverlay?.isShowingMenu ?? false)
     }
 
+    var paragraphLayer: ReaderParagraphLayer? {
+        didSet { if oldValue !== paragraphLayer, isViewLoaded { refreshAnnotations() } }
+    }
+
     public func refreshAnnotations() {
         for cell in tableView.visibleCells {
             guard let scrollCell = cell as? MTSKReadScrollCell,
@@ -180,6 +185,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             let chapter = chapters[path.section]
             let slice = chapter.slices[path.row]
             scrollCell.textView.annotations = annotationProvider?(chapter, slice) ?? []
+            scrollCell.textView.setParagraphLayer(paragraphLayer, chapterID: chapter.chapterID, sourceID: chapter.sourceID,
+                                           range: slice.sourceUTF16Range)
         }
     }
 
@@ -1256,6 +1263,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         cell.textView.speakingColor = speakingColor
         cell.textView.attributedString = slice.attributedString
         cell.textView.annotations = annotationProvider?(chapter, slice) ?? []
+        cell.textView.setParagraphLayer(paragraphLayer, chapterID: chapter.chapterID, sourceID: chapter.sourceID,
+                                           range: slice.sourceUTF16Range)
         if let selection = activeSelection,
            selection.chapterIndex == chapter.chapterIndex,
            selection.sliceIndex == indexPath.row {

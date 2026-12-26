@@ -795,6 +795,7 @@ struct ReaderLayoutPresetSaveSheet: View {
                         }
                     }
                 }
+                .appReadableWidth(AppWideLayout.listWidth)
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .hidesNavigationBarCompat(isNavigationRoot: true)
@@ -1235,7 +1236,7 @@ struct ReaderLayoutPresetImportSheet: View {
                         } label: {
                             Text("导入并试用")
                                 .appChromeFont(size: 16, weight: .semibold)
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .frame(maxWidth: .infinity, minHeight: AppControlMetrics.minimumTouchTarget)
                         }
                         .foregroundStyle(XiangseStyle.accent)
                         .accessibilityIdentifier("reader.layoutPresetImport.importAndTry")
@@ -1245,7 +1246,7 @@ struct ReaderLayoutPresetImportSheet: View {
                         } label: {
                             Text("仅导入到方案库")
                                 .appChromeFont(size: 15, weight: .medium)
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .frame(maxWidth: .infinity, minHeight: AppControlMetrics.minimumTouchTarget)
                         }
                         .foregroundStyle(.primary)
                         .accessibilityIdentifier("reader.layoutPresetImport.importOnly")
@@ -1253,6 +1254,7 @@ struct ReaderLayoutPresetImportSheet: View {
                         Text("「导入并试用」会将参数应用到当前编辑草稿，实际生效仍由编辑器右上角「完成」决定。")
                     }
                 }
+                .appReadableWidth(AppWideLayout.listWidth)
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .hidesNavigationBarCompat(isNavigationRoot: true)
@@ -1372,15 +1374,14 @@ private struct LabeledContentRow: View {
     let value: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        AppAdaptivePair {
             Text(title)
-                .appChromeFont(size: 14, weight: .regular)
+                .appFont(size: 14)
                 .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
+        } second: {
             Text(value)
-                .appChromeFont(size: 14, weight: .regular)
+                .appFont(size: 14)
                 .foregroundStyle(.primary)
-                .multilineTextAlignment(.trailing)
         }
     }
 }

@@ -79,7 +79,8 @@ enum XBSRuleEvaluator {
         in node: Any,
         ruleKey: String,
         removeHtml: Bool,
-        context: XBSRuleContext
+        context: XBSRuleContext,
+        preserveEmptyList: Bool = false
     ) throws -> Any? {
         let commands = XBSRuleDivider.divide(rule)
         guard !commands.isEmpty else { return nil }
@@ -119,6 +120,8 @@ enum XBSRuleEvaluator {
                 }
             }
         }
+        // 保留备选路径的原有优先级。只有段评需要区分实际空数组和规则没有命中。
+        if preserveEmptyList, result is [Any] { return result }
         return isEmpty(result) ? nil : result
     }
 

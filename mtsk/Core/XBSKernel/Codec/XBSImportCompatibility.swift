@@ -26,7 +26,7 @@ enum XBSImportCompatibility {
     static func isXBSSourceObject(_ object: [String: Any]) -> Bool {
         guard object["sourceName"] is String, object["sourceUrl"] is String,
               !LegadoSourceAdapter.isLegadoSourceObject(object) else { return false }
-        return XBSActionID.allCases.contains { object[$0.rawValue] != nil }
+        return XBSActionID.allCases.contains { $0 != .paraCount && object[$0.rawValue] != nil }
     }
 
     /// 交给 `LegadoSourceAdapter.decodeBookSource` 前的副本：只补官方缺省、不改已有的值。

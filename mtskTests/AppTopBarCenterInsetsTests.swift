@@ -37,4 +37,21 @@ final class AppTopBarCenterInsetsTests: XCTestCase {
         XCTAssertEqual(insets.leading, 152)
         XCTAssertEqual(insets.trailing, 152)
     }
+
+    func testReaderHeaderKeepsImageBookmarkAndMoreClearOfTheTitle() {
+        let compact = AppTopBarCenterInsets.resolve(
+            barWidth: 308, leadingWidth: 44, trailingWidth: 136,
+            gap: 4, minimumSymmetricCenterWidth: 144
+        )
+        XCTAssertEqual(compact.leading, 48)
+        XCTAssertEqual(compact.trailing, 140)
+        XCTAssertEqual(308 - compact.leading - compact.trailing, 120)
+
+        let wide = AppTopBarCenterInsets.resolve(
+            barWidth: 720, leadingWidth: 44, trailingWidth: 136,
+            gap: 4, minimumSymmetricCenterWidth: 144
+        )
+        XCTAssertEqual(wide.leading, 140)
+        XCTAssertEqual(wide.trailing, 140)
+    }
 }

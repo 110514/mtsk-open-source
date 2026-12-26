@@ -114,8 +114,7 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
 /// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，按
 /// `RootNavigationMechanism.current` 选择驱动方式——iOS 16.x（含 16.4–16.7）把根栈绑定到
 /// `RootNavigationCoordinator.path`（path 驱动），目的地用值注册（见 `rootRouteDestination`）；
-/// iOS 17+ 普通 `NavigationStack`（目的地由 `compatibleNavigationDestination` 的 isPresented
-/// 驱动）；iOS 15 回退 `NavigationView`。
+/// iOS 17+ 普通 `NavigationStack`（原生可选路由绑定），iOS 15 回退 `NavigationView`。
 /// 背景：iOS 16 上 isPresented 包装不可靠——16.0–16.3 在主题重建视图 / 嵌套 / 栈 stale
 /// 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退 App 才能进）；16.4–16.7
 /// 在 `compatibleNavigationDestination(item:)` 里退回隐藏的 `NavigationLink(isActive:)`，
@@ -216,29 +215,19 @@ private struct RootHomeHeaderMetrics {
     var bookshelfBottomPadding: CGFloat { 0 }
     var bookshelfMinHeight: CGFloat { AppControlMetrics.homeBarHeight }
 
-    func modePickerWidth(count: Int) -> CGFloat {
+    var modePickerWidth: CGFloat {
         let reservedSideWidth = touchTarget * 2 + iconSpacing
         let available = normalizedWidth - bookshelfHorizontalPadding * 2 - reservedSideWidth * 2 - 4
-        let preferred = count > 2 ? Self.threeItemModePickerPreferredWidth : Self.twoItemModePickerPreferredWidth
-        return min(preferred, max(104, available))
+        return min(Self.twoItemModePickerPreferredWidth, max(104, available))
     }
 
-    /// 120pt fits two two-character Chinese titles; three items use tighter horizontal padding
-    /// so `书架 | 发现 | 统计` fits comfortably between the leading/trailing buttons.
+    /// 120pt fits two two-character Chinese titles (`书架 | 发现`).
     private static let twoItemModePickerPreferredWidth: CGFloat = {
         let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         let widest = [HomeMode.bookshelf, .discover]
             .map { ceil(($0.title as NSString).size(withAttributes: [.font: font]).width) }
             .max() ?? 0
         return max(120, (widest + 24) * 2)
-    }()
-
-    private static let threeItemModePickerPreferredWidth: CGFloat = {
-        let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
-        let widest = [HomeMode.bookshelf, .discover, .stats]
-            .map { ceil(($0.title as NSString).size(withAttributes: [.font: font]).width) }
-            .max() ?? 0
-        return max(168, (widest + 20) * 3)
     }()
 }
 
@@ -292,10 +281,6 @@ struct RootView: View {
     }
 
     @State private var homeMode: HomeMode = .bookshelf
-    /// 无悬浮栏模式下切入发现页时，底层继续保持进入前的非发现页（书架或统计），
-    /// 避免滑出过程中顶部按钮或内容跳变。
-    @State private var lastPeerHomeMode: HomeMode = .bookshelf
-    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
 
     /// 悬浮导航栏（沉浸顶栏 + 底部悬浮导航栏）开关。
     @AppStorage(HomeDockSettings.modeKey) private var homeDockModeRaw = HomeDockSettings.defaultMode.rawValue
@@ -319,9 +304,7 @@ struct RootView: View {
         return 1 - min(max(drawerOffset / menuWidth, 0), 1)
     }
 
-    private var visibleHomeModes: [HomeMode] {
-        showHomeReadingStats ? [.bookshelf, .discover, .stats] : [.bookshelf, .discover]
-    }
+    private var visibleHomeModes: [HomeMode] { [.bookshelf, .discover] }
     /// 书架删除先确认：移出会连带删掉阅读进度、书签和自定义封面，没有撤销。
     @State private var pendingBookshelfDeletion: BookshelfItemViewData?
     /// 发现页各入口共用的详情面板；支持右滑和下拉收起，关闭后回到发现页当前浏览位置。
@@ -743,7 +726,7 @@ struct RootView: View {
                 case .announcement:
                     AnnouncementPage()
                 case .about:
-                    AboutPage(viewModel: makeMeViewModel())
+                    AboutPage()
                 case .shelfGroups:
                     let counts = shelfCounts
                     BookshelfGroupManagerView(
@@ -997,9 +980,6 @@ struct RootView: View {
             }
         }
         .onChangeCompat(of: homeMode) { mode in
-            if mode == .bookshelf || mode == .stats {
-                lastPeerHomeMode = mode
-            }
             if mode == .bookshelf {
                 discoverViewModel.cancelActiveLoads()
             } else {
@@ -1008,14 +988,8 @@ struct RootView: View {
             }
         }
         .onChangeCompat(of: homeDockModeRaw) { _ in
-            if !homeDockEnabled, homeMode == .settings {
+            if !homeDockEnabled, homeMode == .settings || homeMode == .stats {
                 homeMode = .bookshelf
-            }
-        }
-        .onChangeCompat(of: showHomeReadingStats) { enabled in
-            if !enabled {
-                if homeMode == .stats { homeMode = .bookshelf }
-                if lastPeerHomeMode == .stats { lastPeerHomeMode = .bookshelf }
             }
         }
         .onChangeCompat(of: drawerMenuConfigurationJSON) { _ in
@@ -1283,38 +1257,26 @@ struct RootView: View {
             reduceMotion: reduceMotion
         )
         let isShowingDiscover = (page == .discover)
-        let peerPage: HomeMode = (page == .bookshelf || page == .stats) ? page : lastPeerHomeMode
 
         return ZStack(alignment: .topLeading) {
             Group {
                 if isStandaloneLegacy {
                     ZStack(alignment: .topLeading) {
-                        // 底层：书架 / 统计共用顶部段控栏；切入发现页时保持自身顶栏与书架状态并轻微左移视差。
+                        // 底层固定为书架（经典两段顶栏：书架 | 发现）；切入发现页时保持自身顶栏与书架状态并轻微左移视差。
                         VStack(spacing: 0) {
                             homeHeader(
-                                for: peerPage,
+                                for: .bookshelf,
                                 screenWidth: screenSize.width,
                                 isCoveredByDiscover: isShowingDiscover
                             )
 
-                            ZStack {
-                                bookshelfPageContent(
-                                    screenSize: screenSize,
-                                    topInset: 0,
-                                    bottomInset: bottomInset,
-                                    scrollHeader: nil
-                                )
-                                .opacity(peerPage == .bookshelf ? 1 : 0)
-                                .accessibilityHidden(peerPage != .bookshelf)
-                                .allowsHitTesting(
-                                    !isShowingDiscover && peerPage == .bookshelf
-                                        && drawerOffset < 0.5 && !isDrawerHorizontalDrag
-                                )
-
-                                if peerPage == .stats {
-                                    statsPageContent(bottomInset: bottomInset, topInset: 0, scrollHeader: nil)
-                                }
-                            }
+                            bookshelfPageContent(
+                                screenSize: screenSize,
+                                topInset: 0,
+                                bottomInset: bottomInset,
+                                scrollHeader: nil
+                            )
+                            .allowsHitTesting(!isShowingDiscover && drawerOffset < 0.5 && !isDrawerHorizontalDrag)
                         }
                         .frame(width: screenSize.width, height: pageHeight)
                         .offset(x: slidesDiscover && isShowingDiscover ? -screenSize.width * 0.22 : 0)
@@ -1476,8 +1438,7 @@ struct RootView: View {
     }
 
     private var visibleHomeDockItems: [HomeDockItemID] {
-        HomeDockConfiguration.decoded(from: dockConfigRaw)
-            .visibleItems(showsStats: showHomeReadingStats)
+        HomeDockConfiguration.decoded(from: dockConfigRaw).visibleItems
     }
 
     /// 书架/发现/统计共用的悬浮顶栏内容，不含背景（设置页直接在 `MeTabView` 内渲染具名 `HomeDockHeader`）。
@@ -1763,7 +1724,7 @@ struct RootView: View {
         isCoveredByDiscover: Bool,
         segmentAccessibilityIdentifier: ((HomeMode) -> String)? = nil
     ) -> some View {
-        let width = metrics.modePickerWidth(count: visibleHomeModes.count)
+        let width = metrics.modePickerWidth
         return Group {
             if isCoveredByDiscover {
                 HStack(spacing: 0) {
@@ -3797,7 +3758,8 @@ private struct BookshelfVideoReaderView: View {
 extension View {
     /// 根栈路由目的地注册：由 `RootNavigationMechanism.current` 决定。iOS 16.x 用值注册
     /// （`navigationDestination(for:)`，与 `PathBoundNavigationRoot` 的 path 驱动配对）；
-    /// iOS 17+ / iOS 15 维持 `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// iOS 17+ 直接绑定路由，避免每次重算根视图时重新构造布尔绑定、反复求值目的地。
+    /// iOS 15 仍沿用隐藏的 NavigationLink。
     /// iOS 16 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
     /// （点搜索、设置没反应，大退 App 才能进）；16.4–16.7 的兼容包装实际是隐藏的
     /// `NavigationLink(isActive:)`，与 NavigationStack 混用时代码驱动的 pop 会留下
@@ -3810,6 +3772,8 @@ extension View {
         if #available(iOS 16.0, *) {
             if RootNavigationMechanism.usesPathDrivenStack {
                 self.navigationDestination(for: AppRoute.self, destination: destination)
+            } else if #available(iOS 17.0, *) {
+                self.navigationDestination(item: route, destination: destination)
             } else {
                 self.compatibleNavigationDestination(item: route, destination: destination)
             }

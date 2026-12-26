@@ -141,6 +141,7 @@ struct VoicePackLoginSheet: View {
                     .disabled(isExecuting)
                 }
             }
+            .appSettingsSurface()
             .disabled(isExecuting)
             .navigationTitle("语音包登录配置")
             .navigationBarTitleDisplayMode(.inline)

@@ -17,13 +17,12 @@ struct CatalogReaderQuickActionLabel: View {
                 Text(title)
                     .appChromeFont(size: 13, weight: .medium)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.85)
             }
         }
         .foregroundStyle(foreground)
         .opacity(isDisabled ? 0.36 : 1)
         .padding(.horizontal, title == nil ? 0 : 7)
-        .frame(minWidth: 36, minHeight: 38)
-        .contentShape(Rectangle())
+        .appControlTarget()
     }
 }

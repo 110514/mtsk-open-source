@@ -158,6 +158,7 @@ struct SpeechRoleSettingsView: View {
                     if let error { Text(error).foregroundStyle(.secondary) }
                 }
             }
+            .appSettingsSurface()
             .navigationTitle("角色朗读")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
@@ -312,6 +313,7 @@ struct SpeechRoleSettingsView: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let notice {
                     Text(notice).font(.footnote)
@@ -543,6 +545,7 @@ private struct SpeechRoleAliasEditor: View {
                 }
                 if let errorMessage { Section { Text(errorMessage).foregroundStyle(.red) } }
             }
+            .appSettingsSurface()
             .navigationTitle("编辑别名")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -650,6 +653,7 @@ struct SpeechRoleEditor: View {
                     Section("角色") { roleFields }
                     Section { voiceFields } header: { Text("朗读声音") }
                 }
+                .appSettingsSurface()
                 .navigationTitle(isNarrator ? String(localized: "旁白声音") : String(localized: "角色声音"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

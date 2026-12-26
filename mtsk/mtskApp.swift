@@ -70,6 +70,7 @@ struct mtskApp: App {
         ReaderPopGestureMode.migrateComicPopGestureIfNeeded()
         DiscoverDisplayModePreference.migrateLegacyIfNeeded()
         HomeDockLegacyPreferences.migrateIfNeeded()
+        DrawerMenuConfiguration.migrateDefaultToolsIfNeeded()
         if !isUITesting, processInfo.environment["XCTestConfigurationFilePath"] == nil {
             AppInstallDefaults.applyIfNeeded(
                 defaults: .standard,

@@ -14,6 +14,16 @@ struct DetailBookshelfActionState: Equatable {
     let title: String
 }
 
+private extension View {
+    /// 保留每套主题的按钮轮廓与最小高度，允许翻译或动态字体占用第二行。
+    func detailActionTitle() -> some View {
+        lineLimit(2)
+            .multilineTextAlignment(.center)
+            .minimumScaleFactor(0.9)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// 仅排列已绑定的共享控件，隐藏条件与导航仍由详情页负责。
 private struct DetailActionSlots<Reading: View, Bookshelf: View, Catalog: View>: View {
     let order: [ThemeDetailAction]
@@ -68,10 +78,10 @@ struct BookDetailClassicBookshelfLabel: View {
         Text(state.title)
             .appFont(size: 16, weight: .medium)
             .foregroundStyle(Color.primary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .detailActionTitle()
             .frame(maxWidth: .infinity)
-            .frame(height: 48)
+            .padding(.vertical, AppSpacing.small)
+            .frame(minHeight: 48)
             .appGlass(in: Capsule(), fallback: Color(.secondarySystemFill), interactive: true)
             .contentShape(Capsule())
     }
@@ -84,10 +94,10 @@ struct BookDetailClassicReadingLabel: View {
         Text(state.title)
             .appFont(size: 16, weight: .semibold)
             .foregroundStyle(.white)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .detailActionTitle()
             .frame(maxWidth: .infinity)
-            .frame(height: 48)
+            .padding(.vertical, AppSpacing.small)
+            .frame(minHeight: 48)
             .appGlass(
                 in: Capsule(),
                 tint: state.canRead ? XiangseStyle.readerAccent : nil,
@@ -135,12 +145,12 @@ struct BookDetailInkReadingLabel: View {
                 .font(.system(size: 17, weight: .semibold))
             Text(state.title)
                 .appFont(size: 17, weight: .bold)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .detailActionTitle()
         }
         .foregroundStyle(Color.white)
         .frame(maxWidth: .infinity)
-        .frame(height: 54)
+        .padding(.vertical, AppSpacing.small)
+        .frame(minHeight: 54)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(state.canRead ? accent : Color(.systemGray4))
@@ -220,10 +230,10 @@ struct BookDetailDengxiaReadingLabel: View {
         Text(state.title)
             .appFont(size: 16, weight: .medium)
             .foregroundStyle(.white)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .detailActionTitle()
             .frame(maxWidth: .infinity)
-            .frame(height: 48)
+            .padding(.vertical, AppSpacing.small)
+            .frame(minHeight: 48)
             .background(Capsule().fill(state.canRead ? InkPaper.accent : Color(.systemGray3)))
             .contentShape(Capsule())
     }
@@ -236,10 +246,10 @@ struct BookDetailDengxiaBookshelfLabel: View {
         Text(state.title)
             .appFont(size: 15)
             .foregroundStyle(InkPaper.ink)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .detailActionTitle()
             .padding(.horizontal, 20)
-            .frame(height: 48)
+            .padding(.vertical, AppSpacing.small)
+            .frame(minHeight: 48)
             .background(Capsule().fill(InkPaper.surface.opacity(0.8)))
             .contentShape(Capsule())
     }
@@ -281,12 +291,12 @@ struct BookDetailYelanReadingLabel: View {
                 .font(.system(size: 17, weight: .semibold))
             Text(state.title)
                 .appFont(size: 16, weight: .bold)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .detailActionTitle()
         }
         .foregroundStyle(YelanStyle.buttonText)
         .frame(maxWidth: .infinity)
-        .frame(height: 52)
+        .padding(.vertical, AppSpacing.small)
+        .frame(minHeight: 52)
         .background(Capsule().fill(state.canRead ? YelanStyle.buttonFill : Color(.systemGray4)))
         .shadow(color: .black.opacity(0.3), radius: 12, x: 0, y: 6)
         .contentShape(Capsule())

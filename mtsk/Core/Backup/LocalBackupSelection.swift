@@ -129,6 +129,11 @@ enum LocalBackupSettingPartition {
         "mtsk.backup.noteOnlyAnnotationIDs.v1", annotationFieldPendingKey
     ]
 
+    /// 已下线的历史设置键：恢复旧版 `.mtskarchive` 备份时安全忽略，不触发未知键报错，也不写回本地。
+    static let retiredIgnoredKeys: Set<String> = [
+        "home.showReadingStatsTab"
+    ]
+
     static let annotationFieldPendingKey = "mtsk.backup.annotationFieldPending.v1"
     static let globalAppearanceKey = "reader.globalAppearance"
     static let legacyBookmarksKey = "reader.bookmarks"
@@ -197,6 +202,9 @@ enum LocalBackupSettingPartition {
                 raw = item
             }
 
+            if retiredIgnoredKeys.contains(raw.key) {
+                continue
+            }
             if excludedSensitiveOrTransientKeys.contains(raw.key) {
                 if rejectUnknownKeys {
                     throw ReaderError.storageFailure(String(localized: "备份包含不允许恢复的设置项：\(raw.key)"))

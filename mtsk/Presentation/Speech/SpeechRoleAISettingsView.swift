@@ -52,6 +52,7 @@ struct SpeechRoleAISettingsView: View {
                 .accessibilityIdentifier("speech.roles.ai.save")
             if let message { Text(message).foregroundStyle(.secondary) }
         }
+        .appSettingsSurface()
         .navigationTitle("AI 角色分析")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

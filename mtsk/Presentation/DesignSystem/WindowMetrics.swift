@@ -153,9 +153,14 @@ extension View {
 }
 
 enum AppWideLayout {
-    /// 书籍行列表的列：每列至少 380pt，所以 iPhone（≤ 440pt）永远一列，
-    /// iPad 竖屏两列、横屏 / 折叠屏展开三列。无列间距，行内自带分隔线。
-    static let bookRowColumns = [GridItem(.adaptive(minimum: 380), spacing: 0, alignment: .top)]
+    /// 搜索和发现共用列宽。实际排几列交给网格按容器尺寸决定。
+    static func feedColumnWidth(for typeSize: DynamicTypeSize, standard: CGFloat = 380) -> CGFloat {
+        if typeSize.isAccessibilitySize { return readableWidth }
+        if typeSize >= .xxLarge { return 460 }
+        return standard
+    }
+
+    static let feedWidth: CGFloat = 1_280
     /// 单栏正文页（详情、目录）的最大内容宽度。
     static let readableWidth: CGFloat = 720
     /// 设置类列表 / 表单页的最大宽度（iPad 设置 App 同款：窄栏居中，两侧留灰底）。
@@ -170,11 +175,20 @@ extension View {
 }
 
 extension View {
+    /// 分组页统一在外层约束可读宽度。每个主题只铺一次底色，不侵入表单的滚动区域与安全区。
+    @ViewBuilder
+    func appSettingsSurface() -> some View {
+        if AppSkinLayout.active.listSurface.isInk {
+            appReadableWidth(AppWideLayout.listWidth).inkScrollBackground()
+        } else {
+            appReadableListWidth()
+        }
+    }
+
     /// 分组列表 / 表单页：宽屏上限制宽度并居中，两侧补上分组底色，手机上无变化。
     /// iOS 16 不叠 ignoresSafeArea 底色（见 `appCanvasBackgroundCompat`），宽度约束照旧生效。
     func appReadableListWidth(_ maxWidth: CGFloat = AppWideLayout.listWidth) -> some View {
-        frame(maxWidth: maxWidth)
-            .frame(maxWidth: .infinity)
+        appReadableWidth(maxWidth)
             .appCanvasBackgroundCompat(InkPaper.groupedCanvas, legacyOnIOS15: false)
     }
 }

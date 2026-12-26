@@ -22,6 +22,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let mediaHTML: String
     let contentTitle: String
     let onInlineAction: ((String, String, String, String) -> Void)?
+    let paragraphLayer: ReaderParagraphLayer?
     let inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     let adjacentCandidates: [ReaderAdjacentChapterPageCandidate]
     let initialPage: Int
@@ -143,6 +144,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         mediaHTML: String = "",
         contentTitle: String = "",
         onInlineAction: ((String, String, String, String) -> Void)? = nil,
+        paragraphLayer: ReaderParagraphLayer? = nil,
         inlineMediaViewFactory: ReaderInlineMediaViewFactory? = nil,
         backgroundTheme: ReaderThemeOption? = nil,
         viewportInsets: UIEdgeInsets? = nil,
@@ -172,6 +174,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.mediaHTML = mediaHTML
         self.contentTitle = contentTitle
         self.onInlineAction = onInlineAction
+        self.paragraphLayer = paragraphLayer
         self.inlineMediaViewFactory = inlineMediaViewFactory
         self.backgroundTheme = backgroundTheme
         self.adjacentCandidates = adjacentCandidates
@@ -478,6 +481,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.defersAdjacentPagination = defersAdjacentPagination
         host.backgroundTheme = backgroundTheme
         host.onInlineAction = onInlineAction
+        host.paragraphLayer = paragraphLayer
         host.inlineMediaViewFactory = inlineMediaViewFactory
         host.turnPageType = turnPageType
         host.fontSize = fontSize

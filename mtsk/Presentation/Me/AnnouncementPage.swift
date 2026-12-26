@@ -59,9 +59,8 @@ struct AnnouncementPage: View {
                 .accessibilityIdentifier("announcement.website.copy")
             }
         }
-        .appReadableListWidth()
         .listStyle(.insetGrouped)
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("公告")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

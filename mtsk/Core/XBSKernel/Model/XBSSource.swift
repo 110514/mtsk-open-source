@@ -11,12 +11,13 @@
 
 import Foundation
 
-/// 香色的 11 个业务动作（白皮书 §4.1）。
+/// 香色的 11 个业务动作和仅用于章节段评的派生计数动作。
 enum XBSActionID: String, CaseIterable, Sendable {
     case searchBook
     case bookDetail
     case chapterList
     case chapterContent
+    case paraCount
     case bookWorld
     case shudanList
     case searchShudan
@@ -163,6 +164,9 @@ struct XBSSource: Sendable, Equatable {
 struct XBSActionConfig: Sendable, Equatable {
     let actionID: XBSActionID
     let raw: [String: SourceScalar]
+
+    // 段评复用书评动作 ID，只有派生的列表会逐项提取 content。
+    var isParagraphList = false
 
     subscript(key: String) -> SourceScalar? { raw[key] }
 
