@@ -766,6 +766,7 @@ enum MTSKReaderTypesettingPipeline {
         columnSize: CGSize,
         config: MTSKReaderTypesettingConfig,
         prewarmBoundary: ScrollPrewarmBoundary? = nil,
+        frameCache: MTSKReaderTextFrameCache? = nil,
         displayScale: CGFloat = 0,
         shouldCancel: () -> Bool = { false }
     ) -> ScrollChapterSliceResult? {
@@ -801,7 +802,7 @@ enum MTSKReaderTypesettingPipeline {
             width: columnSize.width,
             availableHeight: columnSize.height
         )
-        if let prewarmBoundary {
+        if let prewarmBoundary, let frameCache {
             let scale = displayScale > 0 ? displayScale : 1
             let alignedWidth = columnSize.width.isFinite ? (max(0, columnSize.width) * scale).rounded() / scale : 0
             if alignedWidth > 1 {
@@ -817,7 +818,7 @@ enum MTSKReaderTypesettingPipeline {
                     let rawHeight = idx < sliced.heights.count ? sliced.heights[idx] : 0
                     let alignedHeight = rawHeight.isFinite ? (max(0, rawHeight) * scale).rounded() / scale : 0
                     guard alignedHeight > 1 else { continue }
-                    MTSKReaderTextFrameCache.prewarm(
+                    frameCache.prewarm(
                         for: sliced.slices[idx].attributedString,
                         size: CGSize(width: alignedWidth, height: alignedHeight)
                     )
@@ -1121,7 +1122,7 @@ struct MTSKTextFramePrewarmItem: @unchecked Sendable {
 
 /// 非主执行域的 CoreText 帧构建与线程安全缓存：供滚动预热队列与主线程画布共用，
 /// 避免将后台构帧入口定义在 `@MainActor` 隔离的 `UIView` 子类内。
-enum MTSKReaderTextFrameCache {
+final class MTSKReaderTextFrameCache: @unchecked Sendable {
     private final class Entry: NSObject {
         weak var source: NSAttributedString?
         let rendered: MTSKRenderedTextFrame
@@ -1132,22 +1133,22 @@ enum MTSKReaderTextFrameCache {
         }
     }
 
-    private static let cache: NSCache<NSString, Entry> = {
+    private let cache: NSCache<NSString, Entry> = {
         let cache = NSCache<NSString, Entry>()
         cache.countLimit = 24
         return cache
     }()
 
-    private static func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
+    private func cacheKey(for attributedString: NSAttributedString, size: CGSize) -> NSString {
         "\(Int(bitPattern: Unmanaged.passUnretained(attributedString).toOpaque()))|\(Int((size.width * 2).rounded()))|\(Int((size.height * 2).rounded()))" as NSString
     }
 
-    static func isCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+    func isCached(for attributedString: NSAttributedString, size: CGSize) -> Bool {
         let key = cacheKey(for: attributedString, size: size)
         return cache.object(forKey: key)?.source === attributedString
     }
 
-    static func frame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+    func frame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
         let key = cacheKey(for: attributedString, size: size)
         if let cached = cache.object(forKey: key), cached.source === attributedString {
             return cached.rendered
@@ -1158,7 +1159,7 @@ enum MTSKReaderTextFrameCache {
     }
 
     @discardableResult
-    static func prewarm(for attributedString: NSAttributedString, size: CGSize) -> Bool {
+    func prewarm(for attributedString: NSAttributedString, size: CGSize) -> Bool {
         guard size.width > 1, size.height > 1, attributedString.length > 0 else { return false }
         let key = cacheKey(for: attributedString, size: size)
         if let cached = cache.object(forKey: key), cached.source === attributedString {
@@ -1169,11 +1170,11 @@ enum MTSKReaderTextFrameCache {
         return true
     }
 
-    static func removeAll() {
+    func removeAll() {
         cache.removeAllObjects()
     }
 
-    private static func buildFrame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
+    private func buildFrame(for attributedString: NSAttributedString, size: CGSize) -> MTSKRenderedTextFrame {
         let layout = MTSKHyphenatedLayout(attributedString)
         let framesetter = CTFramesetterCreateWithAttributedString(layout.text)
         let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)

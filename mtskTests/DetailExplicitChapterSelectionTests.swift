@@ -6,7 +6,7 @@ import XCTest
 final class DetailExplicitChapterSelectionTests: XCTestCase {
     private let bookID = "src-1::https://example.com/book/1"
 
-    func testExplicitChapterSelectionSurvivesDelayedCatalogSyncAndPersistsTarget() async {
+    func testExplicitChapterSelectionSurvivesDelayedCatalogSyncAndPersistsTarget() async throws {
         let chapters = makeChapters(count: 25)
         let savedAt = Date(timeIntervalSince1970: 1_700_000_000)
         let savedProgress = makeSavedProgress(chapter: chapters[2], updatedAt: savedAt)
@@ -38,7 +38,7 @@ final class DetailExplicitChapterSelectionTests: XCTestCase {
         XCTAssertEqual(store.currentChapter.title, "第20章")
         XCTAssertEqual(store.content?.cleanContent.contains("第20章正文"), true)
 
-        let saveTask = store.flushProgressSaveInBackground(
+        store.acceptConfirmedProgress(
             chapterID: store.currentChapter.id,
             chapterURL: store.currentChapter.url,
             chapterTitle: store.currentChapter.title,
@@ -55,8 +55,9 @@ final class DetailExplicitChapterSelectionTests: XCTestCase {
                 lineHeight: 1.5,
                 screenSize: ReaderScreenSize(width: 390, height: 844),
                 readingMode: .verticalScroll
-            )
+            ), deferWrite: true
         )
+        let saveTask = try XCTUnwrap(store.flushConfirmedProgressInBackground(notifyBookshelfWhenSaved: false))
         await saveTask.value
 
         let saved = try? await progressRepo.fetch(bookID: bookID)

@@ -15,6 +15,19 @@ enum ReaderSpeechFollowMode: Equatable {
     case browsing
 }
 
+/// 退场时只补采同一已确认切片内的变化，跨章、重排和夹紧帧仍由正常回报确认。
+final class ReaderViewportReader {
+    weak var host: MTSKReaderEngineHostViewController?
+
+    @MainActor
+    func sample(chapterID: String, pageIndex: Int) -> MTSKReadScrollContainer.ViewportSample? {
+        guard let host, !host.isRestoringClampedPosition,
+              let sample = host.scrollViewportSample,
+              sample.chapterID == chapterID, sample.pageIndex == pageIndex else { return nil }
+        return sample
+    }
+}
+
 struct ReaderRendererHost: View {
     let bookID: String
     let chapterID: String
@@ -95,6 +108,7 @@ struct ReaderRendererHost: View {
     var onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil
     var annotations: [BookAnnotationEntry] = []
     var onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil
+    var viewportReader: ReaderViewportReader? = nil
     var autoReadNavigation: ReaderAutoReadNavigation? = nil
 
     var body: some View {
@@ -181,6 +195,7 @@ struct ReaderRendererHost: View {
             onReadFromSelection: onReadFromSelection,
             annotations: annotations,
             onSelectionAction: onSelectionAction,
+            viewportReader: viewportReader,
             autoReadNavigation: autoReadNavigation
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)

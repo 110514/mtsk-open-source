@@ -93,6 +93,7 @@ struct LocalBookReaderView: View {
     @State private var chapter: Int
     @State private var progression: Double
     @StateObject private var preferences = ReaderPreferencesStore()
+    @State private var viewportReader = ReaderViewportReader()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @StateObject private var brightnessController = ReaderBrightnessController()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
@@ -1973,6 +1974,7 @@ struct LocalBookReaderView: View {
                     onToast: { showReaderToast($0) }
                 )
             },
+            viewportReader: viewportReader,
             autoReadNavigation: book.format == .pdf ? nil : ReaderAutoReadNavigation(
                 session: autoReadSession,
                 nextChapter: { index in (index + 1 < chapterCount) ? index + 1 : nil },
@@ -3717,10 +3719,18 @@ struct LocalBookReaderView: View {
         let savedChapter = rollback?.chapter ?? chapter
         let savedProgress = rollback?.progression ?? progression
         let savedPath = rollback?.resourcePath ?? resourcePath
-        let savedOffset = rollback?.textOffset ?? textOffset
         let shouldPersistSubline = rollback == nil
-        let savedLineFraction = (shouldPersistSubline && preferences.turnPageType == 3) ? currentLineOffsetFraction : nil
-        let savedHeaderOffset = (shouldPersistSubline && preferences.turnPageType == 3) ? currentChapterHeaderOffset : nil
+        var savedOffset = rollback?.textOffset ?? textOffset
+        var savedLineFraction = (shouldPersistSubline && preferences.turnPageType == 3) ? currentLineOffsetFraction : nil
+        var savedHeaderOffset = (shouldPersistSubline && preferences.turnPageType == 3) ? currentChapterHeaderOffset : nil
+        if shouldPersistSubline, preferences.turnPageType == 3, book.format != .pdf,
+           book.chapters.indices.contains(savedChapter), let content = paging.chapters[savedChapter],
+           let sample = viewportReader.sample(chapterID: localChapterID(savedChapter), pageIndex: visiblePage) {
+            let projection = filteredLocalContent(for: content, chapterIndex: savedChapter)
+            savedOffset = projection.sourceOffset(forDisplayOffset: sample.textOffset)
+            savedLineFraction = sample.lineOffsetFraction.map(Double.init)
+            savedHeaderOffset = sample.headerOffset.map(Double.init)
+        }
         let savedSignature = shouldPersistSubline ? currentLocalSublineLayoutSignature(forChapter: savedChapter) : nil
         let eventTime = Date()
         let updateSource = readingUpdateSource ?? actualReadingGate.progressSaveUpdateSource

@@ -12,6 +12,7 @@ import Foundation
 import UIKit
 
 public final class MTSKTextReadTV: UIView {
+    lazy var frameCache = MTSKReaderTextFrameCache()
     public var attributedString: NSAttributedString? {
         didSet {
             guard oldValue !== attributedString else { return }
@@ -197,7 +198,7 @@ public final class MTSKTextReadTV: UIView {
         let id = ReaderPerformance.begin("TextFrameBuild")
         defer { ReaderPerformance.end("TextFrameBuild", id: id) }
 
-        let resolved = MTSKReaderTextFrameCache.frame(for: attributedString, size: bounds.size)
+        let resolved = frameCache.frame(for: attributedString, size: bounds.size)
         self.frameRef = resolved.frame
         self.laidOutLines = resolved.laidOutLines
         self.drawsLinesIndividually = resolved.drawsLinesIndividually
