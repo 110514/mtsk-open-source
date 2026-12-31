@@ -38,14 +38,15 @@ struct TTSProfileStoreUnknownKindTests {
             secureStore: credentials,
             consentStore: consentStore
         )
-        return TTSProfileStore(
+        let store = TTSProfileStore(
             defaults: defaults,
-            session: session,
             premiumGateProvider: { nil },
             secureStore: credentials,
             consentStore: consentStore,
             officialServiceConfiguredProvider: { false }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
+        return store
     }
 
     /// 把已编码的 profile 数组解成可改写的 JSON 对象数组，便于塞入未知 kind 条目。

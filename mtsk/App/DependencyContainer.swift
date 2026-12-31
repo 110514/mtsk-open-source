@@ -51,6 +51,10 @@ final class DependencyContainer: ObservableObject {
                 }
             }
         )
+        // 配置层不再持有会话：装配完成后绑定一次提交回调（弱捕获），并立即应用当前完整快照。
+        TTSProfileStore.shared.bindSessionSync { [weak session] snapshot in
+            session?.applyProfileSnapshot(snapshot)
+        }
     }
 
     private lazy var syncLocalReadingProgressFromReadAloudUseCase = SyncLocalReadingProgressFromReadAloudUseCase(library: localBookLibrary)

@@ -84,7 +84,11 @@ final class TTSProfileStore: ObservableObject {
     ]
 
     private let defaults: UserDefaults
-    private let session: ReadAloudSessionStore?
+    /// 装配层注入的一次提交完成回调（弱捕获会话，配置层不再持有会话实例，也不回退 `.shared`）。
+    private var sessionSyncHandler: (@MainActor (SessionSyncSnapshot) -> Void)?
+    /// 启动/恢复迁移待随下一次提交快照转交会话的可选倍速（只交付一次）。
+    private var pendingMigratedPlaybackRate: Float?
+    private var pendingMigratedPlaybackRateOverridesExisting = false
     private let archiveInstaller: VoicePackArchiveInstaller
     private let premiumGateProvider: @MainActor () -> PremiumGate?
     private let secureStore: any SecureCredentialStoring
@@ -274,7 +278,6 @@ final class TTSProfileStore: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
-        session: ReadAloudSessionStore? = nil,
         archiveInstaller: VoicePackArchiveInstaller = .shared,
         premiumGateProvider: @escaping @MainActor () -> PremiumGate? = { PremiumGate.current },
         secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
@@ -282,7 +285,6 @@ final class TTSProfileStore: ObservableObject {
         officialServiceConfiguredProvider: @escaping @Sendable () -> Bool = { OfficialReaderSpeechWebsite.isConfigured() }
     ) {
         self.defaults = defaults
-        self.session = session
         self.archiveInstaller = archiveInstaller
         self.premiumGateProvider = premiumGateProvider
         self.secureStore = secureStore
@@ -376,12 +378,10 @@ final class TTSProfileStore: ObservableObject {
         if !preserveStoredProfilesOnInit {
             _ = saveProfilesToDisk()
         }
-        if let migratedRate = legacyMigration.migratedPlaybackRate,
-           session != nil || defaults === UserDefaults.standard {
-            let targetSession = session ?? .shared
-            if abs(targetSession.playbackRate - 1.0) < 0.001 {
-                targetSession.playbackRate = migratedRate
-            }
+        // 迁移值属于当前 store（隔离 defaults 实例同样生效）；是否应用到会话由绑定后的发布与应用条件决定。
+        if let migratedRate = legacyMigration.migratedPlaybackRate {
+            pendingMigratedPlaybackRate = migratedRate
+            pendingMigratedPlaybackRateOverridesExisting = false
         }
         syncActiveProfileToSession()
     }
@@ -417,8 +417,9 @@ final class TTSProfileStore: ObservableObject {
             }
         }
         suppressSessionSync = false
-        if let rate = restored.migratedPlaybackRate, session != nil || defaults === UserDefaults.standard {
-            (session ?? .shared).playbackRate = rate
+        if let rate = restored.migratedPlaybackRate {
+            pendingMigratedPlaybackRate = rate
+            pendingMigratedPlaybackRateOverridesExisting = true
         }
         syncActiveProfileToSession(forceReconfigure: true)
     }
@@ -966,11 +967,19 @@ final class TTSProfileStore: ObservableObject {
 
     nonisolated static let didDeleteOfflineVoicePackNotification = Notification.Name("com.mantou.mtsk.didDeleteOfflineVoicePack")
 
-    /// 一次完整设置提交结束后的同步载荷：最终有效快照、可用列表与强制刷新标记。
+    /// 一次完整设置提交结束后的同步载荷：最终有效快照、可用列表、强制刷新标记与可选迁移倍速。
     struct SessionSyncSnapshot: Equatable {
         var profile: TTSProviderProfile
         var availableProfiles: [TTSProviderProfile]
         var forceReconfigure: Bool
+        var migratedPlaybackRate: Float? = nil
+        var migratedPlaybackRateOverridesExisting: Bool = false
+    }
+
+    /// 由应用装配层绑定一次提交完成回调；绑定后立即在主线程应用当前完整快照（含待交付的迁移倍速）。
+    func bindSessionSync(_ handler: @escaping @MainActor (SessionSyncSnapshot) -> Void) {
+        sessionSyncHandler = handler
+        applySessionSyncSnapshot(sessionSyncSnapshot(forceReconfigure: false))
     }
 
     /// 批量更新（如保存设置涉及多个字段/配置项）期间暂缓逐字段发布，提交结束后统一发布一次。
@@ -985,17 +994,19 @@ final class TTSProfileStore: ObservableObject {
         SessionSyncSnapshot(
             profile: activeProfile,
             availableProfiles: profiles,
-            forceReconfigure: forceReconfigure
+            forceReconfigure: forceReconfigure,
+            migratedPlaybackRate: pendingMigratedPlaybackRate,
+            migratedPlaybackRateOverridesExisting: pendingMigratedPlaybackRateOverridesExisting
         )
     }
 
-    /// 配置层唯一的提交发布出口：把最终有效快照、可用列表与强制刷新标记一次性交给会话。
+    /// 配置层唯一的提交发布出口：把最终有效快照、可用列表与强制刷新标记一次性交给装配层绑定的会话回调。
+    /// 未绑定时不发布（不再隐式回落到 `.shared` 单例）。
     func applySessionSyncSnapshot(_ snapshot: SessionSyncSnapshot) {
-        (session ?? .shared).switchProfile(
-            snapshot.profile,
-            forceReconfigure: snapshot.forceReconfigure,
-            availableProfiles: snapshot.availableProfiles
-        )
+        guard let sessionSyncHandler else { return }
+        sessionSyncHandler(snapshot)
+        pendingMigratedPlaybackRate = nil
+        pendingMigratedPlaybackRateOverridesExisting = false
     }
 
     func syncActiveProfileToSession(forceReconfigure: Bool = false) {

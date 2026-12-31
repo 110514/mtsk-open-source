@@ -257,10 +257,11 @@ struct ReadAloudSessionRecoveryTests {
             secureStore: credentials, consentStore: consent
         )
         let store = TTSProfileStore(
-            defaults: defaults, session: session, premiumGateProvider: { gate },
+            defaults: defaults, premiumGateProvider: { gate },
             secureStore: credentials, consentStore: consent,
             officialServiceConfiguredProvider: { false }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
         #expect(store.activeProfileID == custom.id)
         #expect(store.revertLockedProfileAfterDowngrade())
         #expect(store.activeProfileID == TTSProviderProfile.defaultSystem.id)

@@ -179,8 +179,13 @@ final class ReadAloudSessionStore: ObservableObject {
         playbackRate = rate
     }
 
-    /// 应用一次配置快照：把最终有效配置、可用列表与强制刷新标记交给唯一 `switchProfile` 入口。
+    /// 应用一次配置快照：可选迁移倍速按各自条件交付，再把最终有效配置、可用列表与强制刷新标记
+    /// 交给唯一 `switchProfile` 入口。由装配层在绑定 `TTSProfileStore.bindSessionSync` 时调用。
     func applyProfileSnapshot(_ snapshot: TTSProfileStore.SessionSyncSnapshot) {
+        if let rate = snapshot.migratedPlaybackRate,
+           snapshot.migratedPlaybackRateOverridesExisting || abs(playbackRate - 1.0) < 0.001 {
+            setPlaybackRate(rate)
+        }
         switchProfile(
             snapshot.profile,
             forceReconfigure: snapshot.forceReconfigure,
