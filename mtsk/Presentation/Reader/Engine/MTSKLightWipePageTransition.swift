@@ -157,6 +157,8 @@ final class MTSKLightWipeLayerCoordinator {
         var cachedPeakAlpha: CGFloat?
     }
 
+    static let beamLayerName = "MTSKLightWipeBeamLayer"
+
     private static let transitionEpsilon: CGFloat = 0.0005
     private static let maskCGColors: [CGColor] = MTSKLightWipeTransitionSpec.maskAlphas.map {
         UIColor.black.withAlphaComponent($0).cgColor
@@ -365,6 +367,14 @@ final class MTSKLightWipeLayerCoordinator {
         maskLayer.endPoint = endPoint
     }
 
+    func beamLayer(on page: UIView) -> CALayer? {
+        existingBeamLayer(on: page)
+    }
+
+    private func existingBeamLayer(on page: UIView) -> BeamGradientLayer? {
+        page.layer.sublayers?.first(where: { $0 is BeamGradientLayer }) as? BeamGradientLayer
+    }
+
     private func applyBeamLayer(
         on page: UIView,
         isHighlight: Bool,
@@ -376,10 +386,11 @@ final class MTSKLightWipeLayerCoordinator {
         opacity: Float
     ) {
         let beamLayer: BeamGradientLayer
-        if let existing = page.layer.sublayers?.first(where: { $0 is BeamGradientLayer }) as? BeamGradientLayer {
+        if let existing = existingBeamLayer(on: page) {
             beamLayer = existing
         } else {
             let created = BeamGradientLayer()
+            created.name = Self.beamLayerName
             created.type = .axial
             created.zPosition = 999
             page.layer.addSublayer(created)
@@ -404,7 +415,7 @@ final class MTSKLightWipeLayerCoordinator {
     }
 
     private func hideBeamLayer(on page: UIView) {
-        guard let beam = page.layer.sublayers?.first(where: { $0 is BeamGradientLayer }) as? BeamGradientLayer else {
+        guard let beam = existingBeamLayer(on: page) else {
             return
         }
         beam.isHidden = true
