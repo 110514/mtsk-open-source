@@ -194,7 +194,8 @@ struct AudioPlaybackControllerCommandSequenceTests {
         // 同版本真机已验证通过。因此 CI 全程观测不到首个真实信号时把该断言记为已知问题，
         // 非 CI 环境等不到信号仍按真实失败处理。
         // 注意：模拟器无实时音频输出，可能在极短时间内一次性回调完整段语音（run 53003109446 起播即
-        // 收到 7 个范围、暂停/恢复后不再续报），所以范围连续性由下方可控合成器用例确定性门禁。
+        // 收到 7 个范围、暂停/恢复后不再续报）。CI 下真实续报降级为已知问题（覆盖缺口，不算通过）；
+        // 非 CI 保留真实续报硬断言；范围门线本身另由下方可控合成器用例确定性覆盖。
         let firstRangeObserved = await waitUntil(
             "系统语音开始回调范围",
             timeout: 20.0,
@@ -225,9 +226,35 @@ struct AudioPlaybackControllerCommandSequenceTests {
         controller.resume()
         #expect(controller.isPlaying)
         #expect(states == [true, false, true])
-        // 恢复后的范围续报不在真实语音上等待：模拟器无实时音频输出时整段语音会瞬间回调完，
-        // 暂停/恢复时序本身不可靠（真机已验证通过）；该范围连续性门禁由下方
-        // `systemSpeechRangeGateMapsOffsetsAndFiltersPauseResumeStop` 用可控合成器事件源严格断言。
+        if firstRangeObserved {
+            // 非 CI：真实起播已观测到信号，恢复后必须继续收到逐字范围，超时即真实回归（硬门禁）。
+            // CI：模拟器无实时音频输出，整段语音可能瞬间回调完导致恢复后无新增范围
+            // （基线 run 53003109446：起播 7 个恢复仍 7）；此时记为已知问题并明确标记为覆盖缺口，
+            // 不等于真实续报通过；发布前须用当前签名候选真机验证实际朗读与暂停后恢复。
+            let resumedWithRanges = await waitUntil(
+                "恢复后继续收到后续范围",
+                recordTimeoutIssue: false
+            ) { ranges.count > rangesAtPause }
+            if resumedWithRanges {
+                #expect(ranges.count > rangesAtPause)
+            } else if isCI {
+                withKnownIssue(
+                    "CI 模拟器无法验证真实系统语音暂停恢复续报（覆盖缺口，需当前签名候选真机验证）",
+                    isIntermittent: true
+                ) {
+                    #expect(ranges.count > rangesAtPause)
+                }
+            } else {
+                Issue.record("等待超时：恢复后继续收到后续范围")
+                #expect(ranges.count > rangesAtPause)
+            }
+        } else if isCI {
+            withKnownIssue("CI 模拟器全程无系统语音逐字回调（覆盖缺口，基线 run 52989920070；需真机验证）", isIntermittent: true) {
+                #expect(ranges.count > rangesAtPause)
+            }
+        } else {
+            Issue.record("等待超时：恢复后继续收到后续范围")
+        }
 
         controller.seek(to: 5)
         controller.setRate(1.5)
