@@ -30,6 +30,9 @@ protocol XBSWebViewLoading: Sendable {
 struct XBSWebViewResponse: Sendable, Equatable {
     let data: Data
     let finalURL: String
+    /// 首页触发 `didFailProvisionalNavigation` 后的 1 秒兜底结果：保留香色原版降级语义，
+    /// 但传输层不得将可能为空壳的兜底页面写入长效磁盘缓存。
+    var isProvisionalFailureFallback = false
 }
 
 enum XBSWebViewError: Error, Equatable, LocalizedError {
@@ -51,6 +54,14 @@ enum XBSWebViewTiming {
     static let overall: TimeInterval = 60
     /// 首页加载失败（`didFailProvisionalNavigation`）后，隔这么久再收尾。
     static let afterProvisionalFailure: TimeInterval = 1
+    /// 普通页（非嗅探）主文档 `DOMContentLoaded` 后的宽限秒数：第三方慢子资源拖住 `didFinish` 时，
+    /// 宽限到期即按 `scriptDelay` 正常收尾，避免干等 60 秒总超时。
+    static let afterDOMContentLoaded: TimeInterval = 3
+
+    /// 普通页主文档就绪后的收尾等待：宽限 + 书源声明的 `scriptDelay`。
+    static func domReadyFallbackDelay(scriptDelay: TimeInterval) -> TimeInterval {
+        afterDOMContentLoaded + max(scriptDelay.isFinite ? scriptDelay : 0, 0)
+    }
 }
 
 enum XBSWebViewURLDecision: Equatable {
@@ -163,6 +174,11 @@ enum XBSWebViewScripts {
         """#
     }
 
+    /// 普通页（非嗅探）在主文档解析完毕（`WKUserScriptInjectionTime.atDocumentEnd`）时回传一次就绪信号。
+    static func domReadyReporter(handler: String) -> String {
+        "try{window.webkit.messageHandlers[\(literal(handler))].postMessage(1);}catch(_){}"
+    }
+
     private static func literal(_ text: String) -> String {
         (try? JSONSerialization.data(withJSONObject: [text], options: [.withoutEscapingSlashes]))
             .map { String(String(decoding: $0, as: UTF8.self).dropFirst().dropLast()) } ?? "\"\""
@@ -170,7 +186,23 @@ enum XBSWebViewScripts {
 }
 
 enum XBSWebViewContentRules {
-    /// 嗅探池的子资源在原版里也过跳过名单；这里没有底层拦截，折成内容规则交给 WebKit 拦。
+    /// 组装一次 WebView 请求需要装载的全部 `WKContentRuleList` JSON：
+    /// - 书源显式/默认 `contentRules` 照常装载；
+    /// - 黑名单 `skipURLs` 在普通页与嗅探页都拦截子资源，避免慢/被墙的广告统计脚本拖死 `didFinish`；
+    /// - 白名单 `skipURLsUnless` 仅在嗅探模式生效，避免误拦普通页面自身脚本或文档。
+    static func compiledRules(for options: XBSWebViewOptions) -> [String] {
+        var rules: [String] = []
+        if let contentRules = options.contentRules { rules.append(contentRules) }
+        if let skip = skipRules(
+            skipURLs: options.skipURLs,
+            skipURLsUnless: options.sniff ? options.skipURLsUnless : []
+        ) {
+            rules.append(skip)
+        }
+        return rules
+    }
+
+    /// 把跳过名单折成内容规则交给 WebKit 拦截子资源。
     /// 规则的 `url-filter` 只认 ASCII，非 ASCII 的项（网址里本来就是百分号编码，原版也匹配不到）不进规则。
     static func skipRules(skipURLs: [String], skipURLsUnless: [String]) -> String? {
         func filter(_ item: String) -> [String: Any]? {

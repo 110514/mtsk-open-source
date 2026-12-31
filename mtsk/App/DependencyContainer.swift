@@ -377,11 +377,24 @@ final class DependencyContainer: ObservableObject {
         )
     }()
 
-    /// 清除指定书源（含同站同步的新增 XBS 书源）在 XBS 磁盘缓存中的历史响应，避免登录后复用未登录态响应。
+    /// 清除指定书源（含同站同步的新增 XBS 书源）在 XBS 磁盘缓存中的历史响应，避免登录后或重导后复用过期响应。
     func invalidateXBSResponseCache(for sources: [StoredSource]) {
         for source in sources where SourceRuntimeEngine.isNativeXiangse(source.normalized.ruleEngine) {
-            xbsKernelService.transport.invalidateAllCache(forCookieOwnerKey: source.cookiePartitionKey)
+            XBSResponseCache.shared.removeAll(forOwnerKey: source.cookiePartitionKey)
         }
+    }
+
+    /// 按摘要列表清除被删 XBS 书源的磁盘响应缓存，不唤醒惰性网络/WebView 运行时。
+    func invalidateXBSResponseCache(for summaries: [SourceSummary]) {
+        for summary in summaries where summary.format == .xiangse {
+            let key = XBSSourcePartition.cookieKey(sourceUrl: summary.sourceURL, alias: summary.alias)
+            XBSResponseCache.shared.removeAll(forOwnerKey: key)
+        }
+    }
+
+    /// 清除全部 XBS 书源分区的磁盘响应缓存（用于设置页清理正文/全部缓存）。
+    func invalidateAllXBSResponseCache() {
+        XBSResponseCache.shared.removeAll()
     }
 
     /// 搜索框联想词（原生香色书源的 `relatedWord`）。
@@ -454,7 +467,10 @@ final class DependencyContainer: ObservableObject {
             jsSourceExtractor: JSSourceConfigExtractor(
                 runtime: javaScriptRuntime,
                 timeout: environment.javaScriptTimeout
-            )
+            ),
+            onSourceMutated: { [weak self] stored in
+                self?.invalidateXBSResponseCache(for: [stored])
+            }
         )
     }()
 

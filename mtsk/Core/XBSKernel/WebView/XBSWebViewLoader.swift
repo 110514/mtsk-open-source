@@ -119,7 +119,7 @@ final class XBSWebViewLoader: XBSWebViewLoading {
         #endif
         defer {
             webView.navigationDelegate = nil
-            userContent.removeScriptMessageHandler(forName: session.resourceHandler)
+            userContent.removeScriptMessageHandler(forName: session.messageHandler)
             userContent.removeAllUserScripts()
             userContent.removeAllContentRuleLists()
             webView.removeFromSuperview()
@@ -133,22 +133,21 @@ final class XBSWebViewLoader: XBSWebViewLoading {
             await runner.syncCookiesToWebViewStore(for: url, dataStore: dataStore, owner: owner)
         }
 
-        var rules: [String] = []
-        if let contentRules = request.options.contentRules { rules.append(contentRules) }
-        if request.options.sniff, let skip = XBSWebViewContentRules.skipRules(
-            skipURLs: request.options.skipURLs, skipURLsUnless: request.options.skipURLsUnless
-        ) {
-            rules.append(skip)
-        }
-        for json in rules {
+        for json in XBSWebViewContentRules.compiledRules(for: request.options) {
             if let list = await ruleList(json) { userContent.add(list) }
         }
         if request.options.sniff, policy.sourceRegex != nil {
             userContent.addUserScript(WKUserScript(
-                source: XBSWebViewScripts.resourceReporter(handler: session.resourceHandler),
+                source: XBSWebViewScripts.resourceReporter(handler: session.messageHandler),
                 injectionTime: .atDocumentStart, forMainFrameOnly: false
             ))
-            userContent.add(session, name: session.resourceHandler)
+            userContent.add(session, name: session.messageHandler)
+        } else if !request.options.sniff, request.options.sourceRegex == nil {
+            userContent.addUserScript(WKUserScript(
+                source: XBSWebViewScripts.domReadyReporter(handler: session.messageHandler),
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+            userContent.add(session, name: session.messageHandler)
         }
 
         let start: XBSWebViewSession.Start
@@ -266,7 +265,7 @@ final class XBSWebViewSlots {
 @MainActor
 final class XBSWebViewSession: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// A queued message from the previous document cannot finish this request.
-    let resourceHandler = "xbsResource" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    let messageHandler = "xbsMsg" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
     enum Start {
         case get(URLRequest)
         /// 先打开以目标网址为基准的空白页（同源，Cookie 照带），再执行表单提交脚本。
@@ -282,8 +281,10 @@ final class XBSWebViewSession: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var finished = false
     private var completing = false
     private var openingBlankPage = false
+    private var failedProvisionalNavigation = false
     private var postScript: String?
     private var timers: [Task<Void, Never>] = []
+    private var domReadyTimer: Task<Void, Never>?
     private var responseURL: String?
     private var fallbackURL = ""
 
@@ -321,20 +322,34 @@ final class XBSWebViewSession: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     // MARK: - 收尾
 
-    private func schedule(after seconds: TimeInterval) {
-        timers.append(Task { @MainActor [weak self] in
+    private func makeTimer(after seconds: TimeInterval) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(min(max(seconds.isFinite ? seconds : 0, 0), 600) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.complete()
-        })
+        }
+    }
+
+    private func schedule(after seconds: TimeInterval) {
+        timers.append(makeTimer(after: seconds))
+    }
+
+    private func cancelDOMReadyTimer() {
+        domReadyTimer?.cancel()
+        domReadyTimer = nil
+    }
+
+    private func cancelAllTimers() {
+        cancelDOMReadyTimer()
+        timers.forEach { $0.cancel() }
+        timers.removeAll()
     }
 
     /// `onLoadCompletion`：先撤掉其余的收尾计时，只收一次尾（等脚本结果期间仍可能被嗅探抢先交卷）。
     private func complete() {
         guard !finished, !completing, let webView else { return }
         completing = true
-        timers.forEach { $0.cancel() }
-        timers.removeAll()
+        cancelAllTimers()
         webView.navigationDelegate = nil
         if options.sourceRegex != nil {
             finish(.failure(XBSWebViewError.sniffMissed))
@@ -359,23 +374,38 @@ final class XBSWebViewSession: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private func finish(_ result: Result<Data, Error>) {
         guard !finished else { return }
         finished = true
-        timers.forEach { $0.cancel() }
-        timers.removeAll()
+        cancelAllTimers()
         let finalURL = responseURL ?? webView?.url?.absoluteString ?? fallbackURL
         webView?.stopLoading()
         let continuation = continuation
         self.continuation = nil
-        continuation?.resume(with: result.map { XBSWebViewResponse(data: $0, finalURL: finalURL) })
+        let isProvisionalFailureFallback = failedProvisionalNavigation
+        continuation?.resume(with: result.map {
+            XBSWebViewResponse(data: $0, finalURL: finalURL, isProvisionalFailureFallback: isProvisionalFailureFallback)
+        })
     }
 
-    // MARK: - 嗅探消息
+    // MARK: - 脚本消息（嗅探命中 / 普通页主文档 DOM 就绪）
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard !finished, message.name == resourceHandler, let url = message.body as? String else { return }
-        if policy.decide(url) == .matched { finish(matchedURL: url) }
+        guard !finished, message.name == messageHandler else { return }
+        if options.sourceRegex != nil {
+            if let url = message.body as? String, policy.decide(url) == .matched {
+                finish(matchedURL: url)
+            }
+            return
+        }
+        guard !openingBlankPage, !completing, domReadyTimer == nil else { return }
+        domReadyTimer = makeTimer(after: XBSWebViewTiming.domReadyFallbackDelay(scriptDelay: options.scriptDelay))
     }
 
     // MARK: - 导航
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        // 页面在 DOM 就绪后触发主框架新跳转（如客户端重定向 / JS Challenge）时，取消旧页宽限计时，等新页就绪。
+        guard !openingBlankPage, navigation !== initialNavigation else { return }
+        cancelDOMReadyTimer()
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard !finished else { return .cancel }
@@ -407,12 +437,15 @@ final class XBSWebViewSession: NSObject, WKNavigationDelegate, WKScriptMessageHa
             if let postScript { webView.evaluateJavaScript(postScript) { _, _ in } }
             return
         }
+        cancelDOMReadyTimer()
         webView.navigationDelegate = nil
         schedule(after: options.scriptDelay)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard !openingBlankPage, initialNavigation == nil || initialNavigation === navigation else { return }
+        failedProvisionalNavigation = true
+        cancelDOMReadyTimer()
         webView.navigationDelegate = nil
         schedule(after: XBSWebViewTiming.afterProvisionalFailure)
     }

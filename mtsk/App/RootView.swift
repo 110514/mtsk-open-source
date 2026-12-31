@@ -505,7 +505,10 @@ struct RootView: View {
                 replaySourceWorkflowUseCase: container.replaySourceWorkflowUseCase,
                 discoverEntryResolver: container.discoverEntryResolver,
                 sourceCheckService: container.sourceCheckService,
-                checkCoordinator: container.sourceCheckCoordinator
+                checkCoordinator: container.sourceCheckCoordinator,
+                onInvalidateXBSResponseCache: { [weak container] summaries in
+                    container?.invalidateXBSResponseCache(for: summaries)
+                }
             )
         )
         _searchViewModelHolder = StateObject(
@@ -3210,7 +3213,10 @@ struct RootView: View {
                 comicPipeline: container.comicImagePipeline,
                 decodedImages: .shared
             ),
-            premiumGate: container.premiumGate
+            premiumGate: container.premiumGate,
+            onClearXBSResponseCache: { [weak container] in
+                container?.invalidateAllXBSResponseCache()
+            }
         )
     }
 
