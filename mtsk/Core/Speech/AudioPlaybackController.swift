@@ -483,6 +483,19 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         }
     }
 
+    /// 队列速率配置统一入口（iOS 16+ `defaultRate` 决定续播/恢复默认速率；旧系统由 playImmediately/rate 决定）。
+    private func configureQueueRate(_ rate: Float, on player: AVQueuePlayer) {
+        if #available(iOS 16.0, *) {
+            player.defaultRate = rate
+        }
+    }
+
+    /// 以指定速率立即起播队列；`isPlaying` 与恢复确认观察仍由各调用点按原时序处理。
+    private func startQueuePlayback(_ player: AVQueuePlayer, rate: Float) {
+        configureQueueRate(rate, on: player)
+        player.playImmediately(atRate: rate)
+    }
+
     private func playQueuedFile(at url: URL, rate: Float) throws {
         let duration = try readAudioFileDuration(at: url)
         let item = AVPlayerItem(url: url)
@@ -491,9 +504,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
 
         let player = AVQueuePlayer(items: [item])
         player.automaticallyWaitsToMinimizeStalling = false
-        if #available(iOS 16.0, *) {
-            player.defaultRate = rate
-        }
+        configureQueueRate(rate, on: player)
 
         self.queuePlayer = player
         self.currentQueueItem = item
@@ -660,10 +671,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             .warning
         )
         ensureAudioSessionActive()
-        if #available(iOS 16.0, *) {
-            queue.defaultRate = currentRate
-        }
-        queue.playImmediately(atRate: currentRate)
+        startQueuePlayback(queue, rate: currentRate)
         scheduleQueueRecoveryConfirmation()
     }
 
@@ -676,10 +684,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
               queue.timeControlStatus == .paused else { return }
         onDiagnosticEvent?("queueReadyResume", .warning)
         ensureAudioSessionActive()
-        if #available(iOS 16.0, *) {
-            queue.defaultRate = currentRate
-        }
-        queue.playImmediately(atRate: currentRate)
+        startQueuePlayback(queue, rate: currentRate)
         scheduleQueueRecoveryConfirmation()
     }
 
@@ -891,12 +896,10 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             upcomingQueueEntries.removeFirst()
             currentQueueItem = next.item
             currentQueueDuration = next.duration
-            if #available(iOS 16.0, *) {
-                player.defaultRate = currentRate
-            }
+            configureQueueRate(currentRate, on: player)
             if isPlaying, player.currentItem != nil {
                 if player.timeControlStatus == .paused {
-                    player.playImmediately(atRate: currentRate)
+                    startQueuePlayback(player, rate: currentRate)
                     scheduleQueueRecoveryConfirmation()
                 } else {
                     player.rate = currentRate
@@ -988,10 +991,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
                 isPlaying = false
                 return
             }
-            if #available(iOS 16.0, *) {
-                player.defaultRate = currentRate
-            }
-            player.playImmediately(atRate: currentRate)
+            startQueuePlayback(player, rate: currentRate)
             isPlaying = true
             scheduleQueueRecoveryConfirmation()
         } else if let player = audioPlayer, !player.isPlaying {
@@ -1076,9 +1076,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         self.currentRate = rate
         audioPlayer?.rate = rate
         if let player = queuePlayer {
-            if #available(iOS 16.0, *) {
-                player.defaultRate = rate
-            }
+            configureQueueRate(rate, on: player)
             if isPlaying {
                 player.rate = rate
             }
