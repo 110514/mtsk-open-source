@@ -216,7 +216,8 @@ struct TTSListeningMemoryRetentionTests {
                 "bookSourceUrl": "https://runtime-release-jslib.example",
                 "jsLib": "var sharedHelper = function() { return _nativeMD5('abc'); };"
             ],
-            script: "return sharedHelper();"
+            // 真实规则在共享 realm 中先执行 config.jsLib 再调用其中的函数。
+            script: "eval(config.jsLib); return sharedHelper();"
         )
         #expect(outcome.result as? String == expected)
         #expect(!outcome.weakContexts.isEmpty, "应能观测到 jsLib 共享 realm 的 JSContext")
