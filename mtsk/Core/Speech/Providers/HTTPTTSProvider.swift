@@ -597,6 +597,15 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         return runtime
     }
 
+#if DEBUG
+    /// 测试用：当前实例已创建并持有的 JSRuntime（用于验证运行时随 Provider 释放，不参与生产逻辑）。
+    var debugCachedJSRuntime: JSRuntime? {
+        jsRuntimeLock.lock()
+        defer { jsRuntimeLock.unlock() }
+        return cachedJSRuntime
+    }
+#endif
+
     private func makeAnalyzer() -> LegadoRuleAnalyzer {
         LegadoRuleAnalyzer(
             htmlXPathParser: htmlXPathParser,
