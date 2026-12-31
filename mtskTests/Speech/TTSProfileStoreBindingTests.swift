@@ -39,11 +39,11 @@ struct TTSProfileStoreBindingTests {
         #expect(snapshots[0].availableProfiles == store.profiles)
         #expect(snapshots[0].forceReconfigure == false)
 
-        // 绑定后每次变更仍只走这一条发布路径。
-        let mimo = try #require(store.profiles.first { $0.kind == .mimo })
-        store.selectProfile(mimo)
+        // 绑定后每次变更仍只走这一条发布路径（选非官方内置预设：官方模型未配置时会按守卫早退）。
+        let openAI = try #require(store.profiles.first { $0.kind == .openAICompatible && !$0.isOfficial })
+        store.selectProfile(openAI)
         #expect(snapshots.count == 2)
-        #expect(snapshots[1].profile.id == mimo.id)
+        #expect(snapshots[1].profile.id == openAI.id)
         #expect(snapshots[1].availableProfiles == store.profiles)
         #expect(snapshots[0].profile.id != snapshots[1].profile.id)
     }
