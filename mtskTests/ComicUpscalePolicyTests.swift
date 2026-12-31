@@ -49,7 +49,7 @@ struct ComicUpscalePolicyTests {
         #expect(!ComicUpscalePolicy.shouldEnhance(source: .zero, demand: 1284, isNativeUnavailable: false))
         #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 720, height: 1080), demand: 0,
                                                   isNativeUnavailable: false))
-        #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: .infinity, height: 10), demand: 1284,
+        #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: CGFloat.infinity, height: 10), demand: 1284,
                                                   isNativeUnavailable: false))
     }
 
