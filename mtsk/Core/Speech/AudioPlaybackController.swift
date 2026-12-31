@@ -1182,6 +1182,20 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         }
     }
 
+#if DEBUG
+    /// 测试专用：用当前活跃 utterance 走真实的 `willSpeakRange` delegate 入口。
+    /// CI 的 iOS 模拟器可能没有系统语音输出信号，测试可借此确定性验证
+    /// 基址换算、暂停/恢复代际门与停止后迟到回调过滤，不依赖真实音频回调时序。
+    func simulateSystemSpeechRangeForTesting(_ characterRange: NSRange) {
+        guard let utterance = activeUtterance else { return }
+        speechSynthesizer(
+            AVSpeechSynthesizer(),
+            willSpeakRangeOfSpeechString: characterRange,
+            utterance: utterance
+        )
+    }
+#endif
+
     // MARK: - Remote Lockscreen Commands & Now Playing
 
     /// 播放器实际是否在出声（区别于 `isPlaying` 播放意图标志）。
