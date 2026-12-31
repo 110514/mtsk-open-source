@@ -85,8 +85,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     @Published var hasSeenConsent: Bool = BookRecommendationPreference.hasSeenConsent
     @Published private(set) var dismissedIDs: Set<String> = BookRecommendationPreference.dismissedBookIDs
     @Published private(set) var feedbackSnapshot: RecommendationFeedback = RecommendationFeedbackStore.load()
-    @Published private(set) var bookshelfBookIDs: Set<String> = []
-    @Published private(set) var bookshelfTitleKeys: Set<String> = []
+    @Published private(set) var bookshelfIndex = RecommendationBookshelfIndex()
 
     private var suppressesFilterPublish = false
 
@@ -525,26 +524,22 @@ final class RecommendationFeedViewModel: ObservableObject {
         reload(advanceKeyword: false)
     }
 
-    private static func bookshelfTitleKey(_ title: String) -> String {
-        TextMatchNormalizer.canonical(BookRankingEngine.normalized(title))
-    }
-
     func updateBookshelfStatus(from books: [BookshelfItemViewData]) {
-        var ids = Set<String>()
-        var titles = Set<String>()
+        var index = RecommendationBookshelfIndex()
         for book in books {
-            ids.insert(book.bookID)
-            titles.insert(Self.bookshelfTitleKey(book.title))
-            if let original = book.originalTitle, !original.isEmpty {
-                titles.insert(Self.bookshelfTitleKey(original))
-            }
+            index.insert(
+                bookID: book.bookID,
+                title: book.title,
+                originalTitle: book.originalTitle,
+                author: book.author,
+                detailURL: book.detailURL
+            )
         }
-        bookshelfBookIDs = ids
-        bookshelfTitleKeys = titles
+        bookshelfIndex = index
     }
 
     func isInBookshelf(_ item: SearchBookItem) -> Bool {
-        bookshelfBookIDs.contains(item.id) || bookshelfTitleKeys.contains(Self.bookshelfTitleKey(item.bookName))
+        bookshelfIndex.contains(item)
     }
 
     /// 快捷加入书架：复用 `PromoteBookToBookshelfUseCase`（绝不写 `LastActualReadingStore`，不覆盖已有阅读进度）。
@@ -552,9 +547,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     func addToBookshelf(_ entry: RecommendedBook) async -> Bool {
         let item = entry.item
         guard !isInBookshelf(item), let promoteBookToBookshelfUseCase else { return false }
-        let titleKey = Self.bookshelfTitleKey(item.bookName)
-        bookshelfBookIDs.insert(item.id)
-        bookshelfTitleKeys.insert(titleKey)
+        let rollbackToken = bookshelfIndex.insert(item)
         do {
             _ = try await promoteBookToBookshelfUseCase.execute(
                 bookID: item.id,
@@ -573,8 +566,7 @@ final class RecommendationFeedViewModel: ObservableObject {
             }
             return true
         } catch {
-            bookshelfBookIDs.remove(item.id)
-            bookshelfTitleKeys.remove(titleKey)
+            bookshelfIndex.rollback(rollbackToken)
             logger.log("[recommend] quick add to bookshelf failed: \(error.localizedDescription)", category: "bookshelf", level: .warning)
             return false
         }

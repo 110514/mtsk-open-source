@@ -904,6 +904,195 @@ final class RecommendationDataLayerTests: XCTestCase {
         let selected = RecommendationRankingRecall.select(candidates, rotation: 0, limit: 1)
         XCTAssertEqual(selected.map(\.alias), ["vertical"])
     }
+
+    // MARK: - 推荐页快捷入架轻量身份匹配与精准回滚
+
+    private func makeBookshelfCandidate(
+        sourceID: String,
+        name: String,
+        author: String?,
+        detailURL: String
+    ) -> SearchBookItem {
+        SearchBookItem(
+            sourceID: sourceID, sourceName: sourceID, sourceType: "text", weight: 0,
+            bookName: name, author: author, detailUrl: detailURL,
+            detailRequestUrl: nil, url: detailURL, cover: nil, desc: nil,
+            category: nil, status: nil, lastChapterTitle: nil, wordCount: nil,
+            origins: [sourceID], infoHtml: nil
+        )
+    }
+
+    func testBookshelfIndexDistinguishesSameTitleDifferentAuthorsAndPreservesCrossSourceMatches() {
+        var index = RecommendationBookshelfIndex()
+        index.insert(
+            bookID: "src-a::https://a.example/book/1",
+            title: "自定义书名",
+            originalTitle: "同名书",
+            author: "作者甲",
+            detailURL: "https://a.example/book/1"
+        )
+
+        // 同名不同作者：独立识别为未在书架，允许单独入架。
+        let sameTitleDiffAuthor = makeBookshelfCandidate(
+            sourceID: "src-b", name: "同名书", author: "作者乙", detailURL: "https://b.example/book/2"
+        )
+        XCTAssertFalse(index.contains(sameTitleDiffAuthor))
+
+        // 同名同作者跨源（命中原书名 & 繁简/前缀归一）：判定已在书架。
+        let sameTitleSameAuthorCrossSource = makeBookshelfCandidate(
+            sourceID: "src-c", name: "同名書", author: "作者：作者甲", detailURL: "https://c.example/book/3"
+        )
+        XCTAssertTrue(index.contains(sameTitleSameAuthorCrossSource))
+
+        // 精确 detailURL 命中（即使书名/作者略有变化）：判定已在书架。
+        let exactURLMatch = makeBookshelfCandidate(
+            sourceID: "src-other", name: "另一显示名", author: "其他", detailURL: "https://a.example/book/1"
+        )
+        XCTAssertTrue(index.contains(exactURLMatch))
+
+        // 精确 bookID 命中：判定已在书架。
+        let exactIDMatch = makeBookshelfCandidate(
+            sourceID: "src-a", name: "完全不同的名", author: "完全不同的作者", detailURL: "https://a.example/book/1"
+        )
+        XCTAssertTrue(index.contains(exactIDMatch))
+
+        // 回滚仅撤销本次新增键，不破坏书架已有同名书（作者甲）的标记与无作者候选基线。
+        let token = index.insert(sameTitleDiffAuthor)
+        XCTAssertTrue(index.contains(sameTitleDiffAuthor))
+        index.rollback(token)
+        XCTAssertFalse(index.contains(sameTitleDiffAuthor))
+        XCTAssertTrue(index.contains(sameTitleSameAuthorCrossSource))
+        let authorlessCandidate = makeBookshelfCandidate(
+            sourceID: "src-d", name: "同名书", author: nil, detailURL: "https://d.example/book/4"
+        )
+        XCTAssertTrue(index.contains(authorlessCandidate), "回滚乙书时不得误删已有甲书对应的 allTitleKeys")
+    }
+
+    @MainActor
+    func testRecommendationViewModelQuickAddSupportsSameTitleDifferentAuthorAndSafeRollback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let progressRepo = ScriptedRecommendationProgressRepo()
+        let sourceRepo = ControllableSourceRepository(aliases: [])
+        let logger = AppLogger(persistentDirectory: root)
+        let searchUseCase = SearchBooksUseCase(
+            environment: .current,
+            sourceRepository: sourceRepo,
+            runner: WorkflowRunner(),
+            deduplicator: SearchResultDeduplicator()
+        )
+        let historySuite = "RecommendationQuickAdd.\(UUID().uuidString)"
+        let historyDefaults = UserDefaults(suiteName: historySuite)!
+        defer { historyDefaults.removePersistentDomain(forName: historySuite) }
+        let statsRepo = EmptyRecommendationReadingStatsRepo()
+        let localLibrary = LocalBookLibrary(rootURL: root)
+        let vm = RecommendationFeedViewModel(
+            searchBooksUseCase: searchUseCase,
+            fetchSearchHistoryUseCase: FetchSearchHistoryUseCase(defaults: historyDefaults),
+            readingStatsRepository: statsRepo,
+            logger: logger,
+            sourceRepository: sourceRepo,
+            progressRepository: progressRepo,
+            localBookLibrary: localLibrary,
+            promoteBookToBookshelfUseCase: PromoteBookToBookshelfUseCase(progressRepository: progressRepo)
+        )
+
+        let existingA = BookshelfItemViewData(
+            bookID: "src-a::https://a.example/same",
+            sourceID: "src-a",
+            sourceType: "text",
+            detailURL: "https://a.example/same",
+            title: "我的自定义名",
+            originalTitle: "同名书",
+            author: "作者甲",
+            coverURL: nil,
+            localCoverPath: nil,
+            progressText: "",
+            chapterURL: "",
+            chapterTitle: "",
+            chapterIndex: 0,
+            cachedChapters: nil,
+            isUpdatePaused: false,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        vm.updateBookshelfStatus(from: [existingA])
+
+        func makeEntry(sourceID: String, name: String, author: String, url: String) -> RecommendedBook {
+            let item = makeBookshelfCandidate(sourceID: sourceID, name: name, author: author, detailURL: url)
+            return RecommendedBook(item: item, score: 1, reason: "测试", genre: .fantasy, mediaKind: .text)
+        }
+
+        let sameAuthorCrossSource = makeEntry(sourceID: "src-c", name: "同名书", author: "作者甲", url: "https://c.example/same")
+        let diffAuthorB = makeEntry(sourceID: "src-b", name: "同名书", author: "作者乙", url: "https://b.example/same")
+
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCrossSource.item))
+        let duplicateAdded = await vm.addToBookshelf(sameAuthorCrossSource)
+        XCTAssertFalse(duplicateAdded, "同名同作者跨源应保持已在书架，不重复入架")
+
+        // 先模拟落库失败：乙书回滚，甲书既有标记不受影响。
+        await progressRepo.setFailSave(true)
+        XCTAssertFalse(vm.isInBookshelf(diffAuthorB.item))
+        let failedAdd = await vm.addToBookshelf(diffAuthorB)
+        XCTAssertFalse(failedAdd)
+        XCTAssertFalse(vm.isInBookshelf(diffAuthorB.item), "失败后应撤销乙书自身新增标记")
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCrossSource.item), "乙书回滚不得撤销已有甲书标记")
+
+        // 恢复落库成功：同名不同作者乙书应可独立入架。
+        await progressRepo.setFailSave(false)
+        let succeededAdd = await vm.addToBookshelf(diffAuthorB)
+        XCTAssertTrue(succeededAdd)
+        XCTAssertTrue(vm.isInBookshelf(diffAuthorB.item))
+        let savedIDs = await progressRepo.savedBookIDs()
+        XCTAssertEqual(savedIDs, [diffAuthorB.item.id])
+    }
+}
+
+private actor ScriptedRecommendationProgressRepo: ReadingHistoryRepositoryProtocol {
+    private var entries: [String: ReadingProgressEntry] = [:]
+    private var failSave = false
+
+    func setFailSave(_ fail: Bool) { failSave = fail }
+    func savedBookIDs() -> [String] { Array(entries.keys) }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        entries[bookID]
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        Array(entries.values.prefix(limit))
+    }
+
+    func fetchAllProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        Array(entries.values.prefix(limit)).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        if failSave { throw ReaderError.storageFailure("simulated save failure") }
+        entries[entry.bookID] = entry
+    }
+
+    func remove(bookID: String) async throws {
+        entries.removeValue(forKey: bookID)
+    }
+
+    func removeTrialFootprints(bookIDs: [String]) async throws -> Int {
+        0
+    }
+
+    func count() async throws -> Int {
+        entries.count
+    }
+}
+
+private struct EmptyRecommendationReadingStatsRepo: ReadingStatsRepositoryProtocol {
+    func addSeconds(_ seconds: Int, bookID: String, bookTitle: String, mediaType: ReadingMediaType, dayKey: String) async throws {}
+    func fetchDailyTotals(dayKeys: [String]) async throws -> [String: Int] { [:] }
+    func fetchBookTotals(dayKeys: [String], limit: Int) async throws -> [ReadingStatsBookTotal] { [] }
+    func fetchMediaTotals(dayKeys: [String]) async throws -> [ReadingMediaType: Int] { [:] }
+    func fetchActiveDayKeys(sinceDayKey: String) async throws -> Set<String> { [] }
 }
 
 /// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。
