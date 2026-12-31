@@ -96,7 +96,7 @@ struct LocalPDFEmbeddedPageImageTests {
         let extracted = try #require(LocalPDFEmbeddedPageImage.extract(from: page))
         let size = CGSize(width: 300, height: 400)
         let direct = try #require(LocalPDFPageBitmap.draw(extracted, page: page, size: size, crop: .full))
-        let rendered = try #require(LocalPDFPageBitmap.draw(page, size: size, crop: .full))
+        let rendered = try #require(LocalPDFPageBitmap.draw(page: page, size: size, crop: .full))
         for point in [CGPoint(x: 75, y: 100), CGPoint(x: 225, y: 100),
                       CGPoint(x: 75, y: 300), CGPoint(x: 225, y: 300)] {
             let directColor = try #require(pixel(direct, at: point))
@@ -116,7 +116,7 @@ struct LocalPDFEmbeddedPageImageTests {
         #expect(extracted.flipsVertically)
         let size = CGSize(width: 300, height: 400)
         let direct = try #require(LocalPDFPageBitmap.draw(extracted, page: page, size: size, crop: .full))
-        let rendered = try #require(LocalPDFPageBitmap.draw(page, size: size, crop: .full))
+        let rendered = try #require(LocalPDFPageBitmap.draw(page: page, size: size, crop: .full))
         for point in [CGPoint(x: 75, y: 100), CGPoint(x: 225, y: 100),
                       CGPoint(x: 75, y: 300), CGPoint(x: 225, y: 300)] {
             let directColor = try #require(pixel(direct, at: point))
