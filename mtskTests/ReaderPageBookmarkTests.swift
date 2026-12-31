@@ -292,6 +292,42 @@ struct ReaderPageBookmarkTests {
         #expect(navigation.pending == nil)
     }
 
+    @Test func visibleEntryMatchesSeamlessCrossChapterAndRedirectedURL() {
+        let canonicalURL = "https://example.com/chapter-3"
+        let finalURL = "https://cdn.example.com/redirect/chapter-3.html"
+        let otherURL = "https://example.com/chapter-2"
+        let pageRange = ReaderPageRange(location: 40, length: 30)
+        let anchor = BookmarkAnchorResolver.capture(in: Self.bookmarkChapterText, utf16Offset: 42)
+        let canonicalBookmark = ReaderBookmarkController.makeEntry(
+            bookID: "book-1", bookTitle: "书", chapterURL: canonicalURL,
+            chapterTitle: "第三章", pageIndex: 1, anchor: anchor
+        )
+        let redirectedBookmark = ReaderBookmarkController.makeEntry(
+            bookID: "book-1", bookTitle: "书", chapterURL: finalURL,
+            chapterTitle: "第三章", pageIndex: 1, anchor: anchor
+        )
+
+        // 旧方法在无缝跨章（currentChapterURL 仍停留在第二章）时会漏判返回 nil
+        #expect(ReaderBookmarkController.entry(
+            in: [canonicalBookmark], chapterURL: canonicalURL,
+            pageIndex: 1, pageRange: pageRange, currentChapterURL: otherURL
+        ) == nil)
+
+        // 新方法按可见章规范 URL 与重定向 finalURL 均能准确命中，且不误命中其他章节
+        #expect(ReaderBookmarkController.visibleEntry(
+            in: [canonicalBookmark], canonicalChapterURL: canonicalURL,
+            alternateChapterURL: finalURL, pageIndex: 1, pageRange: pageRange
+        )?.id == canonicalBookmark.id)
+        #expect(ReaderBookmarkController.visibleEntry(
+            in: [redirectedBookmark], canonicalChapterURL: canonicalURL,
+            alternateChapterURL: finalURL, pageIndex: 1, pageRange: pageRange
+        )?.id == redirectedBookmark.id)
+        #expect(ReaderBookmarkController.visibleEntry(
+            in: [canonicalBookmark], canonicalChapterURL: otherURL,
+            alternateChapterURL: nil, pageIndex: 1, pageRange: pageRange
+        ) == nil)
+    }
+
     private static func evenPages(_ length: Int, count: Int) -> [ReaderPageRange] {
         guard count > 0, length > 0 else { return [.empty] }
         let size = max(length / count, 1)

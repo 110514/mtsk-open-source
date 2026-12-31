@@ -158,6 +158,9 @@ final class MTSKLightWipeLayerCoordinator {
     }
 
     private static let transitionEpsilon: CGFloat = 0.0005
+    private static let maskCGColors: [CGColor] = MTSKLightWipeTransitionSpec.maskAlphas.map {
+        UIColor.black.withAlphaComponent($0).cgColor
+    }
 
     weak var restingPageView: UIView?
     var programmaticDirection: UIPageViewController.NavigationDirection?
@@ -212,6 +215,20 @@ final class MTSKLightWipeLayerCoordinator {
             if let resting = restingCandidate {
                 restingPageView = resting.page
                 lastRestingOriginX = originX
+                resetAppearance(on: pagePairs.map(\.page))
+                return
+            }
+            if let sole = [leftCandidate, rightCandidate].compactMap({ $0 }).first(where: { pageHasContent($0.page) }) {
+                let others = pagePairs.map(\.page).filter { $0 !== sole.page }
+                resetAppearance(on: others)
+                sole.page.transform = CGAffineTransform(translationX: -sole.position * width, y: 0)
+                sole.page.layer.zPosition = 0
+                sole.page.layer.opacity = 1
+                if sole.page.layer.mask is MaskGradientLayer {
+                    sole.page.layer.mask = nil
+                }
+                hideBeamLayer(on: sole.page)
+                return
             }
             resetAppearance(on: pagePairs.map(\.page))
             return
@@ -337,9 +354,7 @@ final class MTSKLightWipeLayerCoordinator {
             let created = MaskGradientLayer()
             created.type = .axial
             created.locations = MTSKLightWipeTransitionSpec.maskLocations
-            created.colors = MTSKLightWipeTransitionSpec.maskAlphas.map {
-                UIColor.black.withAlphaComponent($0).cgColor
-            }
+            created.colors = Self.maskCGColors
             page.layer.mask = created
             maskLayer = created
         }
