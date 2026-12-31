@@ -154,7 +154,8 @@ extension ComicPageImageView: UIGestureRecognizerDelegate {
 }
 
 protocol ComicZoomPageViewDelegate: AnyObject {
-    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView)
+    /// - Parameter point: 双击位置（被点的页视图坐标）。双页合成后用它决定放大到哪一侧。
+    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView, at point: CGPoint)
     func zoomPageViewDidRequestRetry(_ view: ComicZoomPageView)
 }
 
@@ -171,6 +172,8 @@ final class ComicZoomPageView: UIView {
     private var lastFitSize = CGSize.zero
     private var lastViewportSize = CGSize.zero
     var horizontalAlignment: CGFloat = 0.5
+    /// 双页把两页合成一块，整块才是缩放单元：子页不再自己缩放，避免两页各自放大、中缝错开。
+    var allowsStandaloneZoom = true
 
     /// 当前绑定的稳定页身份；异步结果核对后显示。
     private(set) var boundPageID: String?
@@ -243,7 +246,7 @@ final class ComicZoomPageView: UIView {
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        delegate?.zoomPageViewDidDoubleTap(self)
+        delegate?.zoomPageViewDidDoubleTap(self, at: gesture.location(in: self))
     }
 
     override func layoutSubviews() {
@@ -325,6 +328,7 @@ final class ComicZoomPageView: UIView {
     }
 
     func toggleZoom() {
+        guard allowsStandaloneZoom else { return }
         if scrollView.zoomScale > 1.05 {
             scrollView.setZoomScale(1.0, animated: true)
         } else {
@@ -474,7 +478,8 @@ final class ComicReaderPageContentViewController: UIViewController, UIScrollView
     private let spreadScroll: UIScrollView?
     private let spreadCanvas = UIView()
     private var comicBackgroundColor: UIColor = .systemBackground
-    private static let gutter: CGFloat = 6
+    /// 合成后页与页之间的间隔。0 表示两张图直接相接，整块作为一页；只有双页用到。
+    private static let spineSeam: CGFloat = 0
 
     var page: ComicPage { anchor.page }
     var zoomView: ComicZoomPageView { anchor.view }
@@ -514,11 +519,12 @@ final class ComicReaderPageContentViewController: UIViewController, UIScrollView
             scroll.showsHorizontalScrollIndicator = false
             container.contentView.addSubview(scroll)
             scroll.addSubview(spreadCanvas)
-            // Individual image views retain their placeholders and retry actions. Only the spread zooms.
+            // 占位、失败重试与图片标识留在各自的子页；缩放只给合成后的整块。
             for (index, slot) in orderedSlots.enumerated() {
                 slot.view.horizontalAlignment = index == 0 ? 1 : 0
                 slot.view.scrollView.isScrollEnabled = false
                 slot.view.scrollView.pinchGestureRecognizer?.isEnabled = false
+                slot.view.allowsStandaloneZoom = false
                 spreadCanvas.addSubview(slot.view)
             }
         } else {
@@ -530,39 +536,85 @@ final class ComicReaderPageContentViewController: UIViewController, UIScrollView
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard let scroll = spreadScroll else { zoomView.frame = view.bounds; return }
-        guard scroll.frame != view.bounds else { return }
-        scroll.setZoomScale(1, animated: false)
-        scroll.frame = view.bounds
-        spreadCanvas.frame = CGRect(origin: .zero, size: view.bounds.size)
-        scroll.contentSize = spreadCanvas.bounds.size
-        let half = Self.slotViewport(view.bounds.size, paired: true)
-        for (index, slot) in orderedSlots.enumerated() {
-            slot.view.frame = CGRect(x: CGFloat(index) * (half.width + Self.gutter), y: 0, width: half.width, height: half.height)
+        // 旋转或分屏改变视口：先回到原比例，再按新视口重排，免得缩放态下的旧画布被拉变形。
+        if scroll.frame.size != view.bounds.size, scroll.zoomScale > 1.001 {
+            scroll.setZoomScale(1, animated: false)
         }
+        scroll.frame = view.bounds
+        layoutSpread(in: view.bounds)
+    }
+
+    /// 两页同高、边缘相接，画布就是这一整块：缩放、平移与双击都以它为单位，不再各页各放大。
+    /// 任一侧还没出图时退回等宽半格，占位与图片标识先落在各自那一侧，出图后再合成。
+    private func layoutSpread(in bounds: CGRect) {
+        guard let scroll = spreadScroll, bounds.width > 0, bounds.height > 0 else { return }
+        // 缩放中改画布会打断手势：松手回到原比例后由下一轮布局补上。
+        guard !scroll.isZooming, scroll.zoomScale <= 1.001 else { return }
+        let scale = view.window?.windowScene?.screen.scale ?? traitCollection.displayScale
+        let sizes = orderedSlots.map { $0.view.displayedImage?.size ?? .zero }
+        if let layout = ComicSpreadLayout.layout(pageSizes: sizes, in: bounds.size,
+                                                 seam: Self.spineSeam, scale: scale) {
+            spreadCanvas.frame = CGRect(origin: .zero, size: layout.groupFrame.size)
+            for (slot, frame) in zip(orderedSlots, layout.pageFrames) {
+                slot.view.frame = frame.offsetBy(dx: -layout.groupFrame.minX, dy: -layout.groupFrame.minY)
+            }
+        } else {
+            let half = Self.slotViewport(bounds.size, paired: true)
+            spreadCanvas.frame = CGRect(origin: .zero, size: bounds.size)
+            for (index, slot) in orderedSlots.enumerated() {
+                slot.view.frame = CGRect(x: CGFloat(index) * half.width, y: 0, width: half.width, height: half.height)
+            }
+        }
+        scroll.contentSize = spreadCanvas.bounds.size
+        centerSpreadCanvas(in: scroll)
+    }
+
+    /// 画布小于视口时手动居中：UIScrollView 只在缩放回调里帮忙居中，静止时要自己放。
+    private func centerSpreadCanvas(in scroll: UIScrollView) {
+        var frame = spreadCanvas.frame
+        frame.origin.x = max((scroll.bounds.width - frame.width) / 2, 0)
+        frame.origin.y = max((scroll.bounds.height - frame.height) / 2, 0)
+        spreadCanvas.frame = frame
     }
 
     static func slotViewport(_ size: CGSize, paired: Bool) -> CGSize {
-        paired ? CGSize(width: max(0, (size.width - gutter) / 2), height: size.height) : size
+        paired ? CGSize(width: max(0, (size.width - spineSeam) / 2), height: size.height) : size
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { spreadCanvas }
 
-    /// 双页整屏缩放时把画布居中；单页由各自滚动视图处理。
+    /// 合成块整体缩放时把画布居中；单页由各自滚动视图处理。
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === spreadScroll else { return }
-        let boundsSize = scrollView.bounds.size
-        var frame = spreadCanvas.frame
-        frame.origin.x = max((boundsSize.width - frame.width) / 2, 0)
-        frame.origin.y = max((boundsSize.height - frame.height) / 2, 0)
-        spreadCanvas.frame = frame
+        centerSpreadCanvas(in: scrollView)
+        // 缩回原比例后补齐缩放期间跳过的那次重排。
+        if scrollView.zoomScale <= 1.001 { view.setNeedsLayout() }
     }
 
-    func toggleZoom() {
-        if let scroll = spreadScroll {
-            scroll.setZoomScale(scroll.zoomScale > 1.05 ? 1 : 2.5, animated: true)
-        } else {
-            zoomView.toggleZoom()
+    /// 双页只缩放合成后的整块；双击落在哪一侧就放大到那一侧附近。单页仍缩放自己。
+    func toggleZoom(at pointInCanvas: CGPoint? = nil) {
+        guard let scroll = spreadScroll else { zoomView.toggleZoom(); return }
+        guard scroll.zoomScale <= 1.05 else { scroll.setZoomScale(1, animated: true); return }
+        let target: CGFloat = 2.5
+        if let point = pointInCanvas, spreadCanvas.bounds.width > 0, spreadCanvas.bounds.height > 0 {
+            let size = CGSize(width: scroll.bounds.width / target, height: scroll.bounds.height / target)
+            scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                                   width: size.width, height: size.height), animated: true)
+            return
         }
+        scroll.setZoomScale(target, animated: true)
+    }
+
+    /// 子页里的坐标换到合成块上：双击位置决定放大到哪一页。
+    func canvasPoint(from point: CGPoint, in slotView: UIView) -> CGPoint? {
+        guard spreadScroll != nil, slotView.isDescendant(of: spreadCanvas) else { return nil }
+        return slotView.convert(point, to: spreadCanvas)
+    }
+
+    /// 出图或换图之后重排：图片尺寸决定两页的宽度与合成分界。
+    func refreshSpreadLayout() {
+        guard spreadScroll != nil else { return }
+        viewIfLoaded?.setNeedsLayout()
     }
 }
 
@@ -965,6 +1017,8 @@ final class ComicReaderPageEngine: UIViewController {
             }
             loadImage(for: vc, slot: slot, retry: false)
         }
+        // 复用上一屏的位图或重新绑定时图片尺寸可能刚确定，双页按新尺寸重新合成。
+        vc.refreshSpreadLayout()
         if pager.viewControllers?.first === vc { prefetchNeighbors(of: vc) }
     }
 
@@ -997,6 +1051,7 @@ final class ComicReaderPageEngine: UIViewController {
                 let changedWidthClass = self.isWide(session.measuredSize(forPageID: page.pageID)) != self.isWide(size)
                 session.noteMeasuredSize(size, forPageID: page.pageID)
                 slot.view.show(image: result.image, pageID: result.pageID)
+                vc.refreshSpreadLayout()
                 if changedWidthClass, self.groupsArePaired { self.scheduleRegroup() }
                 if let tier = session.upscalingMode.tier,
                    let model = session.upscalingModel,
@@ -1026,6 +1081,7 @@ final class ComicReaderPageEngine: UIViewController {
         if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image,
                                                                    tier: tier, spec: model) {
             slot.view.show(image: cached, pageID: page.pageID, enhanced: true)
+            vc.refreshSpreadLayout()
             return
         }
         ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier,
@@ -1036,6 +1092,7 @@ final class ComicReaderPageEngine: UIViewController {
                   self.session?.upscalingModel == model,
                   slot.view.boundPageID == page.pageID else { return }
             slot.view.show(image: enhanced, pageID: page.pageID, enhanced: true)
+            vc.refreshSpreadLayout()
         }
     }
 
@@ -1320,11 +1377,11 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
 }
 
 extension ComicReaderPageEngine: ComicZoomPageViewDelegate {
-    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView) {
+    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView, at point: CGPoint) {
         guard let current = pager.viewControllers?.first as? ComicReaderPageContentViewController,
               current.slots.contains(where: { $0.view === view }) else { return }
-        // 双页共用一层缩放滚动视图；单页仍缩放自己的滚动视图。
-        current.toggleZoom()
+        // 双页把两页合成一块，缩放只作用于整块；双击在哪一侧就放大到哪一侧。
+        current.toggleZoom(at: current.canvasPoint(from: point, in: view))
     }
 
     func zoomPageViewDidRequestRetry(_ view: ComicZoomPageView) {

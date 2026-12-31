@@ -62,3 +62,66 @@ enum ComicReadingGeometry {
         return max(1, min(ceil(requested / 64) * 64, floor(limit)))
     }
 }
+
+/// 双页合成：两页按同一高度并排成一块，整块才是缩放单元。
+///
+/// 合成之前，两页各自在等宽的半格里 `aspectFit`：高度不一定相同，中缝是一条固定宽度的
+/// 背景缝。缩放到 2.5x 时这条缝跟着放大到十几点，看上去就是两页各自放大、中间裂开一条底色。
+/// 合成之后两页共用一个高度、边缘相接，画布本身就是这一整块，缩放、平移与双击都只作用于它。
+enum ComicSpreadLayout {
+    struct Layout: Equatable {
+        /// 每页的可见框，顺序即视觉顺序（左 → 右），坐标相对屏。
+        let pageFrames: [CGRect]
+        /// 两页合起来的外框：画布与缩放都以它为准。
+        let groupFrame: CGRect
+        /// 实际生效的页间间隔。
+        let seam: CGFloat
+    }
+
+    /// - Parameters:
+    ///   - pageSizes: 每页图片的尺寸，顺序即视觉顺序；任一页尺寸无效就返回 nil，调用方退回占位布局。
+    ///   - box: 可用区域。
+    ///   - seam: 页与页之间的间隔；0 表示两张图直接相接，作为一整页。
+    ///   - scale: 大于 0 时把页框的左右边缘对齐到设备像素——相邻两页的边缘来自同一个数，
+    ///     一起取整后仍然相等，缩放后不会露出半像素宽的底色。
+    static func layout(pageSizes: [CGSize], in box: CGSize, seam: CGFloat = 0, scale: CGFloat = 0) -> Layout? {
+        guard !pageSizes.isEmpty,
+              box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { return nil }
+        var ratios: [CGFloat] = []
+        ratios.reserveCapacity(pageSizes.count)
+        for size in pageSizes {
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+            let ratio = size.width / size.height
+            guard ratio.isFinite, ratio > 0 else { return nil }
+            ratios.append(ratio)
+        }
+        let requestedSeam = seam.isFinite ? max(0, seam) : 0
+        let gaps = requestedSeam * CGFloat(pageSizes.count - 1)
+        let available = box.width - gaps
+        guard available > 0 else { return nil }
+        let height = min(box.height, available / ratios.reduce(0, +))
+        guard height.isFinite, height > 0 else { return nil }
+
+        let widths = ratios.map { $0 * height }
+        let total = widths.reduce(0, +) + gaps
+        guard total.isFinite, total > 0 else { return nil }
+        let top = (box.height - height) / 2
+        var left = (box.width - total) / 2
+        var frames: [CGRect] = []
+        frames.reserveCapacity(widths.count)
+        for width in widths {
+            frames.append(CGRect(x: left, y: top, width: width, height: height))
+            left += width + requestedSeam
+        }
+        let pageFrames = scale > 0 ? frames.map { pixelAligned($0, scale: scale) } : frames
+        var group = pageFrames[0]
+        for frame in pageFrames.dropFirst() { group = group.union(frame) }
+        return Layout(pageFrames: pageFrames, groupFrame: group, seam: requestedSeam)
+    }
+
+    private static func pixelAligned(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let minX = (rect.minX * scale).rounded() / scale
+        let maxX = (rect.maxX * scale).rounded() / scale
+        return CGRect(x: minX, y: rect.minY, width: max(0, maxX - minX), height: rect.height)
+    }
+}

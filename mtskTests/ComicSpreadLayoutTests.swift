@@ -95,4 +95,91 @@ struct ComicSpreadLayoutTests {
         #expect(dimension == 960)
         #expect(ComicReadingGeometry.decodeDimension(viewport: .zero, scale: 2, source: nil) == nil)
     }
+
+    // MARK: - 双页合成
+
+    /// 双页合成之后两页同高、边缘相接：中缝不再是固定宽度的背景缝，缩放时也不会裂开。
+    @Test func spreadPagesShareOneHeightAndMeetAtTheSpine() throws {
+        let layout = try #require(ComicSpreadLayout.layout(
+            pageSizes: [CGSize(width: 700, height: 1000), CGSize(width: 700, height: 1000)],
+            in: CGSize(width: 800, height: 400)
+        ))
+        let left = layout.pageFrames[0], right = layout.pageFrames[1]
+        #expect(abs(left.height - 400) < 0.001)
+        #expect(abs(left.height - right.height) < 0.001)
+        #expect(abs(left.minY - right.minY) < 0.001)
+        #expect(abs(left.maxX - right.minX) < 0.001)
+        #expect(abs(layout.groupFrame.width - 560) < 0.001)
+        #expect(layout.seam == 0)
+    }
+
+    /// 比例不同的两页也共用一个高度：窄的那页只是更窄，不缩矮，接缝因此是一条直线。
+    @Test func spreadKeepsUnequalPageWidthsOnACommonHeight() throws {
+        let layout = try #require(ComicSpreadLayout.layout(
+            pageSizes: [CGSize(width: 700, height: 1000), CGSize(width: 500, height: 1000)],
+            in: CGSize(width: 800, height: 400)
+        ))
+        #expect(abs(layout.pageFrames[0].width - 280) < 0.001)
+        #expect(abs(layout.pageFrames[1].width - 200) < 0.001)
+        #expect(abs(layout.pageFrames[0].height - layout.pageFrames[1].height) < 0.001)
+        #expect(abs(layout.pageFrames[0].maxX - layout.pageFrames[1].minX) < 0.001)
+        #expect(abs(layout.groupFrame.midX - 400) < 0.001)
+    }
+
+    /// 窗口不够宽时按高度让步：整块始终落在可用区域里。
+    @Test func spreadShrinksToFitANarrowBox() throws {
+        let box = CGSize(width: 400, height: 400)
+        let layout = try #require(ComicSpreadLayout.layout(
+            pageSizes: [CGSize(width: 700, height: 1000), CGSize(width: 700, height: 1000)], in: box
+        ))
+        #expect(abs(layout.groupFrame.width - 400) <= 0.001)
+        #expect(layout.groupFrame.height <= box.height + 0.001)
+        #expect(layout.groupFrame.minX >= -0.001)
+        #expect(layout.groupFrame.maxX <= box.width + 0.001)
+    }
+
+    /// 留中缝时两页之间恰好隔那么宽，不再额外叠加背景。
+    @Test func spreadSeamKeepsTheRequestedGap() throws {
+        let layout = try #require(ComicSpreadLayout.layout(
+            pageSizes: [CGSize(width: 700, height: 1000), CGSize(width: 700, height: 1000)],
+            in: CGSize(width: 800, height: 400), seam: 12
+        ))
+        #expect(layout.seam == 12)
+        #expect(abs(layout.pageFrames[1].minX - layout.pageFrames[0].maxX - 12) < 0.001)
+    }
+
+    /// 小数宽度按设备像素取整：相邻边缘来自同一个数，一起取整后仍然相等，缩放后不露底色。
+    @Test func spreadAlignsAdjacentEdgesToDevicePixels() throws {
+        let scale: CGFloat = 3
+        let layout = try #require(ComicSpreadLayout.layout(
+            pageSizes: [CGSize(width: 701, height: 1000), CGSize(width: 699, height: 1000)],
+            in: CGSize(width: 800, height: 400), scale: scale
+        ))
+        let left = layout.pageFrames[0], right = layout.pageFrames[1]
+        #expect(abs(right.minX - left.maxX) < 1e-6)
+        for frame in layout.pageFrames {
+            #expect(abs(frame.minX * scale - (frame.minX * scale).rounded()) < 1e-6)
+            #expect(abs(frame.maxX * scale - (frame.maxX * scale).rounded()) < 1e-6)
+        }
+    }
+
+    /// 尺寸还没拿到（占位、加载失败）时返回 nil，调用方退回等宽半格，不按 0 尺寸合成。
+    @Test func spreadNeedsEveryPageSize() {
+        let box = CGSize(width: 800, height: 400)
+        let page = CGSize(width: 700, height: 1000)
+        #expect(ComicSpreadLayout.layout(pageSizes: [], in: box) == nil)
+        #expect(ComicSpreadLayout.layout(pageSizes: [page, .zero], in: box) == nil)
+        #expect(ComicSpreadLayout.layout(pageSizes: [page], in: .zero) == nil)
+    }
+
+    /// 单页退回同一套几何：与 aspectFit 的结果一致。
+    @Test func singlePageMatchesAspectFit() throws {
+        let box = CGSize(width: 800, height: 400)
+        let page = CGSize(width: 700, height: 1000)
+        let layout = try #require(ComicSpreadLayout.layout(pageSizes: [page], in: box))
+        let fitted = try #require(ComicReadingGeometry.aspectFit(page, in: box))
+        #expect(abs(layout.pageFrames[0].width - fitted.width) < 0.001)
+        #expect(abs(layout.pageFrames[0].height - fitted.height) < 0.001)
+        #expect(abs(layout.groupFrame.midX - box.width / 2) < 0.001)
+    }
 }
