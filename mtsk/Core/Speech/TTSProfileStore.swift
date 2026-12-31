@@ -960,12 +960,40 @@ final class TTSProfileStore: ObservableObject {
 
     nonisolated static let didDeleteOfflineVoicePackNotification = Notification.Name("com.mantou.mtsk.didDeleteOfflineVoicePack")
 
-    func syncActiveProfileToSession(forceReconfigure: Bool = false) {
-        (session ?? .shared).switchProfile(
-            activeProfile,
-            forceReconfigure: forceReconfigure,
-            availableProfiles: profiles
+    /// 一次完整设置提交结束后的同步载荷：最终有效快照、可用列表与强制刷新标记。
+    struct SessionSyncSnapshot: Equatable {
+        var profile: TTSProviderProfile
+        var availableProfiles: [TTSProviderProfile]
+        var forceReconfigure: Bool
+    }
+
+    /// 批量更新（如保存设置涉及多个字段/配置项）期间暂缓逐字段发布，提交结束后统一发布一次。
+    func withoutSessionSync<T>(_ body: () throws -> T) rethrows -> T {
+        let previous = suppressSessionSync
+        suppressSessionSync = true
+        defer { suppressSessionSync = previous }
+        return try body()
+    }
+
+    func sessionSyncSnapshot(forceReconfigure: Bool) -> SessionSyncSnapshot {
+        SessionSyncSnapshot(
+            profile: activeProfile,
+            availableProfiles: profiles,
+            forceReconfigure: forceReconfigure
         )
+    }
+
+    /// 配置层唯一的提交发布出口：把最终有效快照、可用列表与强制刷新标记一次性交给会话。
+    func applySessionSyncSnapshot(_ snapshot: SessionSyncSnapshot) {
+        (session ?? .shared).switchProfile(
+            snapshot.profile,
+            forceReconfigure: snapshot.forceReconfigure,
+            availableProfiles: snapshot.availableProfiles
+        )
+    }
+
+    func syncActiveProfileToSession(forceReconfigure: Bool = false) {
+        applySessionSyncSnapshot(sessionSyncSnapshot(forceReconfigure: forceReconfigure))
     }
 
     // MARK: - Atomic Settings Commit (Hardening-4)
@@ -996,12 +1024,16 @@ final class TTSProfileStore: ObservableObject {
     }
 
     /// 原子提交设置草稿：先写全部凭据（任一失败即抛错、不动任何配置），
-    /// 再更新 profile 并切换 active，全程只同步 Session 一次且带 force。
+    /// 再更新 profile 并切换 active，返回最终有效快照 + 可用列表 + 强制刷新标记。
+    /// `publishSessionSync == false` 时由调用方（设置页装配层）在完整提交（含播放偏好/导演策略）
+    /// 结束后用 `applySessionSyncSnapshot` 只发布一次，避免中间配置被提前应用。
     /// force 语义：设置页保存即“配置版本变化”，同 id 同 voice 也废弃旧请求重播。
+    @discardableResult
     func commitSettingsDraft(
         _ draft: SettingsDraft,
-        secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared
-    ) throws {
+        secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
+        publishSessionSync: Bool = true
+    ) throws -> SessionSyncSnapshot {
         if draft.kind != .system {
             try SpeechAccessPolicy.requireCustomThirdPartyTTS(gate: premiumGateProvider())
         }
@@ -1038,12 +1070,9 @@ final class TTSProfileStore: ObservableObject {
             }
         }
 
-        // 3. 凭据全部落盘成功后，再改 profile 并切换（抑制中间同步，最后 force 同步一次）
+        // 3. 凭据全部落盘成功后，再改 profile 并切换（抑制中间同步；提交结束按需只发布一次）
         suppressSessionSync = true
-        defer {
-            suppressSessionSync = false
-            syncActiveProfileToSession(forceReconfigure: true)
-        }
+        defer { suppressSessionSync = false }
         if isNewKind {
             let preset: TTSProviderProfile
             switch draft.kind {
@@ -1068,6 +1097,11 @@ final class TTSProfileStore: ObservableObject {
             defaults.set(draft.voice == "zh-CN" ? "" : draft.voice, forKey: Key.legacySystemVoice)
         }
         activeProfileID = targetID
+        let snapshot = sessionSyncSnapshot(forceReconfigure: true)
+        if publishSessionSync {
+            applySessionSyncSnapshot(snapshot)
+        }
+        return snapshot
     }
 
     @discardableResult
