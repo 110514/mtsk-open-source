@@ -239,29 +239,30 @@ struct TTSConfigCommitObservationTests {
     }
 
     @MainActor
-    @Test func settingsSaveWithDirectorPolicyChangeSwitchesTwiceButPlaysOnlyOnce() async throws {
+    @Test func settingsSaveWithDirectorPolicyChangePublishesFinalSnapshotOnce() async throws {
         let harness = try Harness()
         defer { harness.cleanup() }
         await harness.startPlayingAudioA()
-        // 与真实 TTSConfigSettingsView.saveDraft() 同序：commitSettingsDraft 返回后无 await，立即调 commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: true)。
-        try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+        // PR-25 提交边界：配置提交先不发布，等播放偏好/导演策略一并提交结束后只发布最终快照一次。
+        let snapshot = try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
             kind: .openAICompatible,
             endpoint: harness.audioA.endpoint,
             model: "tts-1-observed-policy",
             voice: harness.audioA.voice,
             credentials: ["apiKey": "fixture-observed-key"]
-        ), secureStore: harness.credentials)
-        #expect(harness.resetCount == 1) // commitSettingsDraft 的 defer 已同步强制切换 1 次
-        #expect(harness.playCount == 0); #expect(harness.session.phase == .preparing)
-        // 导演策略变化 && 会话有内容 && phase != .idle：与视图层同一条件，立即再强制切换一次。
-        if !harness.session.segments.isEmpty, harness.session.phase != .idle {
-            harness.session.switchProfile(harness.store.activeProfile, forceReconfigure: true)
+        ), secureStore: harness.credentials, publishSessionSync: false)
+        #expect(harness.resetCount == 0) // 提交完成前不发布中间切换
+        #expect(harness.playCount == 0)
+        // 模拟 commitPlaybackPreferences：导演策略变化只更新标记，不再自行强制切换。
+        let policyChanged = true
+        if policyChanged, !harness.session.segments.isEmpty, harness.session.phase != .idle {
+            // 装配层在完整提交结束后用最终快照（含强制刷新标记）只发布一次。
+            harness.store.applySessionSyncSnapshot(snapshot)
         }
-        // 同步返回时：2 次强制切换 / 2 次重置，但尚无真实起播（第一次在途合成已被第二次切换取消）。
-        #expect(harness.resetCount == 2)
+        #expect(harness.resetCount == 1)
         #expect(harness.playCount == 0); #expect(harness.session.phase == .preparing)
         await harness.waitUntil("仅最终代际起播") { harness.playCount >= 1 && harness.session.phase == .playing }
-        #expect(harness.playCount == 1) // 实际只起播 1 次（旧代际被取消，迟到结果不补播）
+        #expect(harness.playCount == 1)
         try? await Task.sleep(nanoseconds: 150_000_000)
         #expect(harness.playCount == 1)
         #expect(harness.roleNotices.all.isEmpty)
@@ -294,6 +295,75 @@ struct TTSConfigCommitObservationTests {
         let saved = harness.roleStore.configuration(for: TTSRefactorFixtures.BookA.bookID)
         #expect(saved.singleProfileID == system.id)
         #expect(saved.listeningMode == .single)
+        harness.session.stop()
+    }
+
+    private final class FailingCredentialStore: SecureCredentialStoring, @unchecked Sendable {
+        func data(for account: String) -> Data? { nil }
+        func save(_ data: Data, for account: String, accessibility: SecureCredentialAccessibility) -> Bool { false }
+        func remove(account: String) -> Bool { false }
+    }
+
+    @MainActor
+    @Test func credentialWriteFailureDoesNotPublishProfileOrSwitch() async throws {
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        await harness.startPlayingAudioA()
+        harness.session.pause(); harness.clearRecordings()
+        let beforeID = harness.store.activeProfileID
+        let beforeModel = harness.store.activeProfile.model
+        let beforeProfiles = harness.store.profiles
+
+        #expect(throws: TTSProfileStore.SettingsCommitError.self) {
+            try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+                kind: .openAICompatible,
+                endpoint: harness.audioA.endpoint,
+                model: "tts-should-not-apply",
+                voice: harness.audioA.voice,
+                credentials: ["apiKey": "fixture-failing-key"]
+            ), secureStore: FailingCredentialStore())
+        }
+        #expect(harness.store.activeProfileID == beforeID)
+        #expect(harness.store.activeProfile.model == beforeModel)
+        #expect(harness.store.profiles == beforeProfiles)
+        #expect(harness.providerLog.count == 0)
+        #expect(harness.resetCount == 0)
+        #expect(harness.playCount == 0)
+        #expect(harness.session.phase == .paused)
+        harness.session.stop()
+    }
+
+    @MainActor
+    @Test func settingsCommitBoundaryPublishesFinalSnapshotAndAvailableProfilesOnce() async throws {
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        await harness.startPlayingAudioA()
+        harness.clearRecordings()
+        let beforeID = harness.store.activeProfileID
+        let snapshot = try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+            kind: .openAICompatible,
+            endpoint: harness.audioA.endpoint,
+            model: "tts-1-boundary",
+            voice: harness.audioA.voice,
+            credentials: ["apiKey": "fixture-boundary-key"]
+        ), secureStore: harness.credentials, publishSessionSync: false)
+
+        #expect(snapshot.forceReconfigure)
+        #expect(snapshot.profile.id == beforeID)
+        #expect(snapshot.profile.model == "tts-1-boundary")
+        #expect(snapshot.availableProfiles == harness.store.profiles)
+        #expect(snapshot.availableProfiles.contains { $0.id == snapshot.profile.id && $0.model == "tts-1-boundary" })
+        // 完整提交结束前不发布任何中间切换。
+        #expect(harness.providerLog.count == 0)
+        #expect(harness.resetCount == 0)
+        #expect(harness.playCount == 0)
+
+        harness.store.applySessionSyncSnapshot(snapshot)
+        #expect(harness.resetCount == 1)
+        #expect(harness.playCount == 0)
+        await harness.waitUntil("边界发布后最终起播") { harness.playCount == 1 && harness.session.phase == .playing }
+        #expect(harness.playCount == 1)
+        #expect(harness.providerLog.count >= 1)
         harness.session.stop()
     }
 }

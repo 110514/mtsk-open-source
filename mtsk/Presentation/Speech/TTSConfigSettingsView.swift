@@ -867,9 +867,16 @@ struct TTSConfigSettingsView: View {
     private func saveDraft() -> Bool {
         if draftOfficial {
             let profile = draftProfile
-            store.saveProfile(profile)
-            store.selectProfile(profile)
-            commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: true)
+            let before = store.activeProfile
+            store.withoutSessionSync {
+                store.saveProfile(profile)
+                store.selectProfile(profile)
+            }
+            let policyChanged = commitPlaybackPreferences()
+            let profileChanged = store.activeProfile != before
+            store.applySessionSyncSnapshot(
+                store.sessionSyncSnapshot(forceReconfigure: profileChanged || policyChanged)
+            )
             return true
         }
         if draftKind != .system, !allowsCustomThirdParty {
@@ -877,7 +884,10 @@ struct TTSConfigSettingsView: View {
             return false
         }
         if (draftKind == .httpTTS || draftKind == .localModel), store.activeProfile.isImportedVoicePack {
-            commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: true)
+            let policyChanged = commitPlaybackPreferences()
+            if policyChanged, !session.segments.isEmpty, session.phase != .idle {
+                store.applySessionSyncSnapshot(store.sessionSyncSnapshot(forceReconfigure: true))
+            }
             return true
         }
         let d = draft
@@ -885,14 +895,15 @@ struct TTSConfigSettingsView: View {
         if draftKind == .mimo {
             voice = MiMoTTSProvider.apiVoiceName(for: voice)
         }
+        let snapshot: TTSProfileStore.SessionSyncSnapshot
         do {
-            try store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+            snapshot = try store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
                 kind: draftKind,
                 endpoint: draftProfile.endpoint,
                 model: draftProfile.model,
                 voice: voice,
                 credentials: d.credentials
-            ))
+            ), publishSessionSync: false)
         } catch let required as PremiumRequiredError {
             paywallFeature = required.feature
             return false
@@ -901,11 +912,14 @@ struct TTSConfigSettingsView: View {
             showTestResult = true
             return false
         }
-        commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: true)
+        _ = commitPlaybackPreferences()
+        store.applySessionSyncSnapshot(snapshot)
         return true
     }
 
-    private func commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: Bool) {
+    /// 提交播放偏好与导演策略；返回策略是否变化（是否强制刷新由装配层在完整提交结束后统一决定）。
+    @discardableResult
+    private func commitPlaybackPreferences() -> Bool {
         if store.enablePrefetch != draftEnablePrefetch {
             store.enablePrefetch = draftEnablePrefetch
         }
@@ -920,12 +934,7 @@ struct TTSConfigSettingsView: View {
         if previousAdaptive != draftEnableAdaptiveDirector {
             SpeechDirectorFeatureFlag.setAdaptiveDirectorEnabled(draftEnableAdaptiveDirector)
         }
-        if forceSessionReloadIfPolicyChanged,
-           policyChanged,
-           !session.segments.isEmpty,
-           session.phase != .idle {
-            session.switchProfile(store.activeProfile, forceReconfigure: true)
-        }
+        return policyChanged
     }
 
     /// 草稿连接测试（MiMo/系统语音；自定义模型保存后首次播放验证）。
