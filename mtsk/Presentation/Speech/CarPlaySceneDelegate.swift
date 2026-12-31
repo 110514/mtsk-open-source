@@ -373,7 +373,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         if let audioBook = currentAudioBook {
             audioBook.playbackRate = next
         } else if hasReadAloud {
-            readAloud.playbackRate = next
+            readAloud.setPlaybackRate(next)
         }
     }
 

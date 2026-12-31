@@ -167,6 +167,13 @@ final class ReadAloudSessionStore: ObservableObject {
         }
     }
 
+    /// 倍速唯一设置入口：设置页、阅读页/本地朗读语速面板、听书控制条与 CarPlay 都改调这里。
+    /// 同值设置短路，不写盘、不重建系统语音；实际保存与应用仍由上方 `playbackRate.didSet` 单一路径完成。
+    func setPlaybackRate(_ rate: Float) {
+        guard playbackRate != rate else { return }
+        playbackRate = rate
+    }
+
     /// 系统语音改语速热切换（审计 P1）：AVSpeech 当前 utterance rate 已固定，
     /// 从 currentCue 起按新 rate 重建，play/pause 意图保持不变。
     /// 注意：Reader 面板是连续 slider，拖动中会多次重建，松手后收敛到最终 rate。
