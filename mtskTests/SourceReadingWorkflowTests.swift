@@ -1158,14 +1158,34 @@ final class SourceReadingWorkflowTests: XCTestCase {
         let fixtureA = try makeXBSCacheFixture(name: "在途源A", host: "https://inflight-a.example")
         let ownerA = fixtureA.owner
         let ownerB = XBSSourcePartition.cookieKey(sourceUrl: "https://inflight-b.example", alias: "inflight-b")
-        let reqA = XBSRequest(url: "https://inflight-a.example/c/1.html", cacheTime: 3600)
-        let reqB1 = XBSRequest(url: "https://inflight-b.example/c/1.html", cacheTime: 3600)
-        let reqB2 = XBSRequest(url: "https://inflight-b.example/c/2.html", cacheTime: 3600)
+        func makeRequest(url: String, cachePolicy: XBSCachePolicy = .normal, cacheTime: TimeInterval = 3600) -> XBSRequest {
+            XBSRequest(
+                url: url,
+                isPOST: false,
+                httpParams: nil,
+                headers: [:],
+                requestParamsEncode: 0,
+                responseEncode: 0,
+                responseFormatType: "html",
+                responseDecryptType: nil,
+                forbidCookie: false,
+                requestDelay: 0,
+                tryCount: 1,
+                cacheTime: cacheTime,
+                cacheKey: XBSDigest.md5(url),
+                cachePolicy: cachePolicy,
+                sendsRawBody: false,
+                webView: nil
+            )
+        }
+        let reqA = makeRequest(url: "https://inflight-a.example/c/1.html")
+        let reqB1 = makeRequest(url: "https://inflight-b.example/c/1.html")
+        let reqB2 = makeRequest(url: "https://inflight-b.example/c/2.html")
 
         func assertCacheMiss(url: String, owner: String, file: StaticString = #filePath, line: UInt = #line) async {
             do {
                 _ = try await transport.fetch(
-                    XBSRequest(url: url, cachePolicy: .cacheOnly, cacheTime: 3600),
+                    makeRequest(url: url, cachePolicy: .cacheOnly),
                     cookieOwnerKey: owner
                 )
                 XCTFail("期望盘缓存未重建，但命中了旧条目: \(url)", file: file, line: line)
