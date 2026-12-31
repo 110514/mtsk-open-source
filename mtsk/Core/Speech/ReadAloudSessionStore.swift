@@ -2674,7 +2674,8 @@ final class ReadAloudSessionStore: ObservableObject {
         if let bookID = readAloudBookID {
             try? roleStore.selectSingleVoice(fallback, for: bookID)
         }
-        TTSProfileStore.shared.selectProfile(fallback)
+        // 全局配置只静默写回（不发布到别的会话），强制切换由目标会话实例自己执行一次。
+        TTSProfileStore.shared.selectProfile(fallback, publishSessionSync: false)
         switchProfile(fallback, forceReconfigure: true)
         if phase != .playing {
             resume()

@@ -746,7 +746,9 @@ final class TTSProfileStore: ObservableObject {
         profiles.insert(official, at: min(1, profiles.count))
     }
 
-    func selectProfile(_ profile: TTSProviderProfile) {
+    /// 选择活动配置。`publishSessionSync == false` 时只写回活动配置持久化、不发布会话同步，
+    /// 由持有目标会话的调用方自行执行一次切换（避免经 `activeProfileID.didSet` 先同步一次造成重复切换）。
+    func selectProfile(_ profile: TTSProviderProfile, publishSessionSync: Bool = true) {
         if profile.isOfficial, !officialServiceConfiguredProvider() {
             return
         }
@@ -755,7 +757,11 @@ final class TTSProfileStore: ObservableObject {
             return
         }
         quickStartRuntimeProfile = nil
-        activeProfileID = profile.id
+        if publishSessionSync {
+            activeProfileID = profile.id
+        } else {
+            withoutSessionSync { activeProfileID = profile.id }
+        }
     }
 
     /// 快捷朗读专用：当官方服务不可用且用户此前持久化选择了官方模型时，
