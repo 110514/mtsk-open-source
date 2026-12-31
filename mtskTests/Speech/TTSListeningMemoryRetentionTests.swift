@@ -96,16 +96,18 @@ struct TTSListeningMemoryRetentionTests {
                 return (response, body)
             }
         )
+        // 按 httpResponseObject 的实际公开契约调用：rawText / body / raw / request / url
+        // 均为函数，text 与 statusCode 为值属性。
         let result = try runtime.evaluateSync(
             script: """
             var response = _nativeHTTPGet('https://bridge.example/data');
             return [
               response.statusCode,
               response.text,
-              response.rawText,
+              response.rawText(),
               response.body(),
               response.raw().toString(),
-              response.raw().request.url()
+              response.raw().request().url()
             ].join('|');
             """,
             config: ["bookSourceUrl": "https://bridge.example"],
