@@ -378,8 +378,8 @@ final class TTSProfileStore: ObservableObject {
         if !preserveStoredProfilesOnInit {
             _ = saveProfilesToDisk()
         }
-        if let migratedRate = legacyMigration.migratedPlaybackRate,
-           defaults === UserDefaults.standard {
+        // 迁移值属于当前 store（隔离 defaults 实例同样生效）；是否应用到会话由绑定后的发布与应用条件决定。
+        if let migratedRate = legacyMigration.migratedPlaybackRate {
             pendingMigratedPlaybackRate = migratedRate
             pendingMigratedPlaybackRateOverridesExisting = false
         }
@@ -417,7 +417,7 @@ final class TTSProfileStore: ObservableObject {
             }
         }
         suppressSessionSync = false
-        if let rate = restored.migratedPlaybackRate, defaults === UserDefaults.standard {
+        if let rate = restored.migratedPlaybackRate {
             pendingMigratedPlaybackRate = rate
             pendingMigratedPlaybackRateOverridesExisting = true
         }
