@@ -352,6 +352,24 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
     var reusableContextMissCount: Int {
         locked { reusableContextCreationCount }
     }
+
+#if DEBUG
+    /// 测试用：当前实例仍持有的池化 JSContext（普通池 + jsLib 共享 realm）快照。
+    /// 不保留调用方引用，便于测试用弱引用分别观测 JSContext/VM 与 JSRuntime 是否释放。
+    func debugRetainedContexts() -> [JSContext] {
+        var contexts = locked { reusableContextPool.map(\.context) }
+        let realms = locked { Array(jsLibRealms.values) }
+        for realm in realms {
+            realm.lock.lock()
+            if let context = realm.pooledContext?.context {
+                contexts.append(context)
+            }
+            realm.lock.unlock()
+        }
+        return contexts
+    }
+#endif
+
     private var jsLibRealms: [String: JSLibRealm] = [:]
     private var jsLibRealmAccessClock = 0
     private let maxJSLibContextPoolSize = 8
@@ -6061,20 +6079,36 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         }
         let bodyText = response.body
         let urlText = response.finalURL ?? ""
-        let requestObject = JSValue(newObjectIn: context)
-        let rawObject = JSValue(newObjectIn: context)
         let bodyBlock: @convention(block) () -> String = { bodyText }
         let stringBlock: @convention(block) () -> String = { bodyText }
-        let urlBlock: @convention(block) () -> String = { urlText }
-        let requestBlock: @convention(block) () -> JSValue? = { requestObject }
-        let rawBlock: @convention(block) () -> JSValue? = { rawObject }
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "url" as NSString)
-        requestObject?.setObject(urlText, forKeyedSubscript: "urlText" as NSString)
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "toString" as NSString)
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "valueOf" as NSString)
-        rawObject?.setObject(requestBlock, forKeyedSubscript: "request" as NSString)
-        rawObject?.setObject(stringBlock, forKeyedSubscript: "toString" as NSString)
-        rawObject?.setObject(stringBlock, forKeyedSubscript: "valueOf" as NSString)
+        // 这些 block 会挂在同一 JSContext 的 JS 对象上：绝不能捕获 JSValue（JSValue 强持有
+        // JSContext），否则形成 JSContext → JS 函数对象 → block → JSValue → JSContext 的
+        // ObjC/JSC 级保留环，JSRuntime 释放后 JSC 堆仍无法回收。改为在调用时从
+        // JSContext.current() 现场构造嵌套对象，block 只捕获纯 Swift 值。
+        let makeRequestObject: (JSContext) -> JSValue? = { currentContext in
+            let requestObject = JSValue(newObjectIn: currentContext)
+            let currentURLBlock: @convention(block) () -> String = { urlText }
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "url" as NSString)
+            requestObject?.setObject(urlText, forKeyedSubscript: "urlText" as NSString)
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "toString" as NSString)
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "valueOf" as NSString)
+            return requestObject
+        }
+        let makeRawObject: (JSContext) -> JSValue? = { currentContext in
+            let rawObject = JSValue(newObjectIn: currentContext)
+            let requestBlock: @convention(block) () -> JSValue? = {
+                guard let currentContext = JSContext.current() else { return nil }
+                return makeRequestObject(currentContext)
+            }
+            rawObject?.setObject(requestBlock, forKeyedSubscript: "request" as NSString)
+            rawObject?.setObject(stringBlock, forKeyedSubscript: "toString" as NSString)
+            rawObject?.setObject(stringBlock, forKeyedSubscript: "valueOf" as NSString)
+            return rawObject
+        }
+        let rawBlock: @convention(block) () -> JSValue? = {
+            guard let currentContext = JSContext.current() else { return nil }
+            return makeRawObject(currentContext)
+        }
         object.setObject(bodyBlock, forKeyedSubscript: "body" as NSString)
         object.setObject(rawBlock, forKeyedSubscript: "raw" as NSString)
         object.setObject(stringBlock, forKeyedSubscript: "rawText" as NSString)

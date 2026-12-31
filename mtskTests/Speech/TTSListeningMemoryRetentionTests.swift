@@ -1,10 +1,11 @@
 import Foundation
+import JavaScriptCore
 import Testing
 @testable import mtsk
 
 /// 听书内存持续上涨回归：HTTPTTSProvider 每个片段都会新建 JSRuntime/JSContext；
 /// 注入到 JSContext 全局的原生桥闭包必须不形成 runtime → 池化上下文 → block → runtime 的强引用环，
-/// 这样 Provider 释放后 JSRuntime 与其池化上下文才能真正释放。
+/// 这样 Provider 释放后 JSRuntime、池化 JSContext 与 JSC 对象图才能真正释放。
 @Suite("TTS listening memory retention", .serialized)
 struct TTSListeningMemoryRetentionTests {
 
@@ -57,7 +58,12 @@ struct TTSListeningMemoryRetentionTests {
     private func makeAndReleasePooledRuntime(
         config: [String: Any],
         script: String
-    ) throws -> (result: Any, pooledContextCount: Int, weakRuntime: WeakRef<JSRuntime>) {
+    ) throws -> (
+        result: Any,
+        pooledContextCount: Int,
+        weakRuntime: WeakRef<JSRuntime>,
+        weakContexts: [WeakRef<JSContext>]
+    ) {
         let runtime = JSRuntime(environment: .current, cryptoBridge: CryptoBridge())
         let result = try runtime.evaluateSync(
             script: script,
@@ -65,7 +71,50 @@ struct TTSListeningMemoryRetentionTests {
             params: [:],
             result: nil
         )
-        return (result, runtime.reusableContextPoolCount, WeakRef(runtime))
+        let contexts = runtime.debugRetainedContexts()
+        let weakContexts = contexts.map { WeakRef($0) }
+        return (result, runtime.reusableContextPoolCount, WeakRef(runtime), weakContexts)
+    }
+
+    private func makeAndReleaseHTTPBridgeRuntime(round: Int) throws -> (
+        result: String,
+        weakRuntime: WeakRef<JSRuntime>,
+        weakContexts: [WeakRef<JSContext>]
+    ) {
+        let body = Data("{\"round\":\(round)}".utf8)
+        let runtime = JSRuntime(
+            environment: .current,
+            cryptoBridge: CryptoBridge(),
+            lowLevelHTTPBridgeHandler: { request in
+                let url = request.url ?? URL(string: "https://bridge.example/data")!
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, body)
+            }
+        )
+        let result = try runtime.evaluateSync(
+            script: """
+            var response = _nativeHTTPGet('https://bridge.example/data');
+            return [
+              response.statusCode,
+              response.text,
+              response.rawText,
+              response.body(),
+              response.raw().toString(),
+              response.raw().request.url()
+            ].join('|');
+            """,
+            config: ["bookSourceUrl": "https://bridge.example"],
+            params: [:],
+            result: nil
+        ) as? String
+        let contexts = runtime.debugRetainedContexts()
+        let weakContexts = contexts.map { WeakRef($0) }
+        return (result ?? "", WeakRef(runtime), weakContexts)
     }
 
     private func makeProfile() -> TTSProviderProfile {
@@ -91,7 +140,8 @@ struct TTSListeningMemoryRetentionTests {
 
     private func synthesizeOnceAndRelease() async throws -> (
         weakProvider: WeakRef<HTTPTTSProvider>,
-        weakRuntime: WeakRef<JSRuntime>
+        weakRuntime: WeakRef<JSRuntime>,
+        weakContexts: [WeakRef<JSContext>]
     ) {
         let suite = "tts-memory-retention-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -111,10 +161,33 @@ struct TTSListeningMemoryRetentionTests {
             TTSSynthesisRequest(text: "你好", voice: nil, speed: 1.0, format: .mp3)
         )
         let runtime = try #require(provider.debugCachedJSRuntime)
-        return (WeakRef(provider), WeakRef(runtime))
+        let contexts = runtime.debugRetainedContexts()
+        return (WeakRef(provider), WeakRef(runtime), contexts.map { WeakRef($0) })
     }
 
-    @Test func jsRuntimeWithPooledNativeBridgesDeallocatesAfterRelease() throws {
+    private func makeEnvironment(javaScriptTimeout: TimeInterval) -> AppEnvironment {
+        let current = AppEnvironment.current
+        return AppEnvironment(
+            buildFlavor: current.buildFlavor,
+            maxSearchConcurrency: current.maxSearchConcurrency,
+            maxChapterPageCount: current.maxChapterPageCount,
+            requestTimeout: current.requestTimeout,
+            javaScriptTimeout: javaScriptTimeout
+        )
+    }
+
+    private func waitForRelease(
+        runtime: WeakRef<JSRuntime>,
+        contexts: [WeakRef<JSContext>],
+        timeout: TimeInterval = 3
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, runtime.value != nil || contexts.contains(where: { $0.value != nil }) {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    @Test func jsRuntimeWithPooledNativeBridgesDeallocatesContextAndRuntime() throws {
         let expected = CryptoBridge().md5("abc")
         let outcome = try makeAndReleasePooledRuntime(
             config: ["bookSourceUrl": "https://runtime-release.example"],
@@ -122,10 +195,12 @@ struct TTSListeningMemoryRetentionTests {
         )
         #expect(outcome.result as? String == expected)
         #expect(outcome.pooledContextCount == 1, "原生桥求值应创建并回池一个 JSContext")
+        #expect(!outcome.weakContexts.isEmpty, "应能观测到池化 JSContext")
+        #expect(outcome.weakContexts.allSatisfy { $0.value == nil }, "池化 JSContext 必须随 JSRuntime 释放")
         #expect(outcome.weakRuntime.value == nil, "池化 JSContext 的原生桥不得强引用 JSRuntime 导致永不释放")
     }
 
-    @Test func jsRuntimeWithSharedJSLibRealmDeallocatesAfterRelease() throws {
+    @Test func jsRuntimeWithSharedJSLibRealmDeallocatesContextAndRuntime() throws {
         let expected = CryptoBridge().md5("abc")
         let outcome = try makeAndReleasePooledRuntime(
             config: [
@@ -135,16 +210,112 @@ struct TTSListeningMemoryRetentionTests {
             script: "return sharedHelper();"
         )
         #expect(outcome.result as? String == expected)
+        #expect(!outcome.weakContexts.isEmpty, "应能观测到 jsLib 共享 realm 的 JSContext")
+        #expect(outcome.weakContexts.allSatisfy { $0.value == nil }, "jsLib realm JSContext 必须随 JSRuntime 释放")
         #expect(outcome.weakRuntime.value == nil, "jsLib 共享 realm 的原生桥不得强引用 JSRuntime 导致永不释放")
     }
 
-    @Test func httpTTSProviderReleasesJSRuntimeAfterSynthesis() async throws {
-        let weak = try await synthesizeOnceAndRelease()
-        for _ in 0..<50 {
-            if weak.weakRuntime.value == nil, weak.weakProvider.value == nil { break }
-            await Task.yield()
+    @Test func jsHTTPResponseBridgeReleasesContextAndRuntimeAcrossRounds() throws {
+        for round in 0..<8 {
+            let outcome = try makeAndReleaseHTTPBridgeRuntime(round: round)
+            let payload = "{\"round\":\(round)}"
+            #expect(outcome.result == "200|\(payload)|\(payload)|\(payload)|\(payload)|https://bridge.example/data")
+            #expect(!outcome.weakContexts.isEmpty, "HTTP 响应桥求值应产生可观测 JSContext")
+            #expect(outcome.weakContexts.allSatisfy { $0.value == nil }, "HTTP 响应桥对象图不得独立保留 JSContext")
+            #expect(outcome.weakRuntime.value == nil, "HTTP 响应桥求值结束后 JSRuntime 必须释放")
         }
+    }
+
+    @Test func httpTTSProviderReleasesJSRuntimeAndContextAfterSynthesis() async throws {
+        let weak = try await synthesizeOnceAndRelease()
+        await waitForRelease(runtime: weak.weakRuntime, contexts: weak.weakContexts)
         #expect(weak.weakProvider.value == nil)
+        #expect(!weak.weakContexts.isEmpty, "HTTPTTS 合成应产生可观测 JSContext")
+        #expect(weak.weakContexts.allSatisfy { $0.value == nil }, "HTTPTTSProvider 释放后 JSContext 必须释放")
         #expect(weak.weakRuntime.value == nil, "HTTPTTSProvider 释放后其 JSRuntime 必须随之释放")
+    }
+
+    @Test func timedOutEvaluationReleasesRuntimeAndContextAfterWorkerFinishes() async throws {
+        var runtime: JSRuntime? = JSRuntime(
+            environment: makeEnvironment(javaScriptTimeout: 0.05),
+            cryptoBridge: CryptoBridge()
+        )
+        let weakRuntime = WeakRef(runtime!)
+        _ = try runtime!.evaluateSync(
+            script: "return 1;",
+            config: ["bookSourceUrl": "https://timeout-release.example"],
+            params: [:],
+            result: nil
+        )
+        let weakContexts = runtime!.debugRetainedContexts().map { WeakRef($0) }
+        #expect(!weakContexts.isEmpty)
+
+        var didTimeOut = false
+        do {
+            _ = try await runTimedOutEvaluation(on: runtime!)
+        } catch {
+            didTimeOut = true
+        }
+        #expect(didTimeOut, "超时脚本应返回超时/取消错误")
+        runtime = nil
+        await waitForRelease(runtime: weakRuntime, contexts: weakContexts)
+        #expect(weakRuntime.value == nil, "超时 worker 完成后 JSRuntime 必须释放")
+        #expect(weakContexts.allSatisfy { $0.value == nil }, "超时 worker 完成后池化 JSContext 必须释放")
+    }
+
+    private func runTimedOutEvaluation(on runtime: JSRuntime) async throws -> Any {
+        try await runtime.evaluate(
+            script: "const end = Date.now() + 180; while (Date.now() < end) {} 'done';",
+            config: ["bookSourceUrl": "https://timeout-release.example"],
+            params: [:],
+            result: nil
+        )
+    }
+
+    @Test func cancelledEvaluationReleasesRuntimeAndContextAfterWorkerFinishes() async throws {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let body = Data("{}".utf8)
+        var runtime: JSRuntime? = JSRuntime(
+            environment: .current,
+            cryptoBridge: CryptoBridge(),
+            lowLevelHTTPBridgeHandler: { request in
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2)
+                let url = request.url ?? URL(string: "https://cancel.example/data")!
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, body)
+            }
+        )
+        let weakRuntime = WeakRef(runtime!)
+        _ = try runtime!.evaluateSync(
+            script: "return 1;",
+            config: ["bookSourceUrl": "https://cancel.example"],
+            params: [:],
+            result: nil
+        )
+        let weakContexts = runtime!.debugRetainedContexts().map { WeakRef($0) }
+        #expect(!weakContexts.isEmpty)
+
+        let script = "return _nativeHTTPGet('https://cancel.example/data');"
+        let config: [String: Any] = ["bookSourceUrl": "https://cancel.example"]
+        let task = Task { [runtime] in
+            guard let runtime else { return }
+            _ = try? await runtime.evaluate(script: script, config: config, params: [:], result: nil)
+        }
+        #expect(entered.wait(timeout: .now() + 2) == .success, "JS 工作线程应进入 HTTP 桥")
+        task.cancel()
+        release.signal()
+        _ = await task.result
+
+        runtime = nil
+        await waitForRelease(runtime: weakRuntime, contexts: weakContexts)
+        #expect(weakRuntime.value == nil, "取消的 worker 完成后 JSRuntime 必须释放")
+        #expect(weakContexts.allSatisfy { $0.value == nil }, "取消的 worker 完成后池化 JSContext 必须释放")
     }
 }
