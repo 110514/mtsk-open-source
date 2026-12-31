@@ -141,8 +141,8 @@ final class SourceIntelligenceTests: XCTestCase {
         let readableJS = LegadoBookSource(
             bookSourceUrl: "https://example.com/js",
             bookSourceName: "JS源",
-            enabled: true,
-            enabledExplore: true,
+            enabled: .bool(true),
+            enabledExplore: .bool(true),
             exploreUrl: "榜单::https://example.com/top",
             mainJs: "function getContent(book, chapter) { return 'ok'; }"
         )

@@ -978,7 +978,7 @@ final class RecommendationDataLayerTests: XCTestCase {
         let searchUseCase = SearchBooksUseCase(
             environment: .current,
             sourceRepository: sourceRepo,
-            runner: WorkflowRunner(),
+            runner: NoOpRecommendationRunner(),
             deduplicator: SearchResultDeduplicator()
         )
         let historySuite = "RecommendationQuickAdd.\(UUID().uuidString)"
@@ -999,7 +999,7 @@ final class RecommendationDataLayerTests: XCTestCase {
 
         func makeEntry(sourceID: String, name: String, author: String?, url: String) -> RecommendedBook {
             let item = makeBookshelfCandidate(sourceID: sourceID, name: name, author: author, detailURL: url)
-            return RecommendedBook(item: item, score: 1, reason: "测试", genre: .fantasy, mediaKind: .text)
+            return RecommendedBook(item: item, score: 1, reason: "测试", genre: "玄幻", mediaKind: .text)
         }
 
         func makeBookshelfItem(
@@ -1168,6 +1168,40 @@ private struct EmptyRecommendationReadingStatsRepo: ReadingStatsRepositoryProtoc
     func fetchBookTotals(dayKeys: [String], limit: Int) async throws -> [ReadingStatsBookTotal] { [] }
     func fetchMediaTotals(dayKeys: [String]) async throws -> [ReadingMediaType: Int] { [:] }
     func fetchActiveDayKeys(sinceDayKey: String) async throws -> Set<String> { [] }
+}
+
+private struct NoOpRecommendationRunner: SourceActionRunning {
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookWorld(
+        source: NormalizedBookSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
 }
 
 /// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。
