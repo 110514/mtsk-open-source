@@ -3,6 +3,46 @@ import Foundation
 import Testing
 @testable import mtsk
 
+#if DEBUG
+/// 可控系统语音合成器替身：不触发真实发声与自然 delegate 回调，只记录命令并维护 speaking/paused 状态。
+@MainActor
+private final class ControllableSystemSpeechSynthesizer: SystemSpeechSynthesizing {
+    weak var delegate: (any AVSpeechSynthesizerDelegate)?
+    var isSpeaking = false
+    var isPaused = false
+    private(set) var speakCount = 0
+    private(set) var pauseCount = 0
+    private(set) var continueCount = 0
+    private(set) var stopCount = 0
+
+    func speak(_ utterance: AVSpeechUtterance) {
+        speakCount += 1
+        isSpeaking = true
+        isPaused = false
+    }
+
+    @discardableResult func continueSpeaking() -> Bool {
+        continueCount += 1
+        isPaused = false
+        isSpeaking = true
+        return true
+    }
+
+    @discardableResult func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+        pauseCount += 1
+        isPaused = true
+        return true
+    }
+
+    @discardableResult func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+        stopCount += 1
+        isSpeaking = false
+        isPaused = false
+        return true
+    }
+}
+#endif
+
 /// PR-28（R5 命令序列基线，仅测试）：用真实 `AudioPlaybackController` 跑通
 /// 单段文件 / 连续队列 / 系统语音的起停、暂停恢复、切段与系统中断命令序列。
 /// 断言只观察 `AudioPlaybackControlling` 的公开契约与既有回调，不改生产代码。
@@ -150,9 +190,9 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(states == [true])
 
         // 等到真实 utterance 已开始回调逐字范围，而不是只凭同步标志位判断"在播"。
-        // CI 模拟器首次启动语音合成冷启动可能超过 6s，这里给足 20s 上限并保留真实信号等待；
-        // 但 CI 模拟器可能完全没有系统语音输出信号（真机已验证通过），此时记为已知问题而非假失败，
-        // 非 CI 环境等不到信号仍按真实失败处理。
+        // 基线能力记录：main run 52989920070（2026-12-31）CI 模拟器全程无真实 range 回调，
+        // 同版本真机已验证通过；因此仅当 CI 全程观测不到首个真实信号时把依赖范围的断言记为已知问题。
+        // 一旦起播阶段观测到真实信号，后续恢复必须继续收到范围（见下方硬门禁），不再按 CI 降级。
         let firstRangeObserved = await waitUntil(
             "系统语音开始回调范围",
             timeout: 20.0,
@@ -183,22 +223,12 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(controller.isPlaying)
         #expect(states == [true, false, true])
         if firstRangeObserved {
-            let resumedWithRanges = await waitUntil(
-                "恢复后继续收到后续范围",
-                recordTimeoutIssue: false
-            ) { ranges.count > rangesAtPause }
-            if resumedWithRanges {
-                #expect(ranges.count > rangesAtPause)
-            } else if isCI {
-                withKnownIssue("CI 模拟器恢复后收不到后续系统语音逐字回调（真机已验证通过）", isIntermittent: true) {
-                    #expect(ranges.count > rangesAtPause)
-                }
-            } else {
-                Issue.record("等待超时：恢复后继续收到后续范围")
-            }
+            // 起播已观测到真实系统语音信号：恢复后必须继续收到逐字范围，失败即真实回归，CI 同样硬失败。
+            await waitUntil("恢复后继续收到后续范围") { ranges.count > rangesAtPause }
+            #expect(ranges.count > rangesAtPause)
         } else if isCI {
-            // 起播阶段已确认 CI 无系统语音信号：保留相同断言但按已知问题记录，不重复空等 6 秒。
-            withKnownIssue("CI 模拟器无系统语音逐字回调（真机已验证通过）", isIntermittent: true) {
+            // 起播阶段已确认本次 CI 全程无真实系统语音信号：保留相同断言但按已知问题记录，不重复空等 6 秒。
+            withKnownIssue("CI 模拟器全程无系统语音逐字回调（基线 run 52989920070；真机已验证通过）", isIntermittent: true) {
                 #expect(ranges.count > rangesAtPause)
             }
         } else {
@@ -229,7 +259,9 @@ struct AudioPlaybackControllerCommandSequenceTests {
     }
 
     @Test func systemSpeechRangeGateMapsOffsetsAndFiltersPauseResumeStop() async throws {
-        let controller = AudioPlaybackController()
+        // 使用可控合成器事件源：真实 play 走完整控制器路径，但不会产生自然语音回调干扰断言。
+        let synthesizer = ControllableSystemSpeechSynthesizer()
+        let controller = AudioPlaybackController(speechSynthesizer: synthesizer)
         try await controller.prepareSystemVoice()
         var ranges: [NSRange] = []
         controller.onSystemSpeechRange = { ranges.append($0) }
@@ -242,6 +274,9 @@ struct AudioPlaybackControllerCommandSequenceTests {
         )
         #expect(controller.isPlaying)
         #expect(controller.isSystemSpeech)
+        #expect(synthesizer.speakCount == 1)
+        #expect(synthesizer.isSpeaking)
+        #expect(ranges.isEmpty)
 
         // 走真实 delegate 入口：字符范围应换算成带基址的绝对 UTF-16 坐标。
         controller.simulateSystemSpeechRangeForTesting(NSRange(location: 10, length: 2))
@@ -254,12 +289,14 @@ struct AudioPlaybackControllerCommandSequenceTests {
         controller.simulateSystemSpeechRangeForTesting(NSRange(location: 20, length: 2))
         controller.pause()
         #expect(!controller.isPlaying)
+        #expect(synthesizer.pauseCount == 1)
         try await Task.sleep(nanoseconds: 80_000_000)
         #expect(ranges.count == 1)
 
         // 恢复后新代际回调正常送达，并继续按基址换算。
         controller.resume()
         #expect(controller.isPlaying)
+        #expect(synthesizer.continueCount == 1)
         controller.simulateSystemSpeechRangeForTesting(NSRange(location: 30, length: 2))
         await waitUntil("恢复后新代际范围回调") { ranges.count == 2 }
         #expect(ranges.last == NSRange(location: 72, length: 2))
@@ -267,6 +304,7 @@ struct AudioPlaybackControllerCommandSequenceTests {
         // 停止后旧 utterance 的迟到回调不得补发范围。
         controller.simulateSystemSpeechRangeForTesting(NSRange(location: 40, length: 2))
         controller.stop()
+        #expect(synthesizer.stopCount == 1)
         try await Task.sleep(nanoseconds: 80_000_000)
         #expect(!controller.isPlaying)
         #expect(!controller.isSystemSpeech)
