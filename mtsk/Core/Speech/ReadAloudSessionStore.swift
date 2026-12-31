@@ -2674,8 +2674,7 @@ final class ReadAloudSessionStore: ObservableObject {
         if let bookID = readAloudBookID {
             try? roleStore.selectSingleVoice(fallback, for: bookID)
         }
-        TTSProfileStore.shared.selectProfile(fallback)
-        switchProfile(fallback, forceReconfigure: true)
+        TTSProfileStore.shared.selectProfile(fallback, forceReconfigure: true)
         if phase != .playing {
             resume()
         }

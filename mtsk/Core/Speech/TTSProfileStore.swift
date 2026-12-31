@@ -746,7 +746,9 @@ final class TTSProfileStore: ObservableObject {
         profiles.insert(official, at: min(1, profiles.count))
     }
 
-    func selectProfile(_ profile: TTSProviderProfile) {
+    /// 选择活动配置。`forceReconfigure == true` 时把「写回活动配置 + 强制刷新会话」合并为一次发布，
+    /// 避免先由 `activeProfileID.didSet` 非强制同步一次、调用方再显式强制切换一次（PR-23 实测重复切换）。
+    func selectProfile(_ profile: TTSProviderProfile, forceReconfigure: Bool = false) {
         if profile.isOfficial, !officialServiceConfiguredProvider() {
             return
         }
@@ -755,7 +757,12 @@ final class TTSProfileStore: ObservableObject {
             return
         }
         quickStartRuntimeProfile = nil
-        activeProfileID = profile.id
+        if forceReconfigure {
+            withoutSessionSync { activeProfileID = profile.id }
+            applySessionSyncSnapshot(sessionSyncSnapshot(forceReconfigure: true))
+        } else {
+            activeProfileID = profile.id
+        }
     }
 
     /// 快捷朗读专用：当官方服务不可用且用户此前持久化选择了官方模型时，

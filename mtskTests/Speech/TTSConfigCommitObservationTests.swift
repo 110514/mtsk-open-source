@@ -270,21 +270,20 @@ struct TTSConfigCommitObservationTests {
     }
 
     @MainActor
-    @Test func systemVoiceContinuePathCountsOneRoleNoticeTwoSwitchesThreeResetsOnePlayback() async throws {
+    @Test func systemVoiceContinuePathCountsOneRoleNoticeOneSwitchTwoResetsOnePlayback() async throws {
         let harness = try Harness()
         defer { harness.cleanup() }
         await harness.startPlayingAudioA()
         harness.clearRecordings()
         let system = try #require(harness.store.profiles.first { $0.kind == .system })
         // 生产 switchToSystemVoiceAndContinue() 硬编码 TTSProfileStore.shared，测试用注入实例按同顺序重放：
-        // ① 角色改单音色系统语音（通知 1 次）→ ② selectProfile → 观察器 sync → ③ 显式强制 switchProfile → ④ resume()。
+        // ① 角色改单音色系统语音（通知 1 次）→ ② selectProfile(forceReconfigure: true) 一次发布 → ③ resume()。
         try harness.roleStore.selectSingleVoice(system, for: TTSRefactorFixtures.BookA.bookID)
-        harness.store.selectProfile(system)
-        harness.session.switchProfile(system, forceReconfigure: true)
+        harness.store.selectProfile(system, forceReconfigure: true)
         if harness.session.phase != .playing { harness.session.resume() }
-        // 同步返回时：角色通知 1 次；3 次重置（角色刷新 1 + switchProfile 2）；尚无真实起播。
+        // 同步返回时：角色通知 1 次；2 次重置（角色刷新 1 + 单次强制切换 1）；尚无真实起播。
         #expect(harness.roleNotices.all == [TTSRefactorFixtures.BookA.bookID])
-        #expect(harness.resetCount == 3)
+        #expect(harness.resetCount == 2)
         #expect(harness.playCount == 0)
         #expect(harness.session.phase == .preparing)
         await harness.waitUntil("最终由系统语音起播") { harness.playCount >= 1 && harness.session.phase == .playing }
@@ -464,6 +463,21 @@ struct TTSConfigCommitObservationTests {
         try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(harness.playCount == 0)
         #expect(harness.systemPlayCount == 0)
+        #expect(harness.session.phase == .paused)
+        harness.session.stop()
+    }
+
+    @MainActor
+    @Test func forcedProfileSelectionStillRefreshesSameActiveProfileOnce() async throws {
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        await harness.startPlayingAudioA()
+        harness.session.pause(); harness.clearRecordings()
+        harness.store.selectProfile(harness.audioA, forceReconfigure: true)
+        #expect(harness.session.activeProfile.id == harness.audioA.id)
+        #expect(harness.providerLog.count == 1)
+        #expect(harness.resetCount == 1)
+        #expect(harness.playCount == 0)
         #expect(harness.session.phase == .paused)
         harness.session.stop()
     }
