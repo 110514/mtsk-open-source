@@ -124,8 +124,8 @@ actor LocalBookLibraryWorker {
         }
         cachedBooks = books
         // 早期本地构建把漫画条目写在了 library.json 里，读出来后就搬回单独文件。
-        // save() 先写 library-comic.json 再改写 library.json：任一步失败都还有另一份
-        // 索引读得回漫画，它的目录不会被下一次孤儿清扫当成无主的删掉。
+        // 这是跨两份索引的一次事务：要么两处都搬好，要么一处都不动，下次启动再迁一次；
+        // 任一刻磁盘上至少有一份索引认得这本漫画，目录不会被孤儿清扫当成无主的删掉。
         if primary.books.contains(where: { $0.format.isMOBIComic }) { try? save(books) }
         return books
     }
@@ -195,24 +195,52 @@ actor LocalBookLibraryWorker {
         }
     }
 
+    /// 两份索引各是一次独立提交。普通操作只会改其中一份（删一本漫画不动 library.json，
+    /// 删一本 EPUB 不动漫画索引），这时只提交它自己那一份：写失败等于整体没发生，
+    /// 调用方把目录挪回去之后磁盘仍旧自洽。
+    /// 两份都要改时（早期布局迁移、跨格式的批量改动）才是跨索引事务：第二份写失败就把
+    /// 已经写进去的那份退回原字节。只靠固定写入顺序做不到这件事 —— 外层调用方按
+    /// 「一份索引」的假设回滚目录，磁盘上却已经少了一条，重启的孤儿清扫会把它删掉。
     private func save(_ books: [LocalBook]) throws {
         // library.json 只放旧版本认得的格式：它在解码时碰到未知 Format 会让整份索引失败。
         let legacy = books.filter { !$0.format.isMOBIComic }
         let comics = books.filter { $0.format.isMOBIComic }
-        // 先写漫画那份：它写失败时 library.json 还是旧内容（早期布局迁移的漫画条目
-        // 还在里面），反过来则会出现两份索引都没有漫画、它的目录被下次孤儿清扫删掉的窗口。
-        // 两份都写成功后才删掉不再需要的旧文件。
         let keepsComics = !comics.isEmpty || !preservedEntries.comic.isEmpty
+        var writes: [(url: URL, data: Data)] = []
         if keepsComics {
-            try indexWriter(try Self.encode(comics, preserving: preservedEntries.comic), comicIndex)
+            writes.append((url: comicIndex, data: try Self.encode(comics, preserving: preservedEntries.comic)))
         }
-        try indexWriter(try Self.encode(legacy, preserving: preservedEntries.main), index)
+        writes.append((url: index, data: try Self.encode(legacy, preserving: preservedEntries.main)))
+
+        var committed: [(url: URL, previous: Data?)] = []
+        do {
+            for write in writes {
+                // 内容没变就不提交：单格式操作因此只会碰自己那份索引。
+                let previous = try? Data(contentsOf: write.url)
+                guard previous != write.data else { continue }
+                try indexWriter(write.data, write.url)
+                committed.append((url: write.url, previous: previous))
+            }
+        } catch {
+            // 只回滚已经写成功的那几份，它们刚刚写通过，退回原样是最可能的成功路径。
+            for step in committed.reversed() { restore(step.previous, to: step.url) }
+            throw error
+        }
+        // 两份都提交成功后才删掉不再需要的旧文件。
         if !keepsComics { try? manager.removeItem(at: comicIndex) }
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
         try? manager.removeItem(at: comicProgressIndex)
+    }
+
+    /// 把一份索引退回保存前的字节；它原本不存在就把刚写的这份删掉。
+    private func restore(_ previous: Data?, to url: URL) {
+        guard let previous else { try? manager.removeItem(at: url); return }
+        if (try? indexWriter(previous, url)) != nil { return }
+        // 注入的写入器失败时再走一次直写：回滚本身比「谁写的」更要紧。
+        try? previous.write(to: url, options: .atomic)
     }
 
     /// 读不懂的条目按原始 JSON 拼回数组：一次保存不该把升级前写下的书弄丢。
@@ -386,6 +414,7 @@ actor LocalBookLibraryWorker {
             book.groupID = BookshelfCustomGroups.activeCustomGroupID()
         }
         books.insert(book, at: 0)
+        // 保存失败时索引里还没有这本，删掉目录不会留下指向空目录的条目。
         do { try save(books) }
         catch { try? manager.removeItem(at: destination); throw error }
         return books
@@ -755,6 +784,7 @@ actor LocalBookLibraryWorker {
         let exists = manager.fileExists(atPath: directory.path)
         if exists { try manager.moveItem(at: directory, to: trash) }
         books.removeAll { $0.id == id }
+        // save 抛错时磁盘索引与调用前一致，目录搬回去就还是原来那本书。
         do { try save(books) }
         catch { if exists { try? manager.moveItem(at: trash, to: directory) }; throw error }
         if exists { try? manager.removeItem(at: trash) }

@@ -245,10 +245,10 @@ struct LocalBookDowngradeTests {
         let interrupted = LocalBookLibraryWorker(rootURL: root, indexWriter: failingWrites(to: "library.json"))
         let loaded = try await interrupted.load()
         #expect(Set(loaded.map(\.id)) == Set([seeded.legacy.id, seeded.comic.id]))
-        #expect(FileManager.default.fileExists(atPath: indexURL(root, comic: true).path),
-                "第一份写成功才轮到改写 library.json")
+        #expect(!FileManager.default.fileExists(atPath: indexURL(root, comic: true).path),
+                "第二份写失败，已经写进去的漫画索引要被回滚撤掉")
         let keptLegacyIndex = try String(contentsOf: indexURL(root), encoding: .utf8)
-        #expect(keptLegacyIndex.contains(seeded.comic.id), "第二份写失败时旧条目必须还在")
+        #expect(keptLegacyIndex.contains(seeded.comic.id), "磁盘要回到迁移前的样子，旧条目必须还在")
 
         let restarted = try await LocalBookLibraryWorker(rootURL: root).load()
         let comic = try #require(restarted.first { $0.id == seeded.comic.id })
