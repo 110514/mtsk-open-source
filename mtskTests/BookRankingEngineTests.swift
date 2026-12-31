@@ -706,7 +706,7 @@ final class BookRankingEngineTests: XCTestCase {
         let a = makeItem(0, category: "玄幻", weight: 0, bookName: "低权重书", author: "作者甲")
         let b = makeItem(1, category: "玄幻", weight: 99_999, bookName: "高权重假热书", author: "作者乙")
         let ranked = BookRankingEngine.rank(
-            candidates: [a, b], profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10, seed: 0
+            candidates: [a, b], profile: nil, excludedTitles: [], dismissedIDs: [], seed: 0, limit: 10
         )
         let scoreA = ranked.first { $0.item.bookName == "低权重书" }?.scoreBreakdown?.trueHeat ?? -1
         let scoreB = ranked.first { $0.item.bookName == "高权重假热书" }?.scoreBreakdown?.trueHeat ?? -1
