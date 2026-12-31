@@ -1006,34 +1006,25 @@ enum RecommendationFeedPublishMerge {
 
 /// 推荐页轻量书架身份索引（纯值类型）：复用 `SearchBookIdentity`、`BookRankingEngine.normalized` 与
 /// `TextMatchNormalizer.canonical`，保留精确 `bookID`、`detailURL`、自定义书名、原书名与作者；
-/// 保证同名不同作者可独立入架，同名同作者跨源 / 改名原书名 / 精确 ID 或 URL 保持匹配，
-/// 且快捷入架失败回滚时仅撤销本次新增标记。
+/// 保证同名不同作者可独立入架，同名同作者跨源 / 改名原书名 / 精确 ID 或 URL 保持匹配；
+/// 配合视图层「已确认索引 + 在途待提交项」分离重建，彻底避免并发入架失败或书架刷新时的回滚误删。
 struct RecommendationBookshelfIndex: Equatable, Sendable {
-    struct RollbackToken: Equatable, Sendable {
-        fileprivate let insertedBookID: String?
-        fileprivate let insertedDetailURL: String?
-        fileprivate let insertedTitleAuthorKeys: [String]
-        fileprivate let insertedAuthorlessTitleKeys: [String]
-        fileprivate let insertedAllTitleKeys: [String]
-    }
-
     private(set) var bookIDs: Set<String> = []
     private(set) var detailURLs: Set<String> = []
     private(set) var titleAuthorKeys: Set<String> = []
     private(set) var authorlessTitleKeys: Set<String> = []
     private(set) var allTitleKeys: Set<String> = []
 
-    @discardableResult
     mutating func insert(
         bookID: String,
         title: String,
         originalTitle: String? = nil,
         author rawAuthor: String?,
         detailURL: String?
-    ) -> RollbackToken {
-        let insertedBookID = (!bookID.isEmpty && bookIDs.insert(bookID).inserted) ? bookID : nil
+    ) {
+        if !bookID.isEmpty { bookIDs.insert(bookID) }
         let trimmedURL = detailURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let insertedDetailURL = (!trimmedURL.isEmpty && detailURLs.insert(trimmedURL).inserted) ? trimmedURL : nil
+        if !trimmedURL.isEmpty { detailURLs.insert(trimmedURL) }
 
         let canonicalAuthor = Self.canonicalAuthor(rawAuthor)
         var candidateTitles = Set<String>()
@@ -1044,33 +1035,17 @@ struct RecommendationBookshelfIndex: Equatable, Sendable {
             if !original.isEmpty { candidateTitles.insert(original) }
         }
 
-        var insertedTitleAuthor: [String] = []
-        var insertedAuthorless: [String] = []
-        var insertedAll: [String] = []
         for canonicalTitle in candidateTitles {
-            if allTitleKeys.insert(canonicalTitle).inserted {
-                insertedAll.append(canonicalTitle)
-            }
+            allTitleKeys.insert(canonicalTitle)
             if let canonicalAuthor {
-                let pair = Self.titleAuthorKey(title: canonicalTitle, author: canonicalAuthor)
-                if titleAuthorKeys.insert(pair).inserted {
-                    insertedTitleAuthor.append(pair)
-                }
-            } else if authorlessTitleKeys.insert(canonicalTitle).inserted {
-                insertedAuthorless.append(canonicalTitle)
+                titleAuthorKeys.insert(Self.titleAuthorKey(title: canonicalTitle, author: canonicalAuthor))
+            } else {
+                authorlessTitleKeys.insert(canonicalTitle)
             }
         }
-        return RollbackToken(
-            insertedBookID: insertedBookID,
-            insertedDetailURL: insertedDetailURL,
-            insertedTitleAuthorKeys: insertedTitleAuthor,
-            insertedAuthorlessTitleKeys: insertedAuthorless,
-            insertedAllTitleKeys: insertedAll
-        )
     }
 
-    @discardableResult
-    mutating func insert(_ item: SearchBookItem) -> RollbackToken {
+    mutating func insert(_ item: SearchBookItem) {
         insert(
             bookID: item.id,
             title: item.bookName,
@@ -1080,12 +1055,12 @@ struct RecommendationBookshelfIndex: Equatable, Sendable {
         )
     }
 
-    mutating func rollback(_ token: RollbackToken) {
-        if let id = token.insertedBookID { bookIDs.remove(id) }
-        if let url = token.insertedDetailURL { detailURLs.remove(url) }
-        for key in token.insertedTitleAuthorKeys { titleAuthorKeys.remove(key) }
-        for key in token.insertedAuthorlessTitleKeys { authorlessTitleKeys.remove(key) }
-        for key in token.insertedAllTitleKeys { allTitleKeys.remove(key) }
+    func merging<S: Sequence>(_ items: S) -> RecommendationBookshelfIndex where S.Element == SearchBookItem {
+        var copy = self
+        for item in items {
+            copy.insert(item)
+        }
+        return copy
     }
 
     func contains(_ item: SearchBookItem) -> Bool {

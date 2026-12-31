@@ -87,6 +87,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     @Published private(set) var feedbackSnapshot: RecommendationFeedback = RecommendationFeedbackStore.load()
     @Published private(set) var bookshelfIndex = RecommendationBookshelfIndex()
 
+    private var confirmedBookshelfIndex = RecommendationBookshelfIndex()
+    private var pendingBookshelfAdds: [UUID: SearchBookItem] = [:]
     private var suppressesFilterPublish = false
 
     @Published var mediaFilter: RecommendationMediaFilter = .all {
@@ -524,6 +526,12 @@ final class RecommendationFeedViewModel: ObservableObject {
         reload(advanceKeyword: false)
     }
 
+    private func rebuildBookshelfIndex() {
+        bookshelfIndex = pendingBookshelfAdds.isEmpty
+            ? confirmedBookshelfIndex
+            : confirmedBookshelfIndex.merging(pendingBookshelfAdds.values)
+    }
+
     func updateBookshelfStatus(from books: [BookshelfItemViewData]) {
         var index = RecommendationBookshelfIndex()
         for book in books {
@@ -535,7 +543,8 @@ final class RecommendationFeedViewModel: ObservableObject {
                 detailURL: book.detailURL
             )
         }
-        bookshelfIndex = index
+        confirmedBookshelfIndex = index
+        rebuildBookshelfIndex()
     }
 
     func isInBookshelf(_ item: SearchBookItem) -> Bool {
@@ -543,11 +552,14 @@ final class RecommendationFeedViewModel: ObservableObject {
     }
 
     /// 快捷加入书架：复用 `PromoteBookToBookshelfUseCase`（绝不写 `LastActualReadingStore`，不覆盖已有阅读进度）。
+    /// 已确认索引与在途写入分离，按操作身份重建，确保并发失败或期间书架刷新都不会误删其他书的身份键。
     @discardableResult
     func addToBookshelf(_ entry: RecommendedBook) async -> Bool {
         let item = entry.item
         guard !isInBookshelf(item), let promoteBookToBookshelfUseCase else { return false }
-        let rollbackToken = bookshelfIndex.insert(item)
+        let operationID = UUID()
+        pendingBookshelfAdds[operationID] = item
+        rebuildBookshelfIndex()
         do {
             _ = try await promoteBookToBookshelfUseCase.execute(
                 bookID: item.id,
@@ -559,6 +571,9 @@ final class RecommendationFeedViewModel: ObservableObject {
                 listenChapterTitle: "",
                 sourceID: item.sourceID
             )
+            pendingBookshelfAdds.removeValue(forKey: operationID)
+            confirmedBookshelfIndex.insert(item)
+            rebuildBookshelfIndex()
             if enabled {
                 RecommendationFeedbackStore.recordClick(key: BookRankingEngine.feedbackKey(for: item))
                 feedbackSnapshot = RecommendationFeedbackStore.load()
@@ -566,7 +581,8 @@ final class RecommendationFeedViewModel: ObservableObject {
             }
             return true
         } catch {
-            bookshelfIndex.rollback(rollbackToken)
+            pendingBookshelfAdds.removeValue(forKey: operationID)
+            rebuildBookshelfIndex()
             logger.log("[recommend] quick add to bookshelf failed: \(error.localizedDescription)", category: "bookshelf", level: .warning)
             return false
         }

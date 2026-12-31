@@ -956,20 +956,18 @@ final class RecommendationDataLayerTests: XCTestCase {
         )
         XCTAssertTrue(index.contains(exactIDMatch))
 
-        // 回滚仅撤销本次新增键，不破坏书架已有同名书（作者甲）的标记与无作者候选基线。
-        let token = index.insert(sameTitleDiffAuthor)
-        XCTAssertTrue(index.contains(sameTitleDiffAuthor))
-        index.rollback(token)
+        // merging 产生独立副本，不污染已确认基线索引。
+        let merged = index.merging([sameTitleDiffAuthor])
+        XCTAssertTrue(merged.contains(sameTitleDiffAuthor))
         XCTAssertFalse(index.contains(sameTitleDiffAuthor))
-        XCTAssertTrue(index.contains(sameTitleSameAuthorCrossSource))
         let authorlessCandidate = makeBookshelfCandidate(
             sourceID: "src-d", name: "同名书", author: nil, detailURL: "https://d.example/book/4"
         )
-        XCTAssertTrue(index.contains(authorlessCandidate), "回滚乙书时不得误删已有甲书对应的 allTitleKeys")
+        XCTAssertTrue(index.contains(authorlessCandidate))
     }
 
     @MainActor
-    func testRecommendationViewModelQuickAddSupportsSameTitleDifferentAuthorAndSafeRollback() async throws {
+    func testRecommendationViewModelQuickAddConcurrentFailureAndMidFlightRefreshPreserveOtherBookKeys() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -999,62 +997,131 @@ final class RecommendationDataLayerTests: XCTestCase {
             promoteBookToBookshelfUseCase: PromoteBookToBookshelfUseCase(progressRepository: progressRepo)
         )
 
-        let existingA = BookshelfItemViewData(
-            bookID: "src-a::https://a.example/same",
-            sourceID: "src-a",
-            sourceType: "text",
-            detailURL: "https://a.example/same",
-            title: "我的自定义名",
-            originalTitle: "同名书",
-            author: "作者甲",
-            coverURL: nil,
-            localCoverPath: nil,
-            progressText: "",
-            chapterURL: "",
-            chapterTitle: "",
-            chapterIndex: 0,
-            cachedChapters: nil,
-            isUpdatePaused: false,
-            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
-        )
-        vm.updateBookshelfStatus(from: [existingA])
-
-        func makeEntry(sourceID: String, name: String, author: String, url: String) -> RecommendedBook {
+        func makeEntry(sourceID: String, name: String, author: String?, url: String) -> RecommendedBook {
             let item = makeBookshelfCandidate(sourceID: sourceID, name: name, author: author, detailURL: url)
             return RecommendedBook(item: item, score: 1, reason: "测试", genre: .fantasy, mediaKind: .text)
         }
 
-        let sameAuthorCrossSource = makeEntry(sourceID: "src-c", name: "同名书", author: "作者甲", url: "https://c.example/same")
-        let diffAuthorB = makeEntry(sourceID: "src-b", name: "同名书", author: "作者乙", url: "https://b.example/same")
+        func makeBookshelfItem(
+            bookID: String,
+            sourceID: String,
+            title: String,
+            originalTitle: String? = nil,
+            author: String,
+            detailURL: String
+        ) -> BookshelfItemViewData {
+            BookshelfItemViewData(
+                bookID: bookID, sourceID: sourceID, sourceType: "text", detailURL: detailURL,
+                title: title, originalTitle: originalTitle, author: author,
+                coverURL: nil, localCoverPath: nil, progressText: "", chapterURL: "",
+                chapterTitle: "", chapterIndex: 0, cachedChapters: nil, isUpdatePaused: false,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
 
-        XCTAssertTrue(vm.isInBookshelf(sameAuthorCrossSource.item))
-        let duplicateAdded = await vm.addToBookshelf(sameAuthorCrossSource)
-        XCTAssertFalse(duplicateAdded, "同名同作者跨源应保持已在书架，不重复入架")
+        let entryA = makeEntry(sourceID: "src-a", name: "同名书", author: "作者甲", url: "https://a.example/same")
+        let entryB = makeEntry(sourceID: "src-b", name: "同名书", author: "作者乙", url: "https://b.example/same")
+        let sameAuthorACrossSource = makeEntry(sourceID: "src-c", name: "同名书", author: "作者甲", url: "https://c.example/same")
+        let authorlessSameTitle = makeBookshelfCandidate(
+            sourceID: "src-d", name: "同名书", author: nil, detailURL: "https://d.example/same"
+        )
 
-        // 先模拟落库失败：乙书回滚，甲书既有标记不受影响。
-        await progressRepo.setFailSave(true)
-        XCTAssertFalse(vm.isInBookshelf(diffAuthorB.item))
-        let failedAdd = await vm.addToBookshelf(diffAuthorB)
-        XCTAssertFalse(failedAdd)
-        XCTAssertFalse(vm.isInBookshelf(diffAuthorB.item), "失败后应撤销乙书自身新增标记")
-        XCTAssertTrue(vm.isInBookshelf(sameAuthorCrossSource.item), "乙书回滚不得撤销已有甲书标记")
+        // 1. 从空索引出发：A（作者甲）与 B（作者乙）并发快捷入架；A 挂起、B 成功、随后 A 失败。
+        //    B 与无作者同名候选仍须保持命中，A 精准撤回且可再次入架。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+        XCTAssertTrue(vm.isInBookshelf(entryA.item))
+        XCTAssertFalse(vm.isInBookshelf(entryB.item), "A 在途时，同名不同作者的 B 不得被拦截")
 
-        // 恢复落库成功：同名不同作者乙书应可独立入架。
-        await progressRepo.setFailSave(false)
-        let succeededAdd = await vm.addToBookshelf(diffAuthorB)
-        XCTAssertTrue(succeededAdd)
-        XCTAssertTrue(vm.isInBookshelf(diffAuthorB.item))
+        let addedB = await vm.addToBookshelf(entryB)
+        XCTAssertTrue(addedB)
+        XCTAssertTrue(vm.isInBookshelf(entryB.item))
+
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        let addedA = await taskA.value
+        XCTAssertFalse(addedA)
+        XCTAssertFalse(vm.isInBookshelf(entryA.item), "A 失败后应仅撤销自身待提交状态")
+        XCTAssertTrue(vm.isInBookshelf(entryB.item), "A 失败不得误删已成功的 B")
+        XCTAssertTrue(vm.isInBookshelf(authorlessSameTitle), "A 失败不得误删 B 共享的无作者书名键")
         let savedIDs = await progressRepo.savedBookIDs()
-        XCTAssertEqual(savedIDs, [diffAuthorB.item.id])
+        XCTAssertEqual(savedIDs, [entryB.item.id])
+
+        // 2. 写入挂起期间触发书架刷新（updateBookshelfStatus）：
+        //    刷新带入改名后的 C（原书名《同名书》、作者丙），随后在途 A 失败不得破坏刷新后的已确认索引。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA2 = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+
+        let refreshedC = makeBookshelfItem(
+            bookID: "src-e::https://e.example/same",
+            sourceID: "src-e",
+            title: "自定义显示名",
+            originalTitle: "同名书",
+            author: "作者丙",
+            detailURL: "https://e.example/same"
+        )
+        vm.updateBookshelfStatus(from: [refreshedC])
+        XCTAssertTrue(vm.isInBookshelf(entryA.item), "刷新期间在途 A 仍保持待提交防重复点击")
+        let sameAuthorCCrossSource = makeBookshelfCandidate(
+            sourceID: "src-f", name: "同名书", author: "作者丙", detailURL: "https://f.example/same"
+        )
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCCrossSource))
+
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        let addedA2 = await taskA2.value
+        XCTAssertFalse(addedA2)
+        XCTAssertFalse(vm.isInBookshelf(entryA.item))
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCCrossSource), "A 失败回滚不得破坏期间刷新写入的 C")
+        XCTAssertTrue(vm.isInBookshelf(authorlessSameTitle), "A 失败回滚不得破坏 C 共享的无作者书名键")
+
+        // 3. 挂起期间书架刷新已包含 A 本身，即使在途写入抛错也不得把已确认在架的 A 抹掉，且跨源同作者拦截生效。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA3 = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+        let refreshedA = makeBookshelfItem(
+            bookID: entryA.item.id,
+            sourceID: entryA.item.sourceID,
+            title: "自定义甲书",
+            originalTitle: "同名书",
+            author: "作者甲",
+            detailURL: entryA.item.detailUrl
+        )
+        vm.updateBookshelfStatus(from: [refreshedA])
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        _ = await taskA3.value
+        XCTAssertTrue(vm.isInBookshelf(entryA.item))
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorACrossSource.item))
+        let duplicateAdded = await vm.addToBookshelf(sameAuthorACrossSource)
+        XCTAssertFalse(duplicateAdded, "同名同作者跨源应保持已在书架，不重复入架")
     }
 }
 
 private actor ScriptedRecommendationProgressRepo: ReadingHistoryRepositoryProtocol {
     private var entries: [String: ReadingProgressEntry] = [:]
-    private var failSave = false
+    private var gatedBookIDs: Set<String> = []
+    private var pendingSaves: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var suspendedWaiters: [String: CheckedContinuation<Void, Never>] = [:]
 
-    func setFailSave(_ fail: Bool) { failSave = fail }
+    func gateSave(forBookID bookID: String) {
+        gatedBookIDs.insert(bookID)
+    }
+
+    func waitUntilSuspended(bookID: String) async {
+        if pendingSaves[bookID] != nil { return }
+        await withCheckedContinuation { continuation in
+            suspendedWaiters[bookID] = continuation
+        }
+    }
+
+    func releaseSave(forBookID bookID: String, shouldFail: Bool) {
+        gatedBookIDs.remove(bookID)
+        if let continuation = pendingSaves.removeValue(forKey: bookID) {
+            continuation.resume(returning: shouldFail)
+        }
+    }
+
     func savedBookIDs() -> [String] { Array(entries.keys) }
 
     func fetch(bookID: String) async throws -> ReadingProgressEntry? {
@@ -1070,7 +1137,15 @@ private actor ScriptedRecommendationProgressRepo: ReadingHistoryRepositoryProtoc
     }
 
     func save(_ entry: ReadingProgressEntry) async throws {
-        if failSave { throw ReaderError.storageFailure("simulated save failure") }
+        if gatedBookIDs.contains(entry.bookID) {
+            let shouldFail = await withCheckedContinuation { continuation in
+                pendingSaves[entry.bookID] = continuation
+                if let waiter = suspendedWaiters.removeValue(forKey: entry.bookID) {
+                    waiter.resume()
+                }
+            }
+            if shouldFail { throw ReaderError.storageFailure("simulated save failure") }
+        }
         entries[entry.bookID] = entry
     }
 
