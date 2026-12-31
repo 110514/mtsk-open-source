@@ -137,7 +137,8 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(states == [true])
 
         // 等到真实 utterance 已开始回调逐字范围，而不是只凭同步标志位判断"在播"。
-        await waitUntil("系统语音开始回调范围") { !ranges.isEmpty }
+        // CI 模拟器首次启动语音合成冷启动可能超过 6s，这里给足 20s 上限并保留真实信号断言。
+        await waitUntil("系统语音开始回调范围", timeout: 20.0) { !ranges.isEmpty }
         #expect(!ranges.isEmpty)
 
         controller.pause()
