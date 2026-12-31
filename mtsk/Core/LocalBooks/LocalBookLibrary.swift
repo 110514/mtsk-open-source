@@ -51,6 +51,9 @@ actor LocalBookLibraryWorker {
     /// 阅读进度单独存：library.json 带着每本书的完整目录（两份），翻页时整份重写
     /// 太重。全量保存会把进度并回 library.json 并删掉这个文件。
     private var progressIndex: URL { rootURL.appendingPathComponent("progress.json") }
+    /// 漫画进度再单独一份。1.1.7 的 save() 把旧书进度并回 library.json 后整份删掉
+    /// progress.json，共用一份文件时降级期间随便改一本老书就会连带丢掉漫画页码。
+    private var comicProgressIndex: URL { rootURL.appendingPathComponent("progress-comic.json") }
     /// 本 worker 是书库唯一写入方，内存里留一份，翻页时不再每次解码整份 library.json。
     private var cachedBooks: [LocalBook]?
     private var pendingProgress: [String: StoredProgress] = [:]
@@ -88,8 +91,20 @@ actor LocalBookLibraryWorker {
         preservedIDs = primary.preservedIDs.union(comics.preservedIDs)
         var books = Self.merging(primary.books, comics.books)
         // 进度文件坏了只丢最近几次翻页，书库本身照常打开。
-        pendingProgress = (try? JSONDecoder().decode([String: StoredProgress].self, from: Data(contentsOf: progressIndex))) ?? [:]
-        books = Self.applying(pendingProgress, to: books)
+        let sharedProgress = Self.decodedProgress(at: progressIndex)
+        var pending = sharedProgress
+        // 两份按 id 各归各的，同名时漫画那份更新。
+        pending.merge(Self.decodedProgress(at: comicProgressIndex)) { _, comic in comic }
+        pendingProgress = pending
+        // 早期构建把漫画进度写进过共用那份：搬进它自己那份，之后旧版本删 progress.json 也带不走。
+        if sharedProgress.keys.contains(where: { $0.hasPrefix(LocalBook.comicIDPrefix) }) {
+            let comicProgress = pending.filter { $0.key.hasPrefix(LocalBook.comicIDPrefix) }
+            if (try? progressWriter(JSONEncoder().encode(comicProgress), comicProgressIndex)) != nil {
+                let shared = pending.filter { !$0.key.hasPrefix(LocalBook.comicIDPrefix) }
+                try? progressWriter(JSONEncoder().encode(shared), progressIndex)
+            }
+        }
+        books = Self.applying(pending, to: books)
         if !recovered {
             // 解不出来的条目也要算进清扫范围：它的目录不能因为读不懂就被当成孤儿删掉。
             let ids = Set(books.map(\.id)).union(preservedIDs)
@@ -109,6 +124,8 @@ actor LocalBookLibraryWorker {
         }
         cachedBooks = books
         // 早期本地构建把漫画条目写在了 library.json 里，读出来后就搬回单独文件。
+        // save() 先写 library-comic.json 再改写 library.json：任一步失败都还有另一份
+        // 索引读得回漫画，它的目录不会被下一次孤儿清扫当成无主的删掉。
         if primary.books.contains(where: { $0.format.isMOBIComic }) { try? save(books) }
         return books
     }
@@ -137,11 +154,29 @@ actor LocalBookLibraryWorker {
         return decoded
     }
 
-    /// 两份索引合起来是书架的全量，同 id 以 library.json 里那份为准。
+    /// 进度文件坏了只丢最近几次翻页，不该让书库打不开。
+    private static func decodedProgress(at url: URL) -> [String: StoredProgress] {
+        (try? JSONDecoder().decode([String: StoredProgress].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    /// 两份索引合起来是书架的全量。迁移写到一半被打断时同一个 id 两边都有，
+    /// 这时留进度较新的那份：library.json 里那份可能已经落后一次全量保存。
     private static func merging(_ primary: [LocalBook], _ comics: [LocalBook]) -> [LocalBook] {
         guard !comics.isEmpty else { return primary }
-        let known = Set(primary.map(\.id))
-        return primary + comics.filter { !known.contains($0.id) }
+        var merged = primary
+        var positions: [String: Int] = [:]
+        for (offset, book) in merged.enumerated() { positions[book.id] = offset }
+        for comic in comics {
+            guard let offset = positions[comic.id] else {
+                positions[comic.id] = merged.count
+                merged.append(comic)
+                continue
+            }
+            if (comic.lastReadAt ?? .distantPast) > (merged[offset].lastReadAt ?? .distantPast) {
+                merged[offset] = comic
+            }
+        }
+        return merged
     }
 
     /// 只在进度比 library.json 里记的更新时才覆盖（两次写入之间被杀时以较新的为准）。
@@ -164,18 +199,20 @@ actor LocalBookLibraryWorker {
         // library.json 只放旧版本认得的格式：它在解码时碰到未知 Format 会让整份索引失败。
         let legacy = books.filter { !$0.format.isMOBIComic }
         let comics = books.filter { $0.format.isMOBIComic }
-        let legacyData = try Self.encode(legacy, preserving: preservedEntries.main)
-        let comicData = try Self.encode(comics, preserving: preservedEntries.comic)
-        try indexWriter(legacyData, index)
-        if comics.isEmpty && preservedEntries.comic.isEmpty {
-            try? manager.removeItem(at: comicIndex)
-        } else {
-            try indexWriter(comicData, comicIndex)
+        // 先写漫画那份：它写失败时 library.json 还是旧内容（早期布局迁移的漫画条目
+        // 还在里面），反过来则会出现两份索引都没有漫画、它的目录被下次孤儿清扫删掉的窗口。
+        // 两份都写成功后才删掉不再需要的旧文件。
+        let keepsComics = !comics.isEmpty || !preservedEntries.comic.isEmpty
+        if keepsComics {
+            try indexWriter(try Self.encode(comics, preserving: preservedEntries.comic), comicIndex)
         }
+        try indexWriter(try Self.encode(legacy, preserving: preservedEntries.main), index)
+        if !keepsComics { try? manager.removeItem(at: comicIndex) }
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
+        try? manager.removeItem(at: comicProgressIndex)
     }
 
     /// 读不懂的条目按原始 JSON 拼回数组：一次保存不该把升级前写下的书弄丢。
@@ -573,7 +610,10 @@ actor LocalBookLibraryWorker {
         )
         var pending = pendingProgress
         pending[id] = stored
-        try progressWriter(JSONEncoder().encode(pending), progressIndex)
+        // 漫画进度写进单独那份：旧版本只读也只删 progress.json，碰不到它。
+        let isComic = id.hasPrefix(LocalBook.comicIDPrefix)
+        let slice = pending.filter { $0.key.hasPrefix(LocalBook.comicIDPrefix) == isComic }
+        try progressWriter(JSONEncoder().encode(slice), isComic ? comicProgressIndex : progressIndex)
         pendingProgress = pending
         books = Self.applying([id: stored], to: books)
         cachedBooks = books
