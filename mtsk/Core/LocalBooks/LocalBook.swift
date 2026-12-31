@@ -11,6 +11,24 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
 
         var isMOBIComic: Bool { self == .mobi || self == .azw3 }
     }
+
+    /// 漫画书的目录名多一个前缀。1.1.7 及以前的版本把书库根目录下所有 64 位十六进制
+    /// 目录当成无主目录删掉，裸哈希的漫画目录会连同原文件一起消失；带前缀的名字长度
+    /// 不等于 64，旧版本的清扫碰不到它。
+    static let comicIDPrefix = "comic-"
+
+    /// id 里的内容哈希部分：漫画书去掉格式前缀，其余书原样返回。
+    /// 备份还原要拿它跟重新算出来的 SHA-256 比对。
+    static func contentDigest(_ id: String) -> String {
+        id.hasPrefix(comicIDPrefix) ? String(id.dropFirst(comicIDPrefix.count)) : id
+    }
+
+    /// 书 id 是导入时的 SHA-256，漫画书多一个格式前缀。id 会被拼进路径，只认这两种形状。
+    static func isValidID(_ id: String) -> Bool {
+        let hash = contentDigest(id)
+        guard hash.count == 64 else { return false }
+        return hash.allSatisfy { "0123456789abcdef".contains($0) }
+    }
     struct Chapter: Codable, Identifiable, Equatable, Sendable {
         struct TXTByteRange: Codable, Equatable, Sendable {
             let offset: UInt64

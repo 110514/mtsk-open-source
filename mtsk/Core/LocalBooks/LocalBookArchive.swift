@@ -148,7 +148,7 @@ enum LocalBookArchive {
         var result = LocalBookArchiveRestoreResult()
         for book in manifest.books {
             // id 来自文件名、要拼进路径：只认 64 位十六进制（导入时的 SHA-256）。
-            guard book.id.count == 64, book.id.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+            guard LocalBook.isValidID(book.id) else {
                 result.failed.append(book.title); continue
             }
             let existing = library.books.first(where: { $0.id == book.id })

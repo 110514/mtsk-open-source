@@ -354,8 +354,7 @@ struct LocalBackupModuleWriter {
             var skippedCount = 0
             var knownIDs = Set<String>()
             for record in originals {
-                guard record.id.count == 64,
-                      record.id.allSatisfy({ "0123456789abcdef".contains($0) }),
+                guard LocalBook.isValidID(record.id),
                       let format = LocalBook.Format(rawValue: record.formatRaw),
                       let fileURL = resolveAsset(record.archivePath) else {
                     report.failedItems.append(String(localized: "本地书《\(record.title)》原文件缺失或标识无效"))
