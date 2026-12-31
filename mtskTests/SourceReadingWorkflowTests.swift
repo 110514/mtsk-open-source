@@ -1108,7 +1108,7 @@ final class SourceReadingWorkflowTests: XCTestCase {
         try await withSource(payload: fixture.payload) { container, source in
             var mutatedAliases: [String] = []
             let importer = ImportSourcesUseCase(
-                validator: SourceValidator(), normalizer: SourceNormalizer(),
+                validator: SourceValidator(environment: .current), normalizer: SourceNormalizer(),
                 repository: container.sourceRepository, logger: container.logger,
                 xbsDecoder: XBSDecoder(), onSourceMutated: { mutatedAliases.append($0.alias) }
             )
@@ -1142,6 +1142,104 @@ final class SourceReadingWorkflowTests: XCTestCase {
             await meVM.clearChapterCache()
             await meVM.clearAllCache()
             XCTAssertEqual(clearCount, 2)
+        }
+    }
+
+    @MainActor
+    func testInFlightStaleResponseDoesNotRepopulateClearedOrReimportedXBSResponseCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cache = XBSResponseCache(directory: root)
+        let loader = GatedXBSHTTP()
+        let transport = XBSTransport(loader: loader, cache: cache)
+
+        let fixtureA = try makeXBSCacheFixture(name: "在途源A", host: "https://inflight-a.example")
+        let ownerA = fixtureA.owner
+        let ownerB = XBSSourcePartition.cookieKey(sourceUrl: "https://inflight-b.example", alias: "inflight-b")
+        let reqA = XBSRequest(url: "https://inflight-a.example/c/1.html", cacheTime: 3600)
+        let reqB1 = XBSRequest(url: "https://inflight-b.example/c/1.html", cacheTime: 3600)
+        let reqB2 = XBSRequest(url: "https://inflight-b.example/c/2.html", cacheTime: 3600)
+
+        func assertCacheMiss(url: String, owner: String, file: StaticString = #filePath, line: UInt = #line) async {
+            do {
+                _ = try await transport.fetch(
+                    XBSRequest(url: url, cachePolicy: .cacheOnly, cacheTime: 3600),
+                    cookieOwnerKey: owner
+                )
+                XCTFail("期望盘缓存未重建，但命中了旧条目: \(url)", file: file, line: line)
+            } catch let error as XBSTransportError {
+                XCTAssertEqual(error, .cacheMiss, file: file, line: line)
+            } catch {
+                XCTFail("期望 cacheMiss，实际错误: \(error)", file: file, line: line)
+            }
+        }
+
+        try await withSource(payload: fixtureA.payload) { container, _ in
+            let importer = ImportSourcesUseCase(
+                validator: SourceValidator(environment: .current), normalizer: SourceNormalizer(),
+                repository: container.sourceRepository, logger: container.logger,
+                xbsDecoder: XBSDecoder(),
+                onSourceMutated: { stored in
+                    cache.removeAll(forOwnerKey: stored.cookiePartitionKey)
+                }
+            )
+
+            // 1. 启动 A 与 B 两个分区的在途请求并挂起在 loader。
+            let taskA1 = Task { try await transport.fetch(reqA, cookieOwnerKey: ownerA) }
+            let taskB1 = Task { try await transport.fetch(reqB1, cookieOwnerKey: ownerB) }
+            await loader.waitUntilSuspended(url: reqA.url)
+            await loader.waitUntilSuspended(url: reqB1.url)
+
+            // 2. 期间覆盖重导源 A，触发 A 分区失效（含代际递增）。
+            let updatedA = try makeXBSCacheFixture(
+                name: "在途源A", host: "https://inflight-a.example",
+                chapterContentExtra: ["content": "//div[@class='body']"]
+            )
+            _ = try await importer.execute(rawJSON: updatedA.payload)
+
+            // 3. 放行 A 与 B 的旧响应：A 不得重新落盘，B（不同分区）应正常落盘。
+            await loader.release(url: reqA.url, body: "旧响应A")
+            await loader.release(url: reqB1.url, body: "正常响应B1")
+            let resA1 = try await taskA1.value
+            let resB1 = try await taskB1.value
+            XCTAssertEqual(String(data: resA1.data, encoding: .utf8), "旧响应A")
+            XCTAssertFalse(resA1.isFromCache)
+            XCTAssertEqual(String(data: resB1.data, encoding: .utf8), "正常响应B1")
+
+            await assertCacheMiss(url: reqA.url, owner: ownerA)
+
+            // 分区 B 未受影响，二次读取应直接命中盘缓存。
+            let resB1Cached = try await transport.fetch(reqB1, cookieOwnerKey: ownerB)
+            XCTAssertTrue(resB1Cached.isFromCache)
+            XCTAssertEqual(String(data: resB1Cached.data, encoding: .utf8), "正常响应B1")
+
+            // 4. 分区 A 清理后发起的新请求应正常写入并命中盘缓存。
+            await loader.enqueueImmediate(url: reqA.url, body: "新响应A")
+            let resA2 = try await transport.fetch(reqA, cookieOwnerKey: ownerA)
+            XCTAssertFalse(resA2.isFromCache)
+            XCTAssertEqual(String(data: resA2.data, encoding: .utf8), "新响应A")
+            let resA3 = try await transport.fetch(reqA, cookieOwnerKey: ownerA)
+            XCTAssertTrue(resA3.isFromCache)
+            XCTAssertEqual(String(data: resA3.data, encoding: .utf8), "新响应A")
+
+            // 5. 全量清理（removeAll）同样拦截在途旧响应，但清理后的新请求仍正常落盘。
+            let taskB2 = Task { try await transport.fetch(reqB2, cookieOwnerKey: ownerB) }
+            await loader.waitUntilSuspended(url: reqB2.url)
+            cache.removeAll()
+            await loader.release(url: reqB2.url, body: "全量清理前旧响应B2")
+            let resB2Old = try await taskB2.value
+            XCTAssertEqual(String(data: resB2Old.data, encoding: .utf8), "全量清理前旧响应B2")
+            await assertCacheMiss(url: reqB2.url, owner: ownerB)
+
+            await loader.enqueueImmediate(url: reqB2.url, body: "全量清理后新响应B2")
+            let resB2Fresh = try await transport.fetch(reqB2, cookieOwnerKey: ownerB)
+            XCTAssertFalse(resB2Fresh.isFromCache)
+            XCTAssertEqual(String(data: resB2Fresh.data, encoding: .utf8), "全量清理后新响应B2")
+            let resB2Cached = try await transport.fetch(reqB2, cookieOwnerKey: ownerB)
+            XCTAssertTrue(resB2Cached.isFromCache)
+            XCTAssertEqual(String(data: resB2Cached.data, encoding: .utf8), "全量清理后新响应B2")
         }
     }
 
@@ -1378,5 +1476,51 @@ private final class ScriptedXBSWebView: XBSWebViewLoading {
             return XBSWebViewResponse(data: Data(), finalURL: request.url)
         }
         return responses.removeFirst()
+    }
+}
+
+private actor GatedXBSHTTP: XBSHTTPLoading {
+    private var pendingByURL: [String: CheckedContinuation<String, Never>] = [:]
+    private var suspendedWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var immediateBodies: [String: [String]] = [:]
+
+    func enqueueImmediate(url: String, body: String) {
+        immediateBodies[url, default: []].append(body)
+    }
+
+    func waitUntilSuspended(url: String) async {
+        if pendingByURL[url] != nil { return }
+        await withCheckedContinuation { continuation in
+            suspendedWaiters[url] = continuation
+        }
+    }
+
+    func release(url: String, body: String) {
+        if let continuation = pendingByURL.removeValue(forKey: url) {
+            continuation.resume(returning: body)
+        }
+    }
+
+    func load(_ request: RequestDescriptor) async throws -> LoadedResponse {
+        let body: String
+        if var queued = immediateBodies[request.url], !queued.isEmpty {
+            body = queued.removeFirst()
+            immediateBodies[request.url] = queued
+        } else {
+            body = await withCheckedContinuation { continuation in
+                pendingByURL[request.url] = continuation
+                if let waiter = suspendedWaiters.removeValue(forKey: request.url) {
+                    waiter.resume()
+                }
+            }
+        }
+        return LoadedResponse(
+            finalURL: request.url,
+            statusCode: 200,
+            headers: ["Content-Type": "text/html; charset=utf-8"],
+            rawData: Data(body.utf8),
+            text: body,
+            runtimeEngine: .http
+        )
     }
 }

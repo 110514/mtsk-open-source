@@ -374,6 +374,8 @@ struct XBSTransport: @unchecked Sendable {
         }
         if request.cachePolicy == .cacheOnly { throw XBSTransportError.cacheMiss }
 
+        let cacheWriteToken = cache.writeToken(forOwnerKey: cookieOwnerKey)
+
         if request.requestDelay > 0 { try await sleep(request.requestDelay) }
 
         if let options = request.webView {
@@ -387,7 +389,7 @@ struct XBSTransport: @unchecked Sendable {
             }
             if request.cacheTime > 0, !loaded.isProvisionalFailureFallback {
                 cache.store(XBSResponseCache.Entry(data: loaded.data, finalURL: loaded.finalURL, storedAt: now(), isWebViewText: true),
-                            key: key, ownerKey: cookieOwnerKey)
+                            key: key, ownerKey: cookieOwnerKey, writeToken: cacheWriteToken)
             }
             return XBSFetchedResponse(data: loaded.data, finalURL: loaded.finalURL, isFromCache: false, isWebViewText: true)
         }
@@ -482,7 +484,8 @@ struct XBSTransport: @unchecked Sendable {
                             responseHeaders: headers, displayPreference: preference
                         ),
                         key: key,
-                        ownerKey: cookieOwnerKey
+                        ownerKey: cookieOwnerKey,
+                        writeToken: cacheWriteToken
                     )
                 }
                 return XBSFetchedResponse(
@@ -1073,6 +1076,12 @@ final class XBSResponseCache: @unchecked Sendable {
         var anonymousRuleWriter: String?
     }
 
+    /// 写入代际令牌：捕获请求发起前的全局与分区失效代际，防止在途旧响应在清理或重导后重新落盘污染缓存。
+    struct WriteToken: Sendable, Equatable {
+        let globalGeneration: UInt64
+        let ownerGeneration: UInt64
+    }
+
     static let shared = XBSResponseCache(
         directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("xbs-httpcache", isDirectory: true)
@@ -1080,18 +1089,43 @@ final class XBSResponseCache: @unchecked Sendable {
 
     private let directory: URL
     private let lock = NSLock()
+    private var globalGeneration: UInt64 = 0
+    private var ownerGenerations: [String: UInt64] = [:]
 
     init(directory: URL) {
         self.directory = directory
+    }
+
+    func writeToken(forOwnerKey ownerKey: String?) -> WriteToken {
+        let bucket = Self.partitionBucket(forOwnerKey: ownerKey)
+        lock.lock()
+        defer { lock.unlock() }
+        return WriteToken(
+            globalGeneration: globalGeneration,
+            ownerGeneration: ownerGenerations[bucket] ?? 0
+        )
     }
 
     func entry(for key: String, ownerKey: String?) -> Entry? {
         readEntry(at: partitionedFileURL(key, ownerKey: ownerKey))
     }
 
-    func store(_ entry: Entry, key: String, ownerKey: String?, replacingOwner: String? = nil) {
-        writeEntry(entry, to: partitionedFileURL(key, ownerKey: ownerKey), parentDirectory: partitionDirectory(forOwnerKey: ownerKey),
-                   replacing: replacingOwner.map { partitionedFileURL(key, ownerKey: $0) })
+    func store(
+        _ entry: Entry,
+        key: String,
+        ownerKey: String?,
+        replacingOwner: String? = nil,
+        writeToken: WriteToken? = nil
+    ) {
+        let bucket = Self.partitionBucket(forOwnerKey: ownerKey)
+        writeEntry(
+            entry,
+            to: partitionedFileURL(key, ownerKey: ownerKey),
+            parentDirectory: partitionDirectory(forOwnerKey: ownerKey),
+            replacing: replacingOwner.map { partitionedFileURL(key, ownerKey: $0) },
+            bucket: bucket,
+            writeToken: writeToken
+        )
     }
 
     func remove(key: String, ownerKey: String?) {
@@ -1106,22 +1140,34 @@ final class XBSResponseCache: @unchecked Sendable {
     }
 
     func removeAll(forOwnerKey ownerKey: String?) {
-        removeItem(at: partitionDirectory(forOwnerKey: ownerKey))
+        let bucket = Self.partitionBucket(forOwnerKey: ownerKey)
+        let dir = partitionDirectory(forOwnerKey: ownerKey)
+        lock.lock()
+        defer { lock.unlock() }
+        ownerGenerations[bucket, default: 0] &+= 1
+        try? FileManager.default.removeItem(at: dir)
     }
 
     func removeAll() {
-        removeItem(at: directory)
+        lock.lock()
+        defer { lock.unlock() }
+        globalGeneration &+= 1
+        ownerGenerations.removeAll()
+        try? FileManager.default.removeItem(at: directory)
     }
 
     private func fileURL(_ key: String) -> URL {
         directory.appendingPathComponent(key)
     }
 
+    private static func partitionBucket(forOwnerKey ownerKey: String?) -> String {
+        ownerKey.map(XBSDigest.md5) ?? "_shared"
+    }
+
     private func partitionDirectory(forOwnerKey ownerKey: String?) -> URL {
-        let bucket = ownerKey.map(XBSDigest.md5) ?? "_shared"
-        return directory
+        directory
             .appendingPathComponent("owners", isDirectory: true)
-            .appendingPathComponent(bucket, isDirectory: true)
+            .appendingPathComponent(Self.partitionBucket(forOwnerKey: ownerKey), isDirectory: true)
     }
 
     private func partitionedFileURL(_ key: String, ownerKey: String?) -> URL {
@@ -1135,19 +1181,27 @@ final class XBSResponseCache: @unchecked Sendable {
         return try? PropertyListDecoder().decode(Entry.self, from: data)
     }
 
-    private func writeEntry(_ entry: Entry, to url: URL, parentDirectory: URL, replacing oldURL: URL? = nil) {
+    private func writeEntry(
+        _ entry: Entry,
+        to url: URL,
+        parentDirectory: URL,
+        replacing oldURL: URL? = nil,
+        bucket: String,
+        writeToken: WriteToken? = nil
+    ) {
         lock.lock()
         defer { lock.unlock() }
+        if let writeToken {
+            let currentOwnerGen = ownerGenerations[bucket] ?? 0
+            guard writeToken.globalGeneration == globalGeneration,
+                  writeToken.ownerGeneration == currentOwnerGen else {
+                return
+            }
+        }
         if let oldURL, oldURL != url { try? FileManager.default.removeItem(at: oldURL) }
         guard let data = try? PropertyListEncoder().encode(entry) else { return }
         try? FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
-    }
-
-    private func removeItem(at url: URL) {
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: url)
     }
 }
 
