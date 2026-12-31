@@ -114,14 +114,19 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(states == [true, false])
     }
 
-    @Test func systemSpeechStartPauseResumeStopSequence() throws {
+    @Test func systemSpeechStartPauseResumeStopSequence() async throws {
         let controller = AudioPlaybackController()
+        // 先确认系统语音环境可用；语音目录为空时在这里给出明确失败原因，而不是在后续时序断言里含糊超时。
+        try await controller.prepareSystemVoice()
         var states: [Bool] = []
+        var ranges: [NSRange] = []
         controller.onPlaybackStateChanged = { states.append($0) }
+        controller.onSystemSpeechRange = { ranges.append($0) }
+        let longText = String(repeating: "这是用于验证系统语音起停与暂停恢复的长句。", count: 8)
 
         try controller.play(
-            source: .system(text: "你好，世界。", voiceIdentifier: "zh-CN", speed: 1.0, pitch: 1.0),
-            rate: 1.25,
+            source: .system(text: longText, voiceIdentifier: "zh-CN", speed: 1.0, pitch: 1.0),
+            rate: 1.0,
             systemBaseOffset: 42
         )
         #expect(controller.isPlaying)
@@ -131,30 +136,48 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(controller.systemSpeechBaseOffset == 42)
         #expect(states == [true])
 
-        // 系统语音无时间轴：seek 为 no-op；倍速只更新内部速率。
-        controller.seek(to: 5)
-        controller.setRate(1.5)
-        #expect(controller.currentRate == 1.5)
+        // 等到真实 utterance 已开始回调逐字范围，而不是只凭同步标志位判断"在播"。
+        await waitUntil("系统语音开始回调范围") { !ranges.isEmpty }
+        #expect(!ranges.isEmpty)
 
         controller.pause()
         #expect(!controller.isPlaying)
-        controller.pause()
-        #expect(!controller.isPlaying)
         #expect(states == [true, false])
+        // 暂停后先让在途回调落定，再验证范围与时间轴都冻结。
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let rangesAtPause = ranges.count
+        let timeAtPause = controller.currentTime
+        try await Task.sleep(nanoseconds: 320_000_000)
+        #expect(ranges.count == rangesAtPause)
+        #expect(abs(controller.currentTime - timeAtPause) < 0.05)
 
         controller.resume()
         #expect(controller.isPlaying)
         #expect(states == [true, false, true])
+        await waitUntil("恢复后继续收到后续范围") { ranges.count > rangesAtPause }
+        #expect(ranges.count > rangesAtPause)
+
+        controller.seek(to: 5)
+        controller.setRate(1.5)
+        #expect(controller.currentRate == 1.5)
 
         controller.stop()
         #expect(!controller.isPlaying)
         #expect(!controller.isSystemSpeech)
         #expect(controller.systemSpeechBaseOffset == 0)
         #expect(states == [true, false, true, false])
+        let statesAfterStop = states
+        let rangesAfterStop = ranges.count
+        // 停止后旧 utterance 的迟到回调不得改变播放状态或补发范围。
+        try await Task.sleep(nanoseconds: 320_000_000)
+        #expect(states == statesAfterStop)
+        #expect(ranges.count == rangesAfterStop)
+        #expect(!controller.isPlaying)
+        #expect(!controller.isSystemSpeech)
 
         controller.resume()
         #expect(!controller.isPlaying)
-        #expect(states == [true, false, true, false])
+        #expect(states == statesAfterStop)
     }
 
     @Test func audioInterruptionPausesExternallyAndResumesOnlyViaExplicitCommand() async throws {
