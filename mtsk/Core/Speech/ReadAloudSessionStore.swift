@@ -179,6 +179,15 @@ final class ReadAloudSessionStore: ObservableObject {
         playbackRate = rate
     }
 
+    /// 应用一次配置快照：把最终有效配置、可用列表与强制刷新标记交给唯一 `switchProfile` 入口。
+    func applyProfileSnapshot(_ snapshot: TTSProfileStore.SessionSyncSnapshot) {
+        switchProfile(
+            snapshot.profile,
+            forceReconfigure: snapshot.forceReconfigure,
+            availableProfiles: snapshot.availableProfiles
+        )
+    }
+
     /// 一次完整设置提交的会话出口：把可选倍速与最终配置快照协调应用。
     /// - 需要强制重配时：倍速先静默保存/同步到播放器，由随后的唯一一次强制 `switchProfile` 统一重置、
     ///   重建并使用新倍速起播，不先重建旧配置/旧系统语音（避免中间 `.play` 与重复重置）。

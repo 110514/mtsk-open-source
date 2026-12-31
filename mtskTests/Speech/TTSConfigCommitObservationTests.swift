@@ -367,6 +367,7 @@ struct TTSConfigCommitObservationTests {
         harness.session.stop()
     }
 
+    @MainActor
     private func startSystemPlayback(_ harness: Harness) async throws {
         let chapter = TTSRefactorFixtures.BookA.chapters[2]
         harness.session.startFromSource(
