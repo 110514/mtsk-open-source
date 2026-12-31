@@ -975,7 +975,7 @@ final class SourceReadingWorkflowTests: XCTestCase {
         )
         let pageBlacklistRules = XBSWebViewContentRules.compiledRules(for: pageBlacklist)
         XCTAssertEqual(pageBlacklistRules.count, 2)
-        XCTAssertTrue(pageBlacklistRules[1].contains("sdk\\.51\\.la"))
+        XCTAssertTrue(pageBlacklistRules[1].contains(#"sdk\\.51\\.la"#))
 
         let pageWhitelist = XBSWebViewOptions(
             script: nil, scriptDelay: 2, sourceRegex: nil, sniff: false,
@@ -1197,11 +1197,13 @@ final class SourceReadingWorkflowTests: XCTestCase {
         }
 
         try await withSource(payload: fixtureA.payload) { container, _ in
+            var mutatedOwners: [String] = []
             let importer = ImportSourcesUseCase(
                 validator: SourceValidator(environment: .current), normalizer: SourceNormalizer(),
                 repository: container.sourceRepository, logger: container.logger,
                 xbsDecoder: XBSDecoder(),
                 onSourceMutated: { stored in
+                    mutatedOwners.append(stored.cookiePartitionKey)
                     cache.removeAll(forOwnerKey: stored.cookiePartitionKey)
                 }
             )
@@ -1212,12 +1214,13 @@ final class SourceReadingWorkflowTests: XCTestCase {
             await loader.waitUntilSuspended(url: reqA.url)
             await loader.waitUntilSuspended(url: reqB1.url)
 
-            // 2. 期间覆盖重导源 A，触发 A 分区失效（含代际递增）。
+            // 2. 期间覆盖重导源 A（正文规则变化），触发 A 分区失效（含代际递增）。
             let updatedA = try makeXBSCacheFixture(
                 name: "在途源A", host: "https://inflight-a.example",
-                chapterContentExtra: ["content": "//div[@class='body']"]
+                chapterContentExtra: ["content": "//div[@class='article']"]
             )
             _ = try await importer.execute(rawJSON: updatedA.payload)
+            XCTAssertEqual(mutatedOwners, [ownerA])
 
             // 3. 放行 A 与 B 的旧响应：A 不得重新落盘，B（不同分区）应正常落盘。
             await loader.release(url: reqA.url, body: "旧响应A")
