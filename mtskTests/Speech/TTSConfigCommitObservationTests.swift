@@ -256,8 +256,8 @@ struct TTSConfigCommitObservationTests {
         // 模拟 commitPlaybackPreferences：导演策略变化只更新标记，不再自行强制切换。
         let policyChanged = true
         if policyChanged, !harness.session.segments.isEmpty, harness.session.phase != .idle {
-            // 装配层在完整提交结束后用最终快照（含强制刷新标记）只发布一次。
-            harness.store.applySessionSyncSnapshot(snapshot)
+            // 装配层在完整提交结束后用最终快照（含强制刷新标记）与最终倍速统一应用一次。
+            harness.session.applySettingsCommit(snapshot, playbackRate: 1.0)
         }
         #expect(harness.resetCount == 1)
         #expect(harness.playCount == 0); #expect(harness.session.phase == .preparing)
@@ -364,6 +364,106 @@ struct TTSConfigCommitObservationTests {
         await harness.waitUntil("边界发布后最终起播") { harness.playCount == 1 && harness.session.phase == .playing }
         #expect(harness.playCount == 1)
         #expect(harness.providerLog.count >= 1)
+        harness.session.stop()
+    }
+
+    private func startSystemPlayback(_ harness: Harness) async throws {
+        let chapter = TTSRefactorFixtures.BookA.chapters[2]
+        harness.session.startFromSource(
+            context: TTSRefactorFixtures.BookA.context,
+            source: harness.source,
+            startChapterIndex: 2,
+            initialTitle: chapter.title,
+            initialText: chapter.text,
+            voiceProfile: .defaultSystem,
+            singleVoiceOnly: true
+        )
+        await harness.waitUntil("系统语音起播") { harness.session.phase == .playing }
+        #expect(harness.systemPlayCount == 1)
+    }
+
+    @MainActor
+    @Test func savingConfigAndRateTogetherWhileSystemVoicePlayingDoesNotReplayOldSystemVoice() async throws {
+        let defaults = UserDefaults.standard
+        let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
+        let previousRateObject = defaults.object(forKey: rateKey)
+        defaults.set(Float(1.0), forKey: rateKey)
+        defer {
+            if let previousRateObject {
+                defaults.set(previousRateObject, forKey: rateKey)
+            } else {
+                defaults.removeObject(forKey: rateKey)
+            }
+        }
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        try await startSystemPlayback(harness)
+        let rangeBefore = try #require(harness.session.currentCue?.sourceUTF16Range)
+        harness.clearRecordings()
+
+        let snapshot = try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+            kind: .openAICompatible,
+            endpoint: harness.audioA.endpoint,
+            model: "tts-1-voice-save",
+            voice: harness.audioA.voice,
+            credentials: ["apiKey": "fixture-voice-save-key"]
+        ), secureStore: harness.credentials, publishSessionSync: false)
+        // 一次保存同时改配置与倍速：倍速与最终快照协调应用，同步阶段不重建/起播旧系统语音。
+        harness.session.applySettingsCommit(snapshot, playbackRate: 1.5)
+
+        #expect(harness.session.playbackRate == 1.5)
+        #expect(harness.resetCount == 1)
+        #expect(harness.playCount == 0)
+        #expect(harness.systemPlayCount == 0)
+        #expect(harness.session.currentCue?.sourceUTF16Range == rangeBefore)
+        await harness.waitUntil("最终配置起播") { harness.playCount >= 1 && harness.session.phase == .playing }
+        #expect(harness.playCount == 1)
+        #expect(harness.systemPlayCount == 0)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(harness.playCount == 1)
+        #expect(harness.session.currentCue?.sourceUTF16Range == rangeBefore)
+        harness.session.stop()
+    }
+
+    @MainActor
+    @Test func savingConfigAndRateTogetherWhileSystemVoicePausedStaysSilent() async throws {
+        let defaults = UserDefaults.standard
+        let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
+        let previousRateObject = defaults.object(forKey: rateKey)
+        defaults.set(Float(1.0), forKey: rateKey)
+        defer {
+            if let previousRateObject {
+                defaults.set(previousRateObject, forKey: rateKey)
+            } else {
+                defaults.removeObject(forKey: rateKey)
+            }
+        }
+        let harness = try Harness()
+        defer { harness.cleanup() }
+        try await startSystemPlayback(harness)
+        harness.session.pause()
+        let rangeBefore = try #require(harness.session.currentCue?.sourceUTF16Range)
+        harness.clearRecordings()
+
+        let snapshot = try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
+            kind: .openAICompatible,
+            endpoint: harness.audioA.endpoint,
+            model: "tts-1-voice-save-paused",
+            voice: harness.audioA.voice,
+            credentials: ["apiKey": "fixture-voice-save-paused-key"]
+        ), secureStore: harness.credentials, publishSessionSync: false)
+        harness.session.applySettingsCommit(snapshot, playbackRate: 1.75)
+
+        #expect(harness.session.playbackRate == 1.75)
+        #expect(harness.resetCount == 1)
+        #expect(harness.playCount == 0)
+        #expect(harness.systemPlayCount == 0)
+        #expect(harness.session.phase == .paused)
+        #expect(harness.session.currentCue?.sourceUTF16Range == rangeBefore)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(harness.playCount == 0)
+        #expect(harness.systemPlayCount == 0)
+        #expect(harness.session.phase == .paused)
         harness.session.stop()
     }
 }

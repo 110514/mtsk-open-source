@@ -874,9 +874,8 @@ struct TTSConfigSettingsView: View {
             }
             let policyChanged = commitPlaybackPreferences()
             let profileChanged = store.activeProfile != before
-            store.applySessionSyncSnapshot(
-                store.sessionSyncSnapshot(forceReconfigure: profileChanged || policyChanged)
-            )
+            let snapshot = store.sessionSyncSnapshot(forceReconfigure: profileChanged || policyChanged)
+            session.applySettingsCommit(snapshot, playbackRate: draftPlaybackRate)
             return true
         }
         if draftKind != .system, !allowsCustomThirdParty {
@@ -886,7 +885,12 @@ struct TTSConfigSettingsView: View {
         if (draftKind == .httpTTS || draftKind == .localModel), store.activeProfile.isImportedVoicePack {
             let policyChanged = commitPlaybackPreferences()
             if policyChanged, !session.segments.isEmpty, session.phase != .idle {
-                store.applySessionSyncSnapshot(store.sessionSyncSnapshot(forceReconfigure: true))
+                session.applySettingsCommit(
+                    store.sessionSyncSnapshot(forceReconfigure: true),
+                    playbackRate: draftPlaybackRate
+                )
+            } else {
+                session.setPlaybackRate(draftPlaybackRate)
             }
             return true
         }
@@ -913,17 +917,17 @@ struct TTSConfigSettingsView: View {
             return false
         }
         _ = commitPlaybackPreferences()
-        store.applySessionSyncSnapshot(snapshot)
+        session.applySettingsCommit(snapshot, playbackRate: draftPlaybackRate)
         return true
     }
 
-    /// 提交播放偏好与导演策略；返回策略是否变化（是否强制刷新由装配层在完整提交结束后统一决定）。
+    /// 提交除倍速外的播放偏好与导演策略；倍速由装配层用 `applySettingsCommit` 与配置快照统一应用，
+    /// 返回策略是否变化（是否强制刷新由完整提交结束后统一决定）。
     @discardableResult
     private func commitPlaybackPreferences() -> Bool {
         if store.enablePrefetch != draftEnablePrefetch {
             store.enablePrefetch = draftEnablePrefetch
         }
-        session.setPlaybackRate(draftPlaybackRate)
         let previousFlag = SpeechDirectorFeatureFlag.current()
         let previousAdaptive = previousFlag.isEnabled && previousFlag.useAdaptiveDirector
         let policyChanged = (previousFlag.enableContinuousSynthesis != draftEnableContinuousSynthesis)

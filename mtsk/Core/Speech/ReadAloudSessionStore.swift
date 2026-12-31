@@ -155,6 +155,8 @@ final class ReadAloudSessionStore: ObservableObject {
             guard playbackRate != oldValue else { return }
             UserDefaults.standard.set(playbackRate, forKey: StoreKey.playbackRate)
             playbackController.setRate(playbackRate)
+            // 设置页完整提交会紧接着做唯一一次强制切换：此时先只保存/同步速率，不重建旧配置的系统语音。
+            guard !suppressPlaybackRateApplyForSettingsCommit else { return }
             applyPlaybackRateToSystemSpeechIfNeeded()
             if phase == .playing, currentSpeechProfile.kind != .system {
                 startProgressTicker()
@@ -167,11 +169,31 @@ final class ReadAloudSessionStore: ObservableObject {
         }
     }
 
+    /// 设置页完整提交（倍速 + 配置/策略）协调期间，抑制倍速 didSet 的中间重建/起播。
+    private var suppressPlaybackRateApplyForSettingsCommit = false
+
     /// 倍速唯一设置入口：设置页、阅读页/本地朗读语速面板、听书控制条与 CarPlay 都改调这里。
     /// 同值设置短路，不写盘、不重建系统语音；实际保存与应用仍由上方 `playbackRate.didSet` 单一路径完成。
     func setPlaybackRate(_ rate: Float) {
         guard playbackRate != rate else { return }
         playbackRate = rate
+    }
+
+    /// 一次完整设置提交的会话出口：把可选倍速与最终配置快照协调应用。
+    /// - 需要强制重配时：倍速先静默保存/同步到播放器，由随后的唯一一次强制 `switchProfile` 统一重置、
+    ///   重建并使用新倍速起播，不先重建旧配置/旧系统语音（避免中间 `.play` 与重复重置）。
+    /// - 不需要强制重配时：倍速按独立入口即时生效，快照仍走同一 `applyProfileSnapshot` 发布路径。
+    func applySettingsCommit(_ snapshot: TTSProfileStore.SessionSyncSnapshot, playbackRate: Float?) {
+        if let playbackRate, playbackRate != self.playbackRate {
+            if snapshot.forceReconfigure {
+                suppressPlaybackRateApplyForSettingsCommit = true
+                defer { suppressPlaybackRateApplyForSettingsCommit = false }
+                self.playbackRate = playbackRate
+            } else {
+                setPlaybackRate(playbackRate)
+            }
+        }
+        applyProfileSnapshot(snapshot)
     }
 
     /// 系统语音改语速热切换（审计 P1）：AVSpeech 当前 utterance rate 已固定，
