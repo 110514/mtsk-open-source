@@ -159,6 +159,40 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         return rows.map(Self.makeProgressEntry(from:))
     }
 
+    func fetchRecentSourceUsage(limit: Int = 2_000) async throws -> [String: RecentSourceUsage] {
+        let safeLimit = max(1, limit)
+        let rows = try await database.query(
+            """
+            SELECT source_id,
+                   COUNT(*) AS usage_count,
+                   SUM(CASE WHEN in_bookshelf != 0 THEN 1 ELSE 0 END) AS bookshelf_count,
+                   MAX(updated_at) AS last_read_at
+            FROM (
+                SELECT source_id, in_bookshelf, updated_at
+                FROM reading_progress
+                ORDER BY updated_at DESC
+                LIMIT ?
+            )
+            WHERE source_id <> ''
+            GROUP BY source_id;
+            """,
+            bindings: [.integer(Int64(safeLimit))]
+        )
+        var result: [String: RecentSourceUsage] = [:]
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            let sourceID = row.string("source_id")
+            guard !sourceID.isEmpty else { continue }
+            result[sourceID] = RecentSourceUsage(
+                sourceID: sourceID,
+                usageCount: Int(row.integer("usage_count")),
+                bookshelfCount: Int(row.integer("bookshelf_count")),
+                lastReadAt: Date(timeIntervalSince1970: row.double("last_read_at"))
+            )
+        }
+        return result
+    }
+
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry] {
         let safeLimit = max(1, limit)
         let rows = try await database.query(

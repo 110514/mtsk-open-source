@@ -54,6 +54,14 @@ struct ReadingStatsBookTotal: Equatable, Sendable {
     }
 }
 
+/// 按书源（`reading_progress.source_id`）聚合的阅读时长统计。
+struct SourceDurationTotal: Equatable, Sendable {
+    let sourceID: String
+    let totalSeconds: Int
+    let latestDayKey: String
+    let latestUpdatedAt: Date
+}
+
 protocol ReadingStatsRepositoryProtocol: Sendable {
     /// 把一次心跳记到的秒数累加到「这本书 + 这种媒介 + 这一天」上；同一天同一本书同一媒介会一直累加，
     /// 不会被后来的心跳覆盖。`bookTitle` 每次写入都刷新，排行榜总是显示最新书名。
@@ -70,4 +78,13 @@ protocol ReadingStatsRepositoryProtocol: Sendable {
 
     /// 某天（含）之后有阅读记录的所有 day_key；用于算连续阅读天数，`sinceDayKey` 通常是「N 天前」防止全表扫描。
     func fetchActiveDayKeys(sinceDayKey: String) async throws -> Set<String>
+
+    /// 给定若干天，经 `reading_daily_stats.book_id = reading_progress.id` 联查聚合各 `source_id` 的有效阅读时长。
+    func fetchSourceDurationTotals(dayKeys: [String]) async throws -> [String: SourceDurationTotal]
+}
+
+extension ReadingStatsRepositoryProtocol {
+    func fetchSourceDurationTotals(dayKeys: [String]) async throws -> [String: SourceDurationTotal] {
+        [:]
+    }
 }

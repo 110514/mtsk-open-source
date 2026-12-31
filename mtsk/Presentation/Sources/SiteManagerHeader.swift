@@ -25,87 +25,48 @@ struct SiteManagerNavigationTitle: View {
     }
 }
 
-/// 书源管理页原生导航栏导入按钮（保留锚定浮层 popover）。
-struct SiteManagerImportToolbarButton: View {
-    /// 「导入书源」浮层是否展开：锚定在导入按钮下方弹出，不再用居中的 confirmationDialog。
-    @Binding var isImportPresented: Bool
+/// 书源导入四项动作内容（顶栏原生 `Menu` 与空态 `confirmationDialog` 共用，避免重复维护）。
+struct SiteManagerImportMenuContent: View {
     let onScanQRCode: () -> Void
     let onClipboardImport: () -> Void
     let onURLImport: () -> Void
     let onLocalFileImport: () -> Void
 
     var body: some View {
-        Button {
-            isImportPresented = true
-        } label: {
-            Image(systemName: "square.and.arrow.down")
+        Button(action: onScanQRCode) {
+            Label("扫码导入书源", systemImage: "qrcode.viewfinder")
         }
-        .accessibilityLabel("导入书源")
-        .accessibilityIdentifier("source.import.button")
-        .popover(
-            isPresented: $isImportPresented,
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .top
-        ) {
-            ImportSourcesPopover(
+        Button(action: onClipboardImport) {
+            Label("从剪贴板一键导入", systemImage: "doc.on.clipboard")
+        }
+        Button(action: onURLImport) {
+            Label("从 URL 导入", systemImage: "link")
+        }
+        Button(action: onLocalFileImport) {
+            Label("从本地文件选择", systemImage: "folder")
+        }
+    }
+}
+
+/// 书源管理页原生导航栏导入菜单（紧贴按钮下方展开，不遮挡同行其余按钮）。
+struct SiteManagerImportToolbarButton: View {
+    let onScanQRCode: () -> Void
+    let onClipboardImport: () -> Void
+    let onURLImport: () -> Void
+    let onLocalFileImport: () -> Void
+
+    var body: some View {
+        Menu {
+            SiteManagerImportMenuContent(
                 onScanQRCode: onScanQRCode,
                 onClipboardImport: onClipboardImport,
                 onURLImport: onURLImport,
                 onLocalFileImport: onLocalFileImport
             )
-            .modifier(ImportPopoverPresentationAdaptation())
+        } label: {
+            Image(systemName: "square.and.arrow.down")
         }
-    }
-}
-
-/// 「导入书源」浮层内容：紧贴顶栏导入按钮弹出，iPhone 上也保持 popover（不变成底部 sheet）。
-private struct ImportSourcesPopover: View {
-    let onScanQRCode: () -> Void
-    let onClipboardImport: () -> Void
-    let onURLImport: () -> Void
-    let onLocalFileImport: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("导入书源")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(InkPaper.ink)
-            Text("支持香色 (.xbs) 与阅读 (.json) 书源直链、一键导入链接、二维码扫描或本地文件导入。")
-                .font(.system(size: 13))
-                .foregroundStyle(InkPaper.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            VStack(spacing: 8) {
-                actionButton("扫码导入书源", action: onScanQRCode)
-                actionButton("从剪贴板一键导入", action: onClipboardImport)
-                actionButton("从 URL 导入", action: onURLImport)
-                actionButton("从本地文件选择", action: onLocalFileImport)
-            }
-        }
-        .padding(18)
-        .frame(width: 300)
-    }
-
-    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(InkPaper.ink)
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .background(Capsule(style: .continuous).fill(InkPaper.fill))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// iPhone 紧凑宽度下也让导入菜单保持 popover 形态（iOS 16.4+）。
-private struct ImportPopoverPresentationAdaptation: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 16.4, *) {
-            content.presentationCompactAdaptation(.popover)
-        } else {
-            content
-        }
+        .accessibilityLabel("导入书源")
+        .accessibilityIdentifier("source.import.button")
     }
 }

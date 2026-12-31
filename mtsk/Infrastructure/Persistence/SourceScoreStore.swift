@@ -13,7 +13,9 @@ final class SourceScoreStore: @unchecked Sendable {
     static let shared = SourceScoreStore()
 
     private let defaults: UserDefaults
-    private let lock = NSLock()
+    private let writeLock = NSLock()
+    private let stateLock = NSLock()
+    private var pendingInts: [String: Int] = [:]
     private let prefix = "sourceScore."
 
     init(defaults: UserDefaults = .standard) {
@@ -21,26 +23,46 @@ final class SourceScoreStore: @unchecked Sendable {
     }
 
     func bookScore(origin: String, name: String, author: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return defaults.integer(forKey: bookKey(origin, name, author))
+        let key = bookKey(origin, name, author)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingInts[key] ?? defaults.integer(forKey: key)
     }
 
     func sourceScore(origin: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return defaults.integer(forKey: sourceKey(origin))
+        let key = sourceKey(origin)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingInts[key] ?? defaults.integer(forKey: key)
     }
 
     /// `score` 是新的绝对评分。书源总分累加的是与旧评分的差值（Legado: score - preScore）。
     func setBookScore(origin: String, name: String, author: String, score: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        let key = bookKey(origin, name, author)
-        let previous = defaults.integer(forKey: key)
+        let bKey = bookKey(origin, name, author)
+        let sKey = sourceKey(origin)
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        stateLock.lock()
+        let previous = pendingInts[bKey] ?? defaults.integer(forKey: bKey)
+        if previous == score {
+            stateLock.unlock()
+            return
+        }
         let delta = previous != 0 ? score - previous : score
-        defaults.set(defaults.integer(forKey: sourceKey(origin)) + delta, forKey: sourceKey(origin))
-        defaults.set(score, forKey: key)
+        let currentTotal = pendingInts[sKey] ?? defaults.integer(forKey: sKey)
+        let nextTotal = currentTotal + delta
+        pendingInts[sKey] = nextTotal
+        pendingInts[bKey] = score
+        stateLock.unlock()
+
+        defaults.set(nextTotal, forKey: sKey)
+        defaults.set(score, forKey: bKey)
+
+        stateLock.lock()
+        pendingInts.removeAll(keepingCapacity: true)
+        stateLock.unlock()
     }
 
     private func bookKey(_ origin: String, _ name: String, _ author: String) -> String {

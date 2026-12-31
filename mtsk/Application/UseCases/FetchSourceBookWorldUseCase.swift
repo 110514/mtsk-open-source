@@ -219,6 +219,14 @@ struct FetchSourceBookWorldUseCase {
                 )
             }
             try Task.checkCancellation()
+            if pageIndex == 1, !items.isEmpty {
+                SourceTaxonomyStore.shared.recordRuntimeOutputs(
+                    alias: candidate.alias,
+                    entries: items.prefix(20).map {
+                        (category: $0.category, desc: $0.desc, sourceType: $0.sourceType)
+                    }
+                )
+            }
 
             let output = FetchSourceBookWorldOutput(
                 items: items,

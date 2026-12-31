@@ -56,4 +56,76 @@ enum SourceGroupTags {
         }
         return nil
     }
+
+    /// 重命名分组标签：将书源中的 `oldTag` 替换为 `newTag`，保持原顺序并去重；未命中时返回 nil。
+    static func replacing(tag oldTag: String, with newTag: String, in raw: String?) -> String? {
+        let trimmedNew = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !oldTag.isEmpty, !trimmedNew.isEmpty, oldTag != trimmedNew else { return nil }
+        let original = parse(raw)
+        guard original.contains(oldTag) else { return nil }
+        var seen = Set<String>()
+        var updated: [String] = []
+        updated.reserveCapacity(original.count)
+        for tag in original {
+            let candidate = (tag == oldTag) ? trimmedNew : tag
+            if seen.insert(candidate).inserted {
+                updated.append(candidate)
+            }
+        }
+        return serialize(updated)
+    }
+
+    /// 删除分组标签：仅摘除 `tag` 本身，保留该书源的其余分组；未命中时返回 nil。
+    static func removing(tag target: String, from raw: String?) -> String? {
+        guard !target.isEmpty else { return nil }
+        let original = parse(raw)
+        guard original.contains(target) else { return nil }
+        return serialize(original.filter { $0 != target })
+    }
+
+    /// 清理导入脏分组（剥离装饰 emoji、变体选择符、组合圆圈与营销符号，并去重保留合法短分组）。
+    /// 仅供用户在书源管理页预览并确认后调用，绝不静默修改数据库。
+    static func cleanedTags(from raw: String?) -> [String] {
+        let original = parse(raw)
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        let trimSet = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "·•-_—~|[]【】()（）♡♥★☆✓✔✦✧❀❁❂❃❄❅❆"))
+        for tag in original {
+            let filteredScalars = tag.unicodeScalars.filter { scalar in
+                if scalar.properties.isEmojiPresentation
+                    || (scalar.properties.isEmoji && !scalar.isASCII)
+                    || scalar.properties.isEmojiModifier
+                    || scalar.properties.isVariationSelector
+                    || scalar.properties.isJoinControl {
+                    return false
+                }
+                switch scalar.properties.generalCategory {
+                case .enclosingMark, .otherSymbol, .control, .format:
+                    return false
+                default:
+                    return true
+                }
+            }
+            var leadingTrimmed = Array(filteredScalars)
+            while let first = leadingTrimmed.first,
+                  first.properties.generalCategory == .nonspacingMark
+                  || first.properties.generalCategory == .spacingMark {
+                leadingTrimmed.removeFirst()
+            }
+            let candidate = String(String.UnicodeScalarView(leadingTrimmed))
+                .trimmingCharacters(in: trimSet)
+            guard !candidate.isEmpty else { continue }
+            // 丢弃纯标点/符号残留，但保留合法单字中文/字母分组（如「漫」「听」）。
+            let hasWordChar = candidate.unicodeScalars.contains {
+                $0.properties.isAlphabetic || $0.properties.numericType != nil
+            }
+            guard hasWordChar else { continue }
+            let key = candidate.lowercased()
+            if seen.insert(key).inserted {
+                cleaned.append(candidate)
+            }
+        }
+        return cleaned
+    }
 }

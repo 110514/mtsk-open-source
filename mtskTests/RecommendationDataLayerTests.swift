@@ -875,6 +875,35 @@ final class RecommendationDataLayerTests: XCTestCase {
             lastAttemptAt: nil, network: .wifiOrWired, now: now)
         XCTAssertEqual(decision, .prefetch, "未来快照时间不算太新")
     }
+
+    // MARK: - Stage 3: UCB 新源探索与垂类发现流优先
+
+    func testUCBExplorationPicksLowSampleSource() {
+        struct MockSource { let alias: String; let health: Double; let samples: Int }
+        let pool = [
+            MockSource(alias: "mature", health: 0.65, samples: 50),
+            MockSource(alias: "brandNew", health: 0.5, samples: 0),
+            MockSource(alias: "nearlyNew", health: 0.5, samples: 1)
+        ]
+        let picks = RecommendationSourceSampling.ucbExplorationPicks(
+            pool,
+            excluding: ["mature"],
+            limit: 2,
+            alias: { $0.alias },
+            healthScore: { $0.health },
+            sampleCount: { $0.samples }
+        )
+        XCTAssertEqual(picks.map(\.alias), ["brandNew", "nearlyNew"])
+    }
+
+    func testRankingRecallPrioritizesVerticalMatchedSources() {
+        let candidates = [
+            RecommendationRankingRecall.Candidate(alias: "generic", weight: 100, isDiscoverEligible: true, requiresWebView: false, healthScore: 0.8, isVerticalMatch: false),
+            RecommendationRankingRecall.Candidate(alias: "vertical", weight: 10, isDiscoverEligible: true, requiresWebView: false, healthScore: 0.6, isVerticalMatch: true)
+        ]
+        let selected = RecommendationRankingRecall.select(candidates, rotation: 0, limit: 1)
+        XCTAssertEqual(selected.map(\.alias), ["vertical"])
+    }
 }
 
 /// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。

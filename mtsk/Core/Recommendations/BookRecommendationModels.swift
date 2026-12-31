@@ -12,10 +12,25 @@ enum BookRecommendationPreference {
     static let clearedAtKey = "bs_recommendationProfileClearedAt"
     /// 清除画像时一并让画像缓存失效的时间戳。
     static let profileVersionKey = "bs_recommendationProfileVersion"
+    /// 探索比例档位（贴合口味 / 均衡推荐 / 多换口味），缺键默认 `.balanced`。
+    static let explorationPresetKey = "bs_recommendationExplorationPreset.v1"
 
     static var isEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: enabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    static var explorationPreset: RecommendationExplorationPreset {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: explorationPresetKey),
+                  let preset = RecommendationExplorationPreset(rawValue: raw) else {
+                return .balanced
+            }
+            return preset
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: explorationPresetKey)
+        }
     }
 
     static var hasSeenConsent: Bool {
@@ -44,6 +59,7 @@ enum BookRecommendationPreference {
         isEnabled = false
         dismissedBookIDs = []
         UserDefaults.standard.removeObject(forKey: clearedAtKey)
+        UserDefaults.standard.removeObject(forKey: explorationPresetKey)
         profileVersion += 1
         BookTasteProfileStore.clear()
         RecommendationFeedbackStore.clear()
@@ -61,13 +77,17 @@ struct RecommendationExposure: Codable, Equatable, Sendable {
     var clicked: Bool = false
 }
 
-/// 排序引擎消费的反馈快照：曝光衰减、作者 / 题材级负权重（反馈疲劳）、书源评分。
+/// 排序引擎消费的反馈快照：曝光衰减、作者 / 题材 / 细分类负权重（反馈疲劳）、秒退冷却、书源评分。
 struct RecommendationFeedback: Equatable, Sendable {
     var exposures: [String: RecommendationExposure] = [:]
     /// 作者 → 最近一次「不感兴趣」时间，30 天内降权并随时间衰减。
     var negativeAuthors: [String: Date] = [:]
     /// 题材 → 最近一次「不感兴趣」时间，同上。
     var negativeGenres: [String: Date] = [:]
+    /// 三级细分流派 → 最近一次「不感兴趣」时间，同上（旧 JSON 缺键默认空）。
+    var negativeSubtags: [String: Date] = [:]
+    /// 书键 → 详情秒退（<5s 且无正向交互）时间，14 天轻度冷却（旧 JSON 缺键默认空）。
+    var quickBounces: [String: Date] = [:]
     /// 书源 ID → 换源评分累积（SourceScoreStore），正负均可。
     var sourceScores: [String: Int] = [:]
 
@@ -79,6 +99,7 @@ enum RecommendationFeedbackStore {
     private static let key = "bs_recommendationFeedback.v1"
     /// 曝光日志上限，超出按最近曝光时间淘汰，避免无界增长。
     private static let exposureLimit = 400
+    private static let bounceLimit = 200
 
     static func load() -> RecommendationFeedback {
         guard let data = UserDefaults.standard.data(forKey: key),
@@ -88,7 +109,9 @@ enum RecommendationFeedbackStore {
         return RecommendationFeedback(
             exposures: feedback.exposures,
             negativeAuthors: feedback.negativeAuthors,
-            negativeGenres: feedback.negativeGenres
+            negativeGenres: feedback.negativeGenres,
+            negativeSubtags: feedback.negativeSubtags ?? [:],
+            quickBounces: feedback.quickBounces ?? [:]
         )
     }
 
@@ -119,10 +142,35 @@ enum RecommendationFeedbackStore {
         save(feedback)
     }
 
-    static func recordNegative(author: String?, genre: String?, now: Date = Date()) {
+    static func recordNegative(author: String?, genre: String?, subtags: [String] = [], now: Date = Date()) {
         var feedback = load()
         if let author, !author.isEmpty { feedback.negativeAuthors[author] = now }
         if let genre, !genre.isEmpty { feedback.negativeGenres[genre] = now }
+        for tag in subtags where !tag.isEmpty { feedback.negativeSubtags[tag] = now }
+        save(feedback)
+    }
+
+    static func removeNegative(author: String? = nil, genre: String? = nil, subtag: String? = nil) {
+        var feedback = load()
+        if let author { feedback.negativeAuthors[author] = nil }
+        if let genre { feedback.negativeGenres[genre] = nil }
+        if let subtag { feedback.negativeSubtags[subtag] = nil }
+        save(feedback)
+    }
+
+    static func recordQuickBounce(key: String, subtags: [String] = [], now: Date = Date()) {
+        guard !key.isEmpty else { return }
+        var feedback = load()
+        feedback.quickBounces[key] = now
+        if feedback.quickBounces.count > bounceLimit {
+            let keep = feedback.quickBounces
+                .sorted { $0.value > $1.value }
+                .prefix(bounceLimit)
+            feedback.quickBounces = Dictionary(uniqueKeysWithValues: Array(keep))
+        }
+        for tag in subtags.prefix(3) where !tag.isEmpty {
+            feedback.negativeSubtags[tag] = now
+        }
         save(feedback)
     }
 
@@ -134,13 +182,17 @@ enum RecommendationFeedbackStore {
         var exposures: [String: RecommendationExposure] = [:]
         var negativeAuthors: [String: Date] = [:]
         var negativeGenres: [String: Date] = [:]
+        var negativeSubtags: [String: Date]?
+        var quickBounces: [String: Date]?
     }
 
     private static func save(_ feedback: RecommendationFeedback) {
         let stored = StoredFeedback(
             exposures: feedback.exposures,
             negativeAuthors: feedback.negativeAuthors,
-            negativeGenres: feedback.negativeGenres
+            negativeGenres: feedback.negativeGenres,
+            negativeSubtags: feedback.negativeSubtags.isEmpty ? nil : feedback.negativeSubtags,
+            quickBounces: feedback.quickBounces.isEmpty ? nil : feedback.quickBounces
         )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         UserDefaults.standard.set(data, forKey: key)
@@ -149,9 +201,13 @@ enum RecommendationFeedbackStore {
 
 // MARK: - 端侧用户画像
 
-/// 用户口味画像：只保存聚合后的题材 / 作者 / 媒介权重与代表性书名，不保存阅读正文或逐条轨迹。
+/// 用户口味画像：只保存聚合后的题材 / 频道 / 细分流派 / 作者 / 媒介权重与代表性书名，不保存阅读正文或逐条轨迹。
 struct UserTasteProfile: Codable, Equatable, Sendable {
     var genreWeights: [String: Double] = [:]
+    /// 一级频道权重（可选字段兼容旧 JSON）。
+    var channelWeights: [String: Double]? = nil
+    /// 三级细分流派权重（可选字段兼容旧 JSON）。
+    var subtagWeights: [String: Double]? = nil
     var authorWeights: [String: Double] = [:]
     var mediaWeights: [String: Double] = [:]
     /// 用于生成「因为你常读《X》」这类可解释理由，最多 6 本。
@@ -201,71 +257,30 @@ enum BookTasteProfileStore {
 /// 书源分类字段高度不统一，这里收敛到一组稳定的中文题材桶；
 /// 无法识别时返回 nil，排序时退化为作者 / 简介关键词 / 热度信号，不硬塞错标签。
 enum BookRecommendationGenre {
-    /// 11 个题材桶保留兼容；关键词已清理单字误判（道/剑/唐/宋/明/清），改用复合词。
-    static let all: [(name: String, keywords: [String])] = [
-        ("玄幻", ["玄幻", "异世", "穿越", "斗气", "魔法", "魔幻"]),
-        ("仙侠", ["仙侠", "修仙", "修真", "剑修", "大道", "灵气", "飞升", "宗门"]),
-        ("都市", ["都市", "现实", "职场", "商战", "校园", "青春", "婚姻", "情感"]),
-        ("言情", ["言情", "爱情", "古言", "现言", "穿越言情", "甜宠", "虐恋", "女主"]),
-        ("科幻", ["科幻", "未来", "星际", "机甲", "赛博", "末世", "废土"]),
-        ("历史", ["历史", "架空历史", "王朝", "宫廷", "三国", "唐朝", "宋代", "明朝", "清朝"]),
-        ("悬疑", ["悬疑", "推理", "惊悚", "恐怖", "犯罪", "侦探", "灵异"]),
-        ("军事", ["军事", "战争", "特种", "军旅", "谍战"]),
-        ("游戏", ["游戏", "网游", "电竞", "虚拟", "副本"]),
-        ("动漫", ["动漫", "漫画", "二次元", "轻小说", "同人"]),
-        ("出版", ["出版", "文学", "散文", "传记", "经管", "社科", "历史读物"])
-    ]
+    /// 旧 11 题材桶名称序（词表与匹配逻辑已统一收敛至 `ContentTaxonomy`，消除重复词表）。
+    static let names: [String] = ContentTaxonomy.legacyBucketOrder
 
-    /// 多标签匹配：分类字段命中权重 1.0，简介命中降权 0.3（简介噪声大），
-    /// 置信度封顶 1.0，低于 0.3 的弱命中丢弃；按置信度降序返回。
-    /// 匹配结果缓存：流式重排会对同一批候选反复匹配，缓存后只算首次。
-    /// 键为分类 + 简介头部，容量封顶防无界增长。
-    private static let matchCacheLock = NSLock()
-    private static var matchCache: [String: [(name: String, confidence: Double)]] = [:]
-
+    /// 多标签匹配（已桥接至统一分类树 `ContentTaxonomy`，含「穿越/重生」上下文消歧与 4,096 缓存）。
+    /// 保持旧 11 桶 API 与返回值 100% 兼容。
     static func match(category: String?, description: String? = nil) -> [(name: String, confidence: Double)] {
-        let categoryText = (category ?? "").lowercased()
-        // 简介只看头部：题材信号集中在开头，逐候选对全文做 70+ 次 contains
-        // 是候选池变大时排序的主成本之一；截断不改变弱命中量级。
-        let descriptionText = String((description ?? "").prefix(240)).lowercased()
-        guard !categoryText.isEmpty || !descriptionText.isEmpty else { return [] }
-        let cacheKey = categoryText + "\u{1F}" + descriptionText
-        matchCacheLock.lock()
-        if let cached = matchCache[cacheKey] {
-            matchCacheLock.unlock()
-            return cached
-        }
-        matchCacheLock.unlock()
-        var results: [(name: String, confidence: Double)] = []
-        for entry in all {
-            var score = 0.0
-            for keyword in entry.keywords {
-                // 关键词均为小写中文常量，无需逐次 lowercased。
-                if categoryText.contains(keyword) {
-                    score += 1.0
-                    // 分类命中已满置信度，该题材无需再扫简介。
-                    if score >= 1.0 { break }
-                } else if descriptionText.contains(keyword) {
-                    score += 0.3
-                    if score >= 1.0 { break }
-                }
-            }
-            let confidence = min(1.0, score)
-            if confidence >= 0.3 {
-                results.append((entry.name, confidence))
-            }
-        }
-        let sorted = results.sorted { $0.confidence > $1.confidence }
-        matchCacheLock.lock()
-        if matchCache.count >= 4096 { matchCache.removeAll(keepingCapacity: true) }
-        matchCache[cacheKey] = sorted
-        matchCacheLock.unlock()
-        return sorted
+        ContentTaxonomy.matchLegacyGenres(category: category, description: description)
     }
-
 }
 
 // MARK: - 推荐结果
+
+/// 推荐打分拆解（诊断与可解释理由生成，不参与 `isDisplayEqual`）。
+struct BookScoreBreakdown: Equatable, Sendable {
+    let taste: Double
+    let trueHeat: Double
+    let sourceExperience: Double
+    let metadataFreshness: Double
+    let negativePenalty: Double
+    let matchedSubtag: String?
+    let listRank: Int?
+    let uniqueOriginCount: Int
+    let subtags: [String]
+}
 
 struct RecommendedBook: Identifiable, Equatable, Sendable {
     let item: SearchBookItem
@@ -275,8 +290,26 @@ struct RecommendedBook: Identifiable, Equatable, Sendable {
     let genre: String?
     /// 统一后的媒介类型（文字 / 漫画 / 听书），用于角标与筛选。
     let mediaKind: RecommendationMediaKind
+    /// 可选打分拆解（不参与 `isDisplayEqual`，避免仅诊断字段变化触发重绘）。
+    let scoreBreakdown: BookScoreBreakdown?
 
     var id: String { item.id }
+
+    init(
+        item: SearchBookItem,
+        score: Double,
+        reason: String,
+        genre: String?,
+        mediaKind: RecommendationMediaKind,
+        scoreBreakdown: BookScoreBreakdown? = nil
+    ) {
+        self.item = item
+        self.score = score
+        self.reason = reason
+        self.genre = genre
+        self.mediaKind = mediaKind
+        self.scoreBreakdown = scoreBreakdown
+    }
 
     /// 展示相等：除分数外，行/hero 展示与点击/不感兴趣动作依赖的字段全等。
     /// 分数不展示，流式重排只改分数时行视图与整表发布都可跳过，避免整表抖动；
@@ -291,7 +324,7 @@ struct RecommendedBook: Identifiable, Equatable, Sendable {
     }
 }
 
-/// 排序时的筛选维度：全部 / 按媒介（文字 / 漫画 / 听书）。
+/// 排序时的媒介筛选维度：全部 / 按媒介（文字 / 漫画 / 听书）。
 enum RecommendationMediaFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "全部"
     case text = "文字"
@@ -308,4 +341,60 @@ enum RecommendationMediaFilter: String, CaseIterable, Identifiable, Sendable {
         case .audio: return kind == .audio
         }
     }
+}
+
+/// 推荐页频道 / 榜单轻量筛选（纯本地候选池过滤，零额外网络请求）。
+enum RecommendationChannelFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部频道"
+    case male = "男频"
+    case female = "女频"
+    case acg = "二次元"
+    case publishing = "出版"
+    case ranking = "书源热榜"
+
+    var id: String { rawValue }
+
+    func matches(channels: Set<ContentChannel>, isRankingHit: Bool) -> Bool {
+        switch self {
+        case .all: return true
+        case .male: return channels.contains(.male)
+        case .female: return channels.contains(.female)
+        case .acg: return channels.contains(.acg)
+        case .publishing: return channels.contains(.publishing)
+        case .ranking: return isRankingHit
+        }
+    }
+}
+
+/// 推荐探索力度档位（直接映射 `RecommendationMixQuota` 通道配额）。
+enum RecommendationExplorationPreset: String, CaseIterable, Identifiable, Sendable {
+    case focused = "贴合口味"
+    case balanced = "均衡推荐"
+    case adventurous = "多换口味"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .focused: return String(localized: "70% 贴合常读 · 20% 热门 · 10% 探索")
+        case .balanced: return String(localized: "50% 贴合常读 · 30% 热门 · 20% 探索")
+        case .adventurous: return String(localized: "20% 贴合常读 · 30% 热门 · 50% 探索")
+        }
+    }
+
+    var quota: RecommendationMixQuota {
+        switch self {
+        case .focused: return RecommendationMixQuota(personalized: 0.7, popular: 0.2, explore: 0.1)
+        case .balanced: return .default
+        case .adventurous: return RecommendationMixQuota(personalized: 0.2, popular: 0.3, explore: 0.5)
+        }
+    }
+}
+
+/// 推荐负反馈原因分级：避免「读过这本书」误伤喜欢的作者与题材。
+enum RecommendationDismissReason: Equatable, Sendable {
+    case alreadyRead
+    case notThisBook
+    case lessLikeGenre
+    case lessLikeAuthor
 }

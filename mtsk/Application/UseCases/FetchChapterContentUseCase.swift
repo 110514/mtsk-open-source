@@ -201,27 +201,47 @@ struct FetchChapterContentUseCase {
         trace?.mark("contentSourceResolved")
 
         let operation: () async throws -> (ChapterContentModel, SourceRunReport) = {
-            let response = try await workflow.chapter(source: source, request: request, sourceID: sourceID, trace: trace)
-            let processedContent = response.content
-            // 复用本次已获取的正文响应识别实际内容类型（零额外网络请求）；
-            // 必须在文本可读性拒绝之前执行，以便误标为文本源的漫画/视频/音频书也能被及时识别。
-            await confirmDetectedContentKindIfNeeded(
-                content: processedContent,
-                chapterURL: requestChapterURL,
-                report: response.report,
-                sourceID: sourceID,
-                bookContext: response.book,
-                effectiveBookURL: effectiveBookURL,
-                forceDetect: forceRefresh
-            )
-            if cachePolicy == .text, response.report.responseStatusCode != 401,
-               let rejection = response.textRejection {
-                throw ReaderError.parserFailure(
-                    "返回内容更像站点导航或书籍详情页，未识别为可读正文"
-                    + " [诊断: \(rejection)]"
+            do {
+                let response = try await workflow.chapter(source: source, request: request, sourceID: sourceID, trace: trace)
+                let processedContent = response.content
+                // 复用本次已获取的正文响应识别实际内容类型（零额外网络请求）；
+                // 必须在文本可读性拒绝之前执行，以便误标为文本源的漫画/视频/音频书也能被及时识别。
+                await confirmDetectedContentKindIfNeeded(
+                    content: processedContent,
+                    chapterURL: requestChapterURL,
+                    report: response.report,
+                    sourceID: sourceID,
+                    bookContext: response.book,
+                    effectiveBookURL: effectiveBookURL,
+                    forceDetect: forceRefresh
                 )
+                if cachePolicy == .text, response.report.responseStatusCode != 401,
+                   let rejection = response.textRejection {
+                    throw ReaderError.parserFailure(
+                        "返回内容更像站点导航或书籍详情页，未识别为可读正文"
+                        + " [诊断: \(rejection)]"
+                    )
+                }
+                if response.report.responseStatusCode != 401 {
+                    SourceExecutionSignalsStore.shared.recordStageOutcome(
+                        alias: sourceID,
+                        stage: .content,
+                        succeeded: response.report.success,
+                        message: response.report.message
+                    )
+                }
+                return (processedContent, response.report)
+            } catch {
+                if !(error is CancellationError), !Task.isCancelled {
+                    SourceExecutionSignalsStore.shared.recordStageOutcome(
+                        alias: sourceID,
+                        stage: .content,
+                        succeeded: false,
+                        message: error.localizedDescription
+                    )
+                }
+                throw error
             }
-            return (processedContent, response.report)
         }
         let result: (ChapterContentModel, SourceRunReport)
         let requestGeneration = pathMonitor.currentGeneration

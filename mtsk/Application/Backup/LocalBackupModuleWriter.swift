@@ -441,6 +441,7 @@ struct LocalBackupModuleWriter {
             if ordered.count > 1 {
                 let orders = SourceManualOrderPolicy.renumberedOrders(flattenedAliases: ordered)
                 try? await sourceRepository.updateCustomOrders(orders)
+                SourceManualOrderConfirmationStore(defaults: userDefaults).markConfirmed(aliases: ordered)
             }
         }
         if count == 0 && skipped == 0 {

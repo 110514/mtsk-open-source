@@ -8,8 +8,9 @@
 import UIKit
 import SwiftUI
 
-/// 新版列表的尺寸（经典保持 44 / 28 不变）。
+/// 列表尺寸：双行书源行统一为 56pt（独立于书架的 `AppRowSwipeActions.rowHeight`）。
 enum SiteManagerTableMetrics {
+    static let rowHeight: CGFloat = 56
     static let inkHeaderHeight: CGFloat = 30
 }
 
@@ -20,10 +21,10 @@ struct SiteManagerTableView: UIViewRepresentable {
     var isSortingList: Bool = false
     let selectedSourceIDs: Set<String>
     let pinnedTopIDs: Set<String>
-    /// 日常搜索连续失败的书源，启用中的行在标题后标「搜索屡次失败」。
-    var searchFailingAliases: Set<String> = []
     /// 本页新导入的书源（退出页面即清除）、右侧悬浮索引栏可见时给行尾留出空间、索引栏点按后的滚动请求。
     var newlyImportedAliases: Set<String> = []
+    /// 每行第二行展示的结构化元数据（状态圆点 + `格式 · 分组 · 耗时` / `仅发现` / `搜索屡次失败`）。
+    var rowMeta: [String: SiteManagerRowMeta] = [:]
     var reservesIndexSpace: Bool = false
     var scrollRequest: SiteManagerTableScrollRequest? = nil
     let bottomPadding: CGFloat
@@ -133,9 +134,8 @@ struct SiteManagerTableView: UIViewRepresentable {
             let id: String
             let title: String
             let enabled: Bool
-            let searchFailing: Bool
-            let format: SourceFormat
             let isNew: Bool
+            let meta: SiteManagerRowMeta?
         }
         struct Section: Equatable {
             let title: String
@@ -150,9 +150,13 @@ struct SiteManagerTableView: UIViewRepresentable {
         init(_ view: SiteManagerTableView) {
             sections = view.sections.map { section in
                 Section(title: section.title, rows: section.sources.map { source in
-                    Row(id: source.id, title: SiteManagerFormatter.formatSiteTitle(for: source), enabled: source.isEnabled,
-                        searchFailing: view.searchFailingAliases.contains(source.alias), format: source.format,
-                        isNew: view.newlyImportedAliases.contains(source.id))
+                    Row(
+                        id: source.id,
+                        title: source.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        enabled: source.isEnabled,
+                        isNew: view.newlyImportedAliases.contains(source.id),
+                        meta: view.rowMeta[source.alias]
+                    )
                 })
             }
             editing = view.isEditingList
@@ -181,7 +185,7 @@ struct SiteManagerTableView: UIViewRepresentable {
             let ink = AppSkinLayout.active.siteManager.isInk
             tableView.backgroundColor = ink ? InkPaper.uiCanvas : .systemGroupedBackground
             tableView.separatorColor = ink ? InkPaper.uiHairline : nil
-            tableView.rowHeight = AppRowSwipeActions.rowHeight
+            tableView.rowHeight = SiteManagerTableMetrics.rowHeight
             tableView.estimatedRowHeight = tableView.rowHeight
             tableView.sectionHeaderHeight = ink ? SiteManagerTableMetrics.inkHeaderHeight : 28
             tableView.estimatedSectionHeaderHeight = tableView.sectionHeaderHeight
@@ -199,8 +203,11 @@ struct SiteManagerTableView: UIViewRepresentable {
             let source = parent.sections[indexPath.section].sources[indexPath.row]
             cell.onToggleChanged = { [weak self] _ in self?.toggleEnabled(sourceID: source.id) }
             cell.configure(
-                with: source, isEditing: parent.isEditingList, isSelected: parent.selectedSourceIDs.contains(source.id),
-                isSearchFailing: parent.searchFailingAliases.contains(source.alias), isNew: parent.newlyImportedAliases.contains(source.id),
+                with: source,
+                isEditing: parent.isEditingList,
+                isSelected: parent.selectedSourceIDs.contains(source.id),
+                isNew: parent.newlyImportedAliases.contains(source.id),
+                rowMeta: parent.rowMeta[source.alias],
                 reservesIndexSpace: parent.reservesIndexSpace,
                 showsToggle: !parent.isEditingList && !parent.isSortingList && parent.onToggleEnabled != nil
             )
@@ -352,7 +359,9 @@ struct SiteManagerTableView: UIViewRepresentable {
             let isTop = parent.pinnedTopIDs.contains(source.id)
 
             return AppRowSwipeActions.configuration(
-                isPinned: isTop, middleTitle: String(localized: "分享"),
+                isPinned: isTop,
+                middleTitle: String(localized: "分享"),
+                middleSystemImage: "square.and.arrow.up",
                 onDelete: { [weak self] in self?.parent.onDelete(source) },
                 onMiddle: { [weak self] in self?.parent.onShare(source) },
                 onPin: { [weak self] in self?.parent.onToggleTop(source) }
@@ -450,26 +459,68 @@ private final class SiteSourceCell: UITableViewCell {
     private let titleLabelView: UILabel = {
         let label = UILabel()
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = UIFont.systemFont(ofSize: 15)
+        label.font = UIFont.systemFont(ofSize: 15.5)
         label.lineBreakMode = .byTruncatingTail
         label.numberOfLines = 1
         return label
     }()
 
-    /// 格式标签（香色 / 阅读 / JS），靠右；名字过长时先截名字。
-    private let formatBadge = SiteFormatBadgeLabel.make(text: "", weight: .medium)
+    private let statusDotView: UIView = {
+        let view = UIView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.layer.cornerRadius = 3
+        view.layer.masksToBounds = true
+        view.isHidden = true
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        view.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            view.widthAnchor.constraint(equalToConstant: 6),
+            view.heightAnchor.constraint(equalToConstant: 6)
+        ])
+        return view
+    }()
 
-    /// 新导入书源的绿色「新增」标签：和格式标签同尺寸，排在格式标签左侧。
-    private let newBadge: SiteFormatBadgeLabel = {
-        let label = SiteFormatBadgeLabel.make(text: "新增", weight: .semibold); label.isHidden = true
+    private let subtitleLabelView: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        label.lineBreakMode = .byTruncatingTail
+        label.numberOfLines = 1
         return label
     }()
 
-    /// 行尾承载：新标签、格式标签、开关；索引栏可见时整体向左让位（格式标签与开关间距 10）。
+    private let subtitleStack: UIStackView = {
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 5
+        return stack
+    }()
+
+    private let textStack: UIStackView = {
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        return stack
+    }()
+
+    /// 新导入书源的绿色「新增」标签（仅本页新导入当次出现）。
+    private let newBadge: SiteFormatBadgeLabel = {
+        let label = SiteFormatBadgeLabel.make(text: "新增", weight: .semibold)
+        label.isHidden = true
+        return label
+    }()
+
+    /// 行尾仅承载开关（以及本页新导入时的绿色「新增」标签），书源格式已移至第二行，保持右侧干净对齐。
     private let trailingStack: UIStackView = {
         let stack = UIStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .horizontal; stack.alignment = .center; stack.spacing = 4
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 8
         return stack
     }()
 
@@ -492,19 +543,24 @@ private final class SiteSourceCell: UITableViewCell {
         backgroundColor = AppSkinPalette.active.ui(.pageCanvas)
         contentView.backgroundColor = backgroundColor
 
+        subtitleStack.addArrangedSubview(statusDotView)
+        subtitleStack.addArrangedSubview(subtitleLabelView)
+        textStack.addArrangedSubview(titleLabelView)
+        textStack.addArrangedSubview(subtitleStack)
+
         trailingStack.addArrangedSubview(newBadge)
-        trailingStack.addArrangedSubview(formatBadge)
         trailingStack.addArrangedSubview(toggleSwitch)
-        trailingStack.setCustomSpacing(10, after: formatBadge)
 
         contentView.addSubview(checkmarkImageView)
-        contentView.addSubview(titleLabelView)
+        contentView.addSubview(textStack)
         contentView.addSubview(trailingStack)
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabelView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitleLabelView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         toggleSwitch.addTarget(self, action: #selector(toggleValueChanged), for: .valueChanged)
 
         let widthC = checkmarkImageView.widthAnchor.constraint(equalToConstant: 0)
-        let trailingC = titleLabelView.leadingAnchor.constraint(equalTo: checkmarkImageView.trailingAnchor, constant: 0)
+        let trailingC = textStack.leadingAnchor.constraint(equalTo: checkmarkImageView.trailingAnchor, constant: 0)
         let trailingEdgeC = trailingStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
         checkmarkWidthConstraint = widthC
         checkmarkTrailingConstraint = trailingC
@@ -516,8 +572,8 @@ private final class SiteSourceCell: UITableViewCell {
             checkmarkImageView.heightAnchor.constraint(equalToConstant: 22),
             widthC,
             trailingC,
-            titleLabelView.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -8),
-            titleLabelView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -12),
+            textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             trailingStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             trailingEdgeC
         ])
@@ -531,38 +587,61 @@ private final class SiteSourceCell: UITableViewCell {
         onToggleChanged?(sender.isOn)
     }
 
-    func configure(with source: SourceSummary, isEditing: Bool, isSelected: Bool, isSearchFailing: Bool = false,
-                   isNew: Bool = false, reservesIndexSpace: Bool = false, showsToggle: Bool = false) {
+    func configure(
+        with source: SourceSummary,
+        isEditing: Bool,
+        isSelected: Bool,
+        isNew: Bool = false,
+        rowMeta: SiteManagerRowMeta? = nil,
+        reservesIndexSpace: Bool = false,
+        showsToggle: Bool = false
+    ) {
         let ink = AppSkinLayout.active.siteManager.isInk
         backgroundColor = ink ? InkPaper.uiCanvas : .systemBackground
         contentView.backgroundColor = backgroundColor
+
+        let primaryColor = ink
+            ? (source.isEnabled ? InkPaper.uiInk : InkPaper.uiInkTertiary)
+            : (source.isEnabled ? .label : .secondaryLabel)
+        let secondaryColor = ink ? InkPaper.uiInkSecondary : UIColor.secondaryLabel
+        let dangerColor = AppSkinPalette.active.ui(.inkDanger)
+
         titleLabelView.font = ink ? .systemFont(ofSize: 15.5) : .systemFont(ofSize: 15)
-        titleLabelView.text = SiteManagerFormatter.formatSiteTitle(for: source)
-        if ink {
-            titleLabelView.textColor = source.isEnabled ? InkPaper.uiInk : InkPaper.uiInkTertiary
+        titleLabelView.textColor = primaryColor
+        titleLabelView.text = source.name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let rowMeta, !rowMeta.text.isEmpty {
+            subtitleStack.isHidden = false
+            subtitleLabelView.font = UIFont.monospacedDigitSystemFont(
+                ofSize: 12,
+                weight: rowMeta.isEmphasizedFailing ? .medium : .regular
+            )
+            let baseSubColor = rowMeta.isEmphasizedFailing ? dangerColor : secondaryColor
+            subtitleLabelView.textColor = baseSubColor.withAlphaComponent(source.isEnabled ? 1 : 0.65)
+            subtitleLabelView.text = rowMeta.text
+
+            switch rowMeta.statusTone {
+            case .none:
+                statusDotView.isHidden = true
+            case .healthy:
+                statusDotView.isHidden = false
+                statusDotView.backgroundColor = UIColor.systemGreen.withAlphaComponent(source.isEnabled ? 0.9 : 0.45)
+            case .caution:
+                statusDotView.isHidden = false
+                statusDotView.backgroundColor = UIColor.systemOrange.withAlphaComponent(source.isEnabled ? 0.9 : 0.45)
+            case .failing:
+                statusDotView.isHidden = false
+                statusDotView.backgroundColor = dangerColor.withAlphaComponent(source.isEnabled ? 1 : 0.5)
+            }
         } else {
-            titleLabelView.textColor = source.isEnabled ? .label : .secondaryLabel
-        }
-        // 禁用的源不参与搜索，标记对它没有意义。
-        if isSearchFailing, source.isEnabled, let title = titleLabelView.text {
-            let text = NSMutableAttributedString(string: title, attributes: [
-                .font: titleLabelView.font as Any,
-                .foregroundColor: titleLabelView.textColor as Any
-            ])
-            text.append(NSAttributedString(
-                string: "  搜索屡次失败",
-                attributes: [
-                    .font: UIFont.systemFont(ofSize: 12),
-                    .foregroundColor: ink ? InkPaper.uiInkTertiary : UIColor.tertiaryLabel
-                ]
-            ))
-            titleLabelView.attributedText = text
+            subtitleStack.isHidden = true
+            statusDotView.isHidden = true
+            subtitleLabelView.text = nil
         }
 
-        configureFormatBadge(source.format, ink: ink, enabled: source.isEnabled)
         configureNewBadge(isNew: isNew, enabled: source.isEnabled)
 
-        // 行尾留白：索引栏可见时多留一段，避免索引小字压住格式标签 / 开关。
+        // 行尾留白：索引栏可见时多留一段，避免索引小字压住开关。
         trailingConstraint?.constant = reservesIndexSpace ? -36 : -16
         let showToggle = showsToggle && !isEditing
         toggleSwitch.isHidden = !showToggle
@@ -593,22 +672,7 @@ private final class SiteSourceCell: UITableViewCell {
 }
 
 extension SiteSourceCell {
-    /// 颜色只用皮肤的令牌：香色用品牌强调色，阅读用次要文字色，JS 用三级文字色；底色是同色 12%。
-    /// 禁用的源整体减淡，与标题一致。
-    fileprivate func configureFormatBadge(_ format: SourceFormat, ink: Bool, enabled: Bool) {
-        let tint: UIColor
-        switch format {
-        case .xiangse: tint = ink ? InkPaper.uiAccent : UIColor(XiangseStyle.readerAccent)
-        case .legado: tint = ink ? InkPaper.uiInkSecondary : .secondaryLabel
-        case .js: tint = ink ? InkPaper.uiInkTertiary : .tertiaryLabel
-        }
-        formatBadge.text = format.title
-        formatBadge.textColor = tint.withAlphaComponent(enabled ? 1 : 0.5)
-        formatBadge.backgroundColor = tint.withAlphaComponent(enabled ? 0.12 : 0.06)
-        formatBadge.accessibilityLabel = "\(format.title)书源"
-    }
-
-    /// 新导入提示：绿色文字 + 淡绿底，尺寸/圆角与格式标签一致。
+    /// 新导入提示：绿色文字 + 淡绿底。
     fileprivate func configureNewBadge(isNew: Bool, enabled: Bool) {
         newBadge.isHidden = !isNew
         guard isNew else { return }

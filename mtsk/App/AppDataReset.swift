@@ -42,6 +42,9 @@ enum AppDataReset {
         guard KeychainWebDAVSecretBackend.removeAll() else { throw ResetError.keychainWebDAV }
 
         clearPreferences()
+        SourceExecutionSignalsStore.shared.clearAll()
+        SourceTaxonomyStore.shared.clearAll()
+        SourceManualOrderConfirmationStore.shared.clear()
         WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
         BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
         let sharedGroupURL = groupContainerURL

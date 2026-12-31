@@ -454,7 +454,13 @@ final class DependencyContainer: ObservableObject {
             jsSourceExtractor: JSSourceConfigExtractor(
                 runtime: javaScriptRuntime,
                 timeout: environment.javaScriptTimeout
-            )
+            ),
+            onSourceMutated: { stored in
+                SourceTaxonomyStore.shared.invalidateIfFingerprintChanged(
+                    alias: stored.alias,
+                    fingerprint: FetchChapterListUseCase.ruleFingerprint(stored)
+                )
+            }
         )
     }()
 
@@ -471,6 +477,7 @@ final class DependencyContainer: ObservableObject {
             deduplicator: deduplicator,
             appLogger: logger,
             progressRepository: progressRepository,
+            readingStatsRepository: readingStatsRepository,
             healthStore: .shared,
             mirrorStore: .shared
         )

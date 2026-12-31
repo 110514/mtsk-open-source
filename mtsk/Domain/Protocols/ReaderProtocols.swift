@@ -266,6 +266,14 @@ struct BookshelfIdentityRecord: Equatable, Sendable {
     let author: String
 }
 
+/// 搜索排队与书源亲和共用的轻量来源使用聚合（按 `source_id = alias` 汇总）。
+struct RecentSourceUsage: Equatable, Sendable {
+    let sourceID: String
+    let usageCount: Int
+    let bookshelfCount: Int
+    let lastReadAt: Date
+}
+
 protocol ProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ReadingProgressEntry?
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
@@ -275,6 +283,8 @@ protocol ProgressRepositoryProtocol: Sendable {
     func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot?
     /// 读取全部在架书籍的轻量身份投影（供搜索页「已在书架」标记使用）。
     func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord]
+    /// 轻量聚合最近 `limit` 条阅读记录中的来源使用频次、在架本数与最近阅读时间（D06/B28）。
+    func fetchRecentSourceUsage(limit: Int) async throws -> [String: RecentSourceUsage]
     func save(_ entry: ReadingProgressEntry) async throws
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws
     /// 覆盖写：即使本地记录更新也换成 `entry`（恢复备份时用户选择以备份为准）。
@@ -290,6 +300,33 @@ extension ProgressRepositoryProtocol {
     func fetchAllBookIDs() async throws -> Set<String> {
         let limit = max(50_000, try await count())
         return Set(try await fetchAll(limit: limit).map(\.bookID))
+    }
+
+    func fetchRecentSourceUsage(limit: Int = 2_000) async throws -> [String: RecentSourceUsage] {
+        let safeLimit = max(1, limit)
+        let history = try await fetchAll(limit: safeLimit)
+        var grouped: [String: (usageCount: Int, bookshelfCount: Int, lastReadAt: Date)] = [:]
+        for entry in history {
+            guard let sourceID = entry.locator?.sourceID, !sourceID.isEmpty else { continue }
+            var acc = grouped[sourceID] ?? (usageCount: 0, bookshelfCount: 0, lastReadAt: .distantPast)
+            acc.usageCount += 1
+            if entry.isInBookshelf { acc.bookshelfCount += 1 }
+            if entry.updatedAt > acc.lastReadAt { acc.lastReadAt = entry.updatedAt }
+            grouped[sourceID] = acc
+        }
+        return Dictionary(
+            uniqueKeysWithValues: grouped.map { sourceID, acc in
+                (
+                    sourceID,
+                    RecentSourceUsage(
+                        sourceID: sourceID,
+                        usageCount: acc.usageCount,
+                        bookshelfCount: acc.bookshelfCount,
+                        lastReadAt: acc.lastReadAt
+                    )
+                )
+            }
+        )
     }
 }
 

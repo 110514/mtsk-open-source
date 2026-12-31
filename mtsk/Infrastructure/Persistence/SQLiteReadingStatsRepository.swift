@@ -169,4 +169,38 @@ struct SQLiteReadingStatsRepository: ReadingStatsRepositoryProtocol {
         )
         return Set(rows.map { $0.string("day_key") })
     }
+
+    func fetchSourceDurationTotals(dayKeys: [String]) async throws -> [String: SourceDurationTotal] {
+        guard !dayKeys.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: dayKeys.count).joined(separator: ",")
+        let rows = try await database.query(
+            """
+            SELECT p.source_id AS source_id,
+                   SUM(s.seconds) AS total_seconds,
+                   MAX(s.day_key) AS latest_day_key,
+                   MAX(s.updated_at) AS latest_updated_at
+            FROM reading_daily_stats s
+            INNER JOIN reading_progress p ON p.id = s.book_id
+            WHERE s.day_key IN (\(placeholders))
+              AND s.seconds > 0
+              AND p.source_id <> ''
+            GROUP BY p.source_id;
+            """,
+            bindings: dayKeys.map(SQLiteValue.text)
+        )
+        var result: [String: SourceDurationTotal] = [:]
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            let sourceID = row.string("source_id")
+            let totalSeconds = Int(row.integer("total_seconds"))
+            guard !sourceID.isEmpty, totalSeconds > 0 else { continue }
+            result[sourceID] = SourceDurationTotal(
+                sourceID: sourceID,
+                totalSeconds: totalSeconds,
+                latestDayKey: row.string("latest_day_key"),
+                latestUpdatedAt: Date(timeIntervalSince1970: row.double("latest_updated_at"))
+            )
+        }
+        return result
+    }
 }

@@ -24,12 +24,24 @@ final class SourceMirrorStore: @unchecked Sendable {
     static let minimumItems = 8
     static let signatureLength = 20
 
-    private let defaults: UserDefaults
-    private let lock = NSLock()
-    private let key = "sourceMirror.groupByAlias"
+    private static let key = "sourceMirror.groupByAlias"
+    private let box: UserDefaultsLockedBox<[String: String]>
 
     init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+        self.box = UserDefaultsLockedBox(
+            defaults: defaults,
+            read: { defaults in
+                defaults.dictionary(forKey: Self.key) as? [String: String] ?? [:]
+            },
+            write: { defaults, previous, next in
+                guard next != previous else { return }
+                if next.isEmpty {
+                    defaults.removeObjectIfPresent(forKey: Self.key)
+                } else {
+                    defaults.set(next, forKey: Self.key)
+                }
+            }
+        )
     }
 
     /// 一个源这一轮结果的签名；条数不够就是 nil（不参与比较）。
@@ -48,38 +60,37 @@ final class SourceMirrorStore: @unchecked Sendable {
     /// 只有自己一个参与比较（同组其他源超时或没搜到）不算分歧，记录不动。
     func record(signatures: [String: String]) {
         guard !signatures.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var groups = load()
-        let before = groups
+        box.mutate { groups in
+            let before = groups
 
-        var membersByGroup: [String: [String]] = [:]
-        for (alias, groupID) in groups { membersByGroup[groupID, default: []].append(alias) }
-        for (_, members) in membersByGroup {
-            var bySignature: [String: [String]] = [:]
-            for alias in members {
-                if let signature = signatures[alias] { bySignature[signature, default: []].append(alias) }
-            }
-            guard bySignature.count > 1 else { continue }
-            for (_, part) in bySignature {
-                if part.count == 1 {
-                    groups[part[0]] = nil
-                } else {
-                    let id = Self.groupID(for: part)
-                    for alias in part { groups[alias] = id }
+            var membersByGroup: [String: [String]] = [:]
+            for (alias, groupID) in groups { membersByGroup[groupID, default: []].append(alias) }
+            for (_, members) in membersByGroup {
+                var bySignature: [String: [String]] = [:]
+                for alias in members {
+                    if let signature = signatures[alias] { bySignature[signature, default: []].append(alias) }
+                }
+                guard bySignature.count > 1 else { continue }
+                for (_, part) in bySignature {
+                    if part.count == 1 {
+                        groups[part[0]] = nil
+                    } else {
+                        let id = Self.groupID(for: part)
+                        for alias in part { groups[alias] = id }
+                    }
                 }
             }
-        }
 
-        var aliasesBySignature: [String: [String]] = [:]
-        for (alias, signature) in signatures { aliasesBySignature[signature, default: []].append(alias) }
-        for (_, aliases) in aliasesBySignature where aliases.count >= 2 {
-            let mergedIDs = Set(aliases.compactMap { groups[$0] })
-            let members = Set(aliases).union(groups.filter { mergedIDs.contains($0.value) }.map(\.key))
-            let id = Self.groupID(for: Array(members))
-            for alias in members { groups[alias] = id }
+            var aliasesBySignature: [String: [String]] = [:]
+            for (alias, signature) in signatures { aliasesBySignature[signature, default: []].append(alias) }
+            for (_, aliases) in aliasesBySignature where aliases.count >= 2 {
+                let mergedIDs = Set(aliases.compactMap { groups[$0] })
+                let members = Set(aliases).union(groups.filter { mergedIDs.contains($0.value) }.map(\.key))
+                let id = Self.groupID(for: Array(members))
+                for alias in members { groups[alias] = id }
+            }
+            return groups != before
         }
-        if groups != before { save(groups) }
     }
 
     private static func groupID(for aliases: [String]) -> String {
@@ -89,9 +100,7 @@ final class SourceMirrorStore: @unchecked Sendable {
     /// 在给定的书源里，至少两个同组的才算一组；组内与组间都按名字排好。
     func groups(among aliases: some Sequence<String>) -> [[String]] {
         let present = Set(aliases)
-        lock.lock()
-        let stored = load()
-        lock.unlock()
+        let stored = box.read()
         var byGroup: [String: [String]] = [:]
         for (alias, groupID) in stored where present.contains(alias) {
             byGroup[groupID, default: []].append(alias)
@@ -104,27 +113,16 @@ final class SourceMirrorStore: @unchecked Sendable {
 
     /// 删除书源时清掉记录。
     func reset(aliases: some Sequence<String>) {
-        lock.lock()
-        defer { lock.unlock() }
-        var groups = load()
-        let before = groups.count
-        for alias in aliases { groups[alias] = nil }
-        if groups.count != before { save(groups) }
+        let targets = Array(aliases)
+        guard !targets.isEmpty else { return }
+        box.mutate { groups in
+            let before = groups.count
+            for alias in targets { groups[alias] = nil }
+            return groups.count != before
+        }
     }
 
     private static func normalized(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private func load() -> [String: String] {
-        defaults.dictionary(forKey: key) as? [String: String] ?? [:]
-    }
-
-    private func save(_ groups: [String: String]) {
-        if groups.isEmpty {
-            defaults.removeObject(forKey: key)
-        } else {
-            defaults.set(groups, forKey: key)
-        }
     }
 }

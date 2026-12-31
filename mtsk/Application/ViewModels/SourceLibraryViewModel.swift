@@ -18,6 +18,8 @@ struct SourceCheckBatchSummary: Equatable, Sendable {
     let skippedCount: Int
     let cancelledCount: Int
 
+    private static let customGroupsDefaultsKey = "site_manager_custom_group_names"
+
     init(
         totalCount: Int,
         passedCount: Int,
@@ -181,6 +183,12 @@ final class SourceLibraryViewModel: ObservableObject {
     @Published private(set) var searchFailingAliases: Set<String> = []
     /// 搜索结果完全一样的书源分组（同一个站换了域名），见 `SourceMirrorStore`。
     @Published private(set) var mirrorAliasGroups: [[String]] = []
+    /// 书源真实质量分快照（异步计算发布，避免在 SwiftUI `body` 中同步加锁读盘）。
+    @Published private(set) var sourceQualityScores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [:]
+    /// 任一智能派生快照（失败标红 / 镜像组 / 质量分）变化时递增，供视图投影缓存 O(1) 判定命中。
+    @Published private(set) var intelligenceRevision = 0
+    /// 用户在「管理分组」里主动新建的空分组名（持久化于本机，删除分组或全量重置时一并清除）。
+    @Published private(set) var customEmptyGroups: [String] = []
     /// When on, sources with a determinate failure verdict are disabled
     /// after a batch. Timeouts, logins, cancels and skips never qualify.
     /// Off by default: one flaky network must not nuke good sources.
@@ -206,6 +214,7 @@ final class SourceLibraryViewModel: ObservableObject {
     private var activeRuleTraceRecorder: SourceRuleDebugTraceRecorder?
 
     private var previewTask: Task<PreparedImportPreview, Error>?
+    private var taxonomyRefreshTask: Task<Void, Never>?
 
     private struct PendingImportPayload: Sendable {
         let rawData: Data
@@ -217,6 +226,8 @@ final class SourceLibraryViewModel: ObservableObject {
         let payloads: [PendingImportPayload]
         let preview: SourceImportPreview
     }
+
+    private static let customGroupsDefaultsKey = "site_manager_custom_group_names"
 
     init(
         importSourcesUseCase: ImportSourcesUseCase,
@@ -241,6 +252,7 @@ final class SourceLibraryViewModel: ObservableObject {
         self.healthStore = healthStore
         self.mirrorStore = mirrorStore
         self.autoDisableOnFail = UserDefaults.standard.bool(forKey: Self.autoDisableDefaultsKey)
+        self.customEmptyGroups = UserDefaults.standard.stringArray(forKey: Self.customGroupsDefaultsKey) ?? []
         checkCoordinator.$results
             .receive(on: DispatchQueue.main)
             .sink { [weak self] results in
@@ -301,14 +313,6 @@ final class SourceLibraryViewModel: ObservableObject {
             if sources != loadedSources {
                 sources = loadedSources
             }
-            let failing = healthStore.flaggedAliases().intersection(loadedSources.map(\.alias))
-            if searchFailingAliases != failing {
-                searchFailingAliases = failing
-            }
-            let mirrors = mirrorStore.groups(among: loadedSources.map(\.alias))
-            if mirrorAliasGroups != mirrors {
-                mirrorAliasGroups = mirrors
-            }
             if !isLoaded {
                 isLoaded = true
             }
@@ -316,7 +320,11 @@ final class SourceLibraryViewModel: ObservableObject {
                 errorMessage = nil
                 notice = nil
             }
+            await refreshIntelligenceSnapshot(for: loadedSources)
             await checkCoordinator.refreshResumable()
+            if !loadedSources.isEmpty {
+                refreshTaxonomyInBackground()
+            }
         } catch {
             if !sources.isEmpty {
                 sources = []
@@ -328,7 +336,20 @@ final class SourceLibraryViewModel: ObservableObject {
     }
 
     var sourceGroups: [String] {
-        SourceGroupTags.sortedForDisplay(Array(Set(sources.flatMap { Self.sourceGroupNames($0.group) })))
+        var names = Set(sources.flatMap { Self.sourceGroupNames($0.group) })
+        names.formUnion(customEmptyGroups)
+        return SourceGroupTags.sortedForDisplay(Array(names))
+    }
+
+    /// 各分组下的书源数量（含成员数为 0 的用户自建分组）。
+    var sourceGroupCounts: [String: Int] {
+        var counts: [String: Int] = Dictionary(uniqueKeysWithValues: customEmptyGroups.map { ($0, 0) })
+        for source in sources {
+            for tag in Set(Self.sourceGroupNames(source.group)) {
+                counts[tag, default: 0] += 1
+            }
+        }
+        return counts
     }
 
     /// 是否还有未带任何分组标签的书源；筛「未分组」清空后据此收回筛选。
@@ -495,13 +516,20 @@ final class SourceLibraryViewModel: ObservableObject {
         let removedAliases = Set(targets.map(\.alias))
         let removedIDs = Set(targets.map(\.id))
         sources.removeAll { removedIDs.contains($0.id) || removedAliases.contains($0.alias) }
-        for alias in removedAliases { sourceCheckResults[alias] = nil }
+        for alias in removedAliases {
+            sourceCheckResults[alias] = nil
+            sourceQualityScores[alias] = nil
+        }
         healthStore.reset(aliases: removedAliases)
+        SourceExecutionSignalsStore.shared.reset(aliases: removedAliases)
+        SourceManualOrderConfirmationStore.shared.remove(aliases: removedAliases)
+        SourceTaxonomyStore.shared.reset(aliases: removedAliases)
         searchFailingAliases.subtract(removedAliases)
         mirrorStore.reset(aliases: removedAliases)
         mirrorAliasGroups = mirrorAliasGroups
             .map { $0.filter { !removedAliases.contains($0) } }
             .filter { $0.count >= 2 }
+        intelligenceRevision &+= 1
         do {
             try await sourceRepository.deleteSources(targets.map(\.alias))
             presentSuccess(targets.count == 1
@@ -562,7 +590,9 @@ final class SourceLibraryViewModel: ObservableObject {
                 // 用户手动重新启用 = 想再给它一次机会，旧的失败记录不该继续挂着。
                 // 成功时这里不重新读库，所以标记也要当场摘掉。
                 healthStore.reset(aliases: Array(aliases))
+                SourceExecutionSignalsStore.shared.reset(aliases: Array(aliases))
                 searchFailingAliases.subtract(aliases)
+                await refreshIntelligenceSnapshot(for: sources)
             }
             logger.log("set sources enabled ok: enabled=\(enabled) count=\(targets.count)", category: "source")
         }
@@ -604,6 +634,7 @@ final class SourceLibraryViewModel: ObservableObject {
                 if self.pendingManualOrders == orderByAlias {
                     self.pendingManualOrders = nil
                 }
+                SourceManualOrderConfirmationStore.shared.markConfirmed(aliases: flattenedAliases)
                 self.logger.log("manual order saved count=\(orders.count)", category: "source")
             } catch {
                 guard let self else { return }
@@ -625,28 +656,269 @@ final class SourceLibraryViewModel: ObservableObject {
     func setSourceGroups(_ targets: [SourceSummary], groups: [String]) async -> (updatedCount: Int, totalCount: Int) {
         guard !targets.isEmpty else { return (0, 0) }
         let joined = SourceGroupTags.serialize(groups)
+        let updates = Dictionary(targets.map { ($0.alias, joined) }, uniquingKeysWith: { first, _ in first })
         do {
-            let fullSources = try await loadSourcesForAction(targets)
-            var updatedCount = 0
-            for source in fullSources {
-                if try await sourceRepository.commitSourceCheck(source: source, group: joined, disable: false) {
-                    updatedCount += 1
-                }
-            }
-            await loadSources()
-            if updatedCount == fullSources.count {
-                presentSuccess("已更新 \(updatedCount) 个书源的分组")
-            } else if updatedCount == 0 {
+            let result = try await commitGroupUpdates(updates, targets: targets)
+            if result.updated == result.total {
+                presentSuccess("已更新 \(result.updated) 个书源的分组")
+            } else if result.updated == 0 {
                 presentFailure("书源刚被其他操作修改，分组未保存，请重试")
             } else {
-                presentFailure("分组已更新 \(updatedCount) 个书源，其余 \(fullSources.count - updatedCount) 个刚被修改，未保存")
+                presentFailure("分组已更新 \(result.updated) 个书源，其余 \(result.total - result.updated) 个刚被修改，未保存")
             }
-            return (updatedCount, fullSources.count)
+            return (result.updated, result.total)
         } catch {
             logger.log("set source groups failed: \(error.localizedDescription)", category: "source")
             presentFailure("分组保存失败：\(error.localizedDescription)")
             await loadSources()
             return (0, targets.count)
+        }
+    }
+
+    /// 新建自定义分组（仅记录分组名，不改任何书源）；返回校验错误或 nil 表示成功。
+    @discardableResult
+    func createCustomGroup(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let error = SourceGroupTags.validationError(trimmed) { return error }
+        if !sourceGroups.contains(trimmed) {
+            customEmptyGroups.append(trimmed)
+            persistCustomEmptyGroups()
+        }
+        return nil
+    }
+
+    /// 重命名分组：同步更新所有包含该标签的书源及本机空分组表。
+    @discardableResult
+    func renameSourceGroup(from oldName: String, to newName: String) async -> String? {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let error = SourceGroupTags.validationError(trimmed) { return error }
+        guard oldName != trimmed else { return nil }
+        var updates: [String: String] = [:]
+        var targets: [SourceSummary] = []
+        for source in sources {
+            if let replaced = SourceGroupTags.replacing(tag: oldName, with: trimmed, in: source.group) {
+                updates[source.alias] = replaced
+                targets.append(source)
+            }
+        }
+        if let idx = customEmptyGroups.firstIndex(of: oldName) {
+            customEmptyGroups[idx] = trimmed
+            persistCustomEmptyGroups()
+        }
+        if !targets.isEmpty {
+            do {
+                _ = try await commitGroupUpdates(updates, targets: targets)
+            } catch {
+                logger.log("rename source group failed: \(error.localizedDescription)", category: "source")
+                presentFailure("重命名分组失败：\(error.localizedDescription)")
+                await loadSources()
+                return error.localizedDescription
+            }
+        }
+        presentSuccess("已将分组重命名为「\(trimmed)」")
+        return nil
+    }
+
+    /// 删除分组：仅摘除成员书源上的该分组标签与本机空分组记录，绝不删除任何书源。
+    @discardableResult
+    func deleteSourceGroup(_ name: String) async -> Int {
+        customEmptyGroups.removeAll { $0 == name }
+        persistCustomEmptyGroups()
+        var updates: [String: String] = [:]
+        var targets: [SourceSummary] = []
+        for source in sources {
+            if let removed = SourceGroupTags.removing(tag: name, from: source.group) {
+                updates[source.alias] = removed
+                targets.append(source)
+            }
+        }
+        guard !targets.isEmpty else {
+            presentSuccess("已删除分组「\(name)」")
+            return 0
+        }
+        do {
+            let result = try await commitGroupUpdates(updates, targets: targets)
+            presentSuccess("已删除分组「\(name)」（保留全部书源）")
+            return result.updated
+        } catch {
+            logger.log("delete source group failed: \(error.localizedDescription)", category: "source")
+            presentFailure("删除分组失败：\(error.localizedDescription)")
+            await loadSources()
+            return 0
+        }
+    }
+
+    /// 脏分组整理预览项（仅在用户确认后写入数据库）。
+    struct DirtyGroupCleanupItem: Equatable {
+        let source: SourceSummary
+        let originalGroup: String
+        let cleanedGroup: String
+    }
+
+    func dirtyGroupCleanupPlan() -> [DirtyGroupCleanupItem] {
+        var plan: [DirtyGroupCleanupItem] = []
+        for source in sources {
+            let raw = source.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !raw.isEmpty else { continue }
+            let cleaned = SourceGroupTags.serialize(SourceGroupTags.cleanedTags(from: raw))
+            if cleaned != raw {
+                plan.append(DirtyGroupCleanupItem(source: source, originalGroup: raw, cleanedGroup: cleaned))
+            }
+        }
+        return plan
+    }
+
+    @discardableResult
+    func applyDirtyGroupCleanup(_ plan: [DirtyGroupCleanupItem]) async -> Int {
+        guard !plan.isEmpty else { return 0 }
+        let updates = Dictionary(plan.map { ($0.source.alias, $0.cleanedGroup) }, uniquingKeysWith: { first, _ in first })
+        do {
+            let result = try await commitGroupUpdates(updates, targets: plan.map(\.source))
+            presentSuccess("已清理 \(result.updated) 个书源的分组符号")
+            return result.updated
+        } catch {
+            logger.log("dirty group cleanup failed: \(error.localizedDescription)", category: "source")
+            presentFailure("清理分组符号失败：\(error.localizedDescription)")
+            await loadSources()
+            return 0
+        }
+    }
+
+    private func commitGroupUpdates(
+        _ groupByAlias: [String: String],
+        targets: [SourceSummary]
+    ) async throws -> (updated: Int, total: Int) {
+        let fullSources = try await loadSourcesForAction(targets)
+        var updatedCount = 0
+        for source in fullSources {
+            guard let group = groupByAlias[source.alias] else { continue }
+            if try await sourceRepository.commitSourceCheck(source: source, group: group, disable: false) {
+                updatedCount += 1
+            }
+        }
+        await loadSources()
+        return (updatedCount, fullSources.count)
+    }
+
+    private func persistCustomEmptyGroups() {
+        let deduped = SourceGroupTags.sortedForDisplay(Array(Set(customEmptyGroups)))
+        customEmptyGroups = deduped
+        if deduped.isEmpty {
+            UserDefaults.standard.removeObjectIfPresent(forKey: Self.customGroupsDefaultsKey)
+        } else {
+            UserDefaults.standard.set(deduped, forKey: Self.customGroupsDefaultsKey)
+        }
+    }
+
+    /// 异步计算书源管理页所需的失败标红、镜像组与质量分快照，避免在 SwiftUI `body` 同步读锁。
+    private func refreshIntelligenceSnapshot(for targetSources: [SourceSummary]) async {
+        let entries = targetSources.map {
+            SourceIntelligenceLiveScores.EntryInput(
+                alias: $0.alias,
+                rawWeight: $0.weight,
+                staticMetadataScore: SourceIntelligenceScorer.staticPriorScore(
+                    hasCoverRule: $0.metadata.hasCoverRule,
+                    hasIntroRule: $0.metadata.hasIntroRule,
+                    hasCategoryRule: $0.metadata.hasCategoryRule,
+                    supportsDiscover: $0.metadata.supportsDiscover,
+                    supportsParagraphReviews: $0.metadata.supportsParagraphReviews,
+                    hasDiscoverData: $0.metadata.hasDiscoverData
+                )
+            )
+        }
+        let aliases = targetSources.map(\.alias)
+        let aliasSet = Set(aliases)
+        let healthStore = self.healthStore
+        let mirrorStore = self.mirrorStore
+
+        let snapshot = await Task.detached(priority: .userInitiated) { () -> (
+            failing: Set<String>,
+            mirrors: [[String]],
+            scores: [String: SourceIntelligenceScorer.EffectiveSourceScore]
+        ) in
+            let failing = healthStore.flaggedAliases().intersection(aliasSet)
+            let mirrors = mirrorStore.groups(among: aliases)
+            let scores = SourceIntelligenceLiveScores.scores(
+                for: entries,
+                affinityEnabled: false,
+                healthStore: healthStore,
+                mirrorStore: mirrorStore
+            )
+            return (failing, mirrors, scores)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        var changed = false
+        if searchFailingAliases != snapshot.failing {
+            searchFailingAliases = snapshot.failing
+            changed = true
+        }
+        if mirrorAliasGroups != snapshot.mirrors {
+            mirrorAliasGroups = snapshot.mirrors
+            changed = true
+        }
+        if sourceQualityScores != snapshot.scores {
+            sourceQualityScores = snapshot.scores
+            changed = true
+        }
+        if changed {
+            intelligenceRevision &+= 1
+        }
+    }
+
+    /// 后台低优先级增量扫描书源发现入口分类标签与旧库 `supportsContent` 能力标记
+    /// （单任务防重入、每批 ≤ 25 源、整批单次落盘并回刷副标题）。
+    func refreshTaxonomyInBackground(maxSources: Int = 25) {
+        guard taxonomyRefreshTask == nil else { return }
+        let eligible = sources.filter(\.isDiscoverEligible)
+        let missingContentAliases = sources
+            .filter { $0.metadata.supportsDiscover && $0.metadata.supportsContent == nil }
+            .map(\.alias)
+        guard !eligible.isEmpty || !missingContentAliases.isEmpty else { return }
+        let limit = max(1, min(maxSources, 25))
+        let repository = sourceRepository
+        let resolver = discoverEntryResolver
+
+        taxonomyRefreshTask = Task { [weak self] in
+            let metadataUpdated = await Task.detached(priority: .utility) { () -> Bool in
+                var metadataUpdated = false
+                if !missingContentAliases.isEmpty, !Task.isCancelled {
+                    let count = (try? await repository.backfillMissingSupportsContent(aliases: missingContentAliases)) ?? 0
+                    metadataUpdated = count > 0
+                }
+                let existing = SourceTaxonomyStore.shared.allProfiles()
+                let targets = eligible.filter { existing[$0.alias]?.staticChannels.isEmpty ?? true }.prefix(limit)
+                guard !targets.isEmpty else { return metadataUpdated }
+                var batch: [SourceTaxonomyStore.StaticTitleBatchEntry] = []
+                batch.reserveCapacity(targets.count)
+                for summary in targets {
+                    if Task.isCancelled { return metadataUpdated }
+                    guard let full = try? await repository.fetchSource(alias: summary.alias) else { continue }
+                    let fingerprint = FetchChapterListUseCase.ruleFingerprint(full)
+                    let resolved = await resolver.entries(for: full)
+                    let titles = resolved.map(\.entry.label)
+                    if !titles.isEmpty {
+                        batch.append(
+                            SourceTaxonomyStore.StaticTitleBatchEntry(
+                                alias: summary.alias,
+                                fingerprint: fingerprint,
+                                titles: titles,
+                                sourceType: summary.sourceType
+                            )
+                        )
+                    }
+                }
+                if !Task.isCancelled, !batch.isEmpty {
+                    SourceTaxonomyStore.shared.recordStaticTitlesBatch(batch)
+                }
+                return metadataUpdated
+            }.value
+
+            guard let self else { return }
+            self.taxonomyRefreshTask = nil
+            if metadataUpdated {
+                await self.loadSources()
+            }
         }
     }
 

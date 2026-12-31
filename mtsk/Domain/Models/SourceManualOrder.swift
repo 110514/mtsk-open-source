@@ -66,3 +66,61 @@ enum SourceManualOrderPolicy {
         return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
     }
 }
+
+/// 本机已确认手动排序标记（区分“用户手排/备份恢复的有效顺序”与“外部导入自带 customOrder”）。
+/// 纯 Foundation + UserDefaults，不修改 `sources` 表结构；缺键默认空集。
+final class SourceManualOrderConfirmationStore: @unchecked Sendable {
+    static let shared = SourceManualOrderConfirmationStore()
+    static let storageKey = "sourceManualOrder.confirmedAliases.v1"
+
+    private let box: UserDefaultsLockedBox<Set<String>>
+
+    init(defaults: UserDefaults = .standard) {
+        self.box = UserDefaultsLockedBox(
+            defaults: defaults,
+            read: { defaults in
+                Set(defaults.stringArray(forKey: Self.storageKey) ?? [])
+            },
+            write: { defaults, previous, next in
+                guard next != previous else { return }
+                if next.isEmpty {
+                    defaults.removeObjectIfPresent(forKey: Self.storageKey)
+                } else {
+                    defaults.set(next.sorted(), forKey: Self.storageKey)
+                }
+            }
+        )
+    }
+
+    func confirmedAliases() -> Set<String> {
+        box.read()
+    }
+
+    func markConfirmed(aliases: some Sequence<String>) {
+        let valid = aliases.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { return }
+        box.mutate { current in
+            let before = current.count
+            current.formUnion(valid)
+            return current.count != before
+        }
+    }
+
+    func remove(aliases: some Sequence<String>) {
+        let targets = Array(aliases)
+        guard !targets.isEmpty else { return }
+        box.mutate { current in
+            let before = current.count
+            current.subtract(targets)
+            return current.count != before
+        }
+    }
+
+    func clear() {
+        box.mutate { current in
+            guard !current.isEmpty else { return false }
+            current.removeAll()
+            return true
+        }
+    }
+}

@@ -1706,6 +1706,14 @@ final class DiscoverViewModel: ObservableObject {
         exploreInfo = info
         allEntries = resolvedEntries.map(\.entry)
         resolvedMenuSourceAlias = source.alias
+        if !allEntries.isEmpty {
+            SourceTaxonomyStore.shared.recordStaticTitles(
+                alias: source.alias,
+                fingerprint: FetchChapterListUseCase.ruleFingerprint(source),
+                titles: allEntries.map(\.label),
+                sourceType: source.normalized.sourceType
+            )
+        }
         refreshVisibleEntries(preferredGroup: preferredGroup, preferredLabel: preferredLabel)
         if let failure { errorMessage = failure }
         return true

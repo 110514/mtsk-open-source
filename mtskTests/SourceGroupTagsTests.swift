@@ -48,4 +48,28 @@ final class SourceGroupTagsTests: XCTestCase {
             ["🌙 小说", "📚 漫画", "音频", "视频", "AA", "BB"]
         )
     }
+
+    func testCleanedTagsStripsDecorativeEmojiAndDeduplicates() {
+        XCTAssertEqual(
+            SourceGroupTags.cleanedTags(from: "🌙 小说,  小说 , · 精品书源 ·, ★, ⭐️小说, ❤️精品书源, ♡⃝笔趣阁, 漫"),
+            ["小说", "精品书源", "笔趣阁", "漫"]
+        )
+    }
+
+    func testReplacingAndRemovingGroupTagsPreserveOrderAndDeduplicate() {
+        XCTAssertEqual(
+            SourceGroupTags.replacing(tag: "旧组", with: "新组", in: "常用,旧组,备用"),
+            "常用,新组,备用"
+        )
+        // 重命名为已存在的同名标签时自动去重，不产生重复标签。
+        XCTAssertEqual(
+            SourceGroupTags.replacing(tag: "旧组", with: "常用", in: "常用,旧组,备用"),
+            "常用,备用"
+        )
+        XCTAssertNil(SourceGroupTags.replacing(tag: "不存在", with: "新组", in: "常用,备用"))
+
+        XCTAssertEqual(SourceGroupTags.removing(tag: "旧组", from: "常用,旧组,备用"), "常用,备用")
+        XCTAssertEqual(SourceGroupTags.removing(tag: "仅此一组", from: "仅此一组"), "")
+        XCTAssertNil(SourceGroupTags.removing(tag: "不存在", from: "常用,备用"))
+    }
 }

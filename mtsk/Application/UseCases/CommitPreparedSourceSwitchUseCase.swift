@@ -50,6 +50,14 @@ struct CommitPreparedSourceSwitchUseCase: CommitPreparedSourceSwitchUseCaseProto
             } catch {
                 throw SourceSwitchCommitError.storageFailure("保存临时阅读进度失败: \(error.localizedDescription)")
             }
+            if let fromAlias = request.previousProgress?.locator?.sourceID, !fromAlias.isEmpty {
+                let bookKey = "\(request.prepared.targetDetail.displayTitle)|\(request.prepared.targetDetail.author ?? "")"
+                SourceExecutionSignalsStore.shared.recordSourceSwitch(
+                    bookKey: bookKey,
+                    fromAlias: fromAlias,
+                    toAlias: request.prepared.targetSourceID
+                )
+            }
 
             return SourceSwitchCommitResult(
                 targetBookID: request.prepared.targetBookID,
@@ -139,6 +147,14 @@ struct CommitPreparedSourceSwitchUseCase: CommitPreparedSourceSwitchUseCaseProto
             requireTargetNotBookshelf: requireTargetNotBookshelf
         )
         try await migrationRepository.commitMigration(payload)
+        if let fromAlias = previousProgress.locator?.sourceID, !fromAlias.isEmpty {
+            let bookKey = "\(request.prepared.targetDetail.displayTitle)|\(request.prepared.targetDetail.author ?? "")"
+            SourceExecutionSignalsStore.shared.recordSourceSwitch(
+                bookKey: bookKey,
+                fromAlias: fromAlias,
+                toAlias: request.prepared.targetSourceID
+            )
+        }
 
         return SourceSwitchCommitResult(
             targetBookID: request.prepared.targetBookID,
