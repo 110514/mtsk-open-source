@@ -103,13 +103,13 @@ struct TTSConfigCommitObservationTests {
             )
             let store = TTSProfileStore(
                 defaults: temp.defaults,
-                session: session,
                 premiumGateProvider: { gate },
                 secureStore: credentials,
                 consentStore: consentStore,
                 officialServiceConfiguredProvider: { false }
             )
             storeBox.store = store
+            store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
             let previousPrefetch = TTSProfileStore.shared.enablePrefetch
             TTSProfileStore.shared.enablePrefetch = false
 

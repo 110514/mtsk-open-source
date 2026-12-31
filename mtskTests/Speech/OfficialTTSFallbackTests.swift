@@ -62,12 +62,12 @@ struct OfficialTTSFallbackTests {
         )
         let store = TTSProfileStore(
             defaults: defaults,
-            session: session,
             premiumGateProvider: { nil },
             secureStore: credentials,
             consentStore: consentStore,
             officialServiceConfiguredProvider: { false }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
 
         #expect(store.activeProfile.kind == .system)
         session.switchProfile(savedOfficial, availableProfiles: seededProfiles)
@@ -127,11 +127,11 @@ struct OfficialTTSFallbackTests {
         )
         let store = TTSProfileStore(
             defaults: defaults,
-            session: session,
             premiumGateProvider: { nil },
             secureStore: credentials,
             officialServiceConfiguredProvider: { false }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
 
         #expect(store.activeProfile.kind == .system)
         #expect(session.activeProfile.kind == .system)
@@ -168,11 +168,11 @@ struct OfficialTTSFallbackTests {
         )
         let store = TTSProfileStore(
             defaults: defaults,
-            session: session,
             premiumGateProvider: { nil },
             secureStore: credentials,
             officialServiceConfiguredProvider: { true }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
 
         #expect(store.activeProfile.isOfficial)
         #expect(session.activeProfile.isOfficial)
@@ -422,11 +422,11 @@ struct OfficialTTSFallbackTests {
         )
         let store = TTSProfileStore(
             defaults: defaults,
-            session: session,
             premiumGateProvider: { nil },
             secureStore: credentials,
             officialServiceConfiguredProvider: { false }
         )
+        store.bindSessionSync { [weak session] snapshot in session?.applyProfileSnapshot(snapshot) }
 
         #expect(!profilesProviderInvoked)
         #expect(store.activeProfile.kind == .system)
