@@ -746,9 +746,9 @@ final class TTSProfileStore: ObservableObject {
         profiles.insert(official, at: min(1, profiles.count))
     }
 
-    /// 选择活动配置。`forceReconfigure == true` 时把「写回活动配置 + 强制刷新会话」合并为一次发布，
-    /// 避免先由 `activeProfileID.didSet` 非强制同步一次、调用方再显式强制切换一次（PR-23 实测重复切换）。
-    func selectProfile(_ profile: TTSProviderProfile, forceReconfigure: Bool = false) {
+    /// 选择活动配置。`publishSessionSync == false` 时只写回活动配置持久化、不发布会话同步，
+    /// 由持有目标会话的调用方自行执行一次切换（避免经 `activeProfileID.didSet` 先同步一次造成重复切换）。
+    func selectProfile(_ profile: TTSProviderProfile, publishSessionSync: Bool = true) {
         if profile.isOfficial, !officialServiceConfiguredProvider() {
             return
         }
@@ -757,11 +757,10 @@ final class TTSProfileStore: ObservableObject {
             return
         }
         quickStartRuntimeProfile = nil
-        if forceReconfigure {
-            withoutSessionSync { activeProfileID = profile.id }
-            applySessionSyncSnapshot(sessionSyncSnapshot(forceReconfigure: true))
-        } else {
+        if publishSessionSync {
             activeProfileID = profile.id
+        } else {
+            withoutSessionSync { activeProfileID = profile.id }
         }
     }
 

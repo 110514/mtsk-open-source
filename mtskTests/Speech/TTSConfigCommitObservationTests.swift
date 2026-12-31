@@ -277,9 +277,11 @@ struct TTSConfigCommitObservationTests {
         harness.clearRecordings()
         let system = try #require(harness.store.profiles.first { $0.kind == .system })
         // 生产 switchToSystemVoiceAndContinue() 硬编码 TTSProfileStore.shared，测试用注入实例按同顺序重放：
-        // ① 角色改单音色系统语音（通知 1 次）→ ② selectProfile(forceReconfigure: true) 一次发布 → ③ resume()。
+        // ① 角色改单音色系统语音（通知 1 次）→ ② selectProfile 静默写回全局配置（不发布同步）
+        // → ③ 目标会话自己显式强制 switchProfile 一次 → ④ resume()。
         try harness.roleStore.selectSingleVoice(system, for: TTSRefactorFixtures.BookA.bookID)
-        harness.store.selectProfile(system, forceReconfigure: true)
+        harness.store.selectProfile(system, publishSessionSync: false)
+        harness.session.switchProfile(system, forceReconfigure: true)
         if harness.session.phase != .playing { harness.session.resume() }
         // 同步返回时：角色通知 1 次；2 次重置（角色刷新 1 + 单次强制切换 1）；尚无真实起播。
         #expect(harness.roleNotices.all == [TTSRefactorFixtures.BookA.bookID])
@@ -468,13 +470,23 @@ struct TTSConfigCommitObservationTests {
     }
 
     @MainActor
-    @Test func forcedProfileSelectionStillRefreshesSameActiveProfileOnce() async throws {
+    @Test func silentProfileWriteBackLeavesSwitchToTargetSessionOnce() async throws {
         let harness = try Harness()
         defer { harness.cleanup() }
         await harness.startPlayingAudioA()
         harness.session.pause(); harness.clearRecordings()
-        harness.store.selectProfile(harness.audioA, forceReconfigure: true)
+        let system = try #require(harness.store.profiles.first { $0.kind == .system })
+
+        // 静默写回全局活动配置：不触发观察器发布、不切换当前会话。
+        harness.store.selectProfile(system, publishSessionSync: false)
+        #expect(harness.store.activeProfileID == system.id)
+        #expect(harness.providerLog.count == 0)
+        #expect(harness.resetCount == 0)
         #expect(harness.session.activeProfile.id == harness.audioA.id)
+
+        // 目标会话自己执行唯一一次强制切换（保留强制刷新语义）。
+        harness.session.switchProfile(system, forceReconfigure: true)
+        #expect(harness.session.activeProfile.id == system.id)
         #expect(harness.providerLog.count == 1)
         #expect(harness.resetCount == 1)
         #expect(harness.playCount == 0)
