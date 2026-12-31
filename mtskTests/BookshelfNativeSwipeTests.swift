@@ -99,7 +99,9 @@ final class BookshelfNativeSwipeTests: XCTestCase {
             }
         }
         let config = try XCTUnwrap(controller.tableView(table, trailingSwipeActionsConfigurationForRowAt: index))
-        XCTAssertEqual(config.actions.last?.title, String(localized: "取消置顶"))
+        XCTAssertNil(config.actions.last?.title)
+        XCTAssertNotNil(config.actions.last?.image)
+        XCTAssertEqual(config.actions.last?.accessibilityLabel, String(localized: "取消置顶"))
     }
 
     @available(iOS 26.0, *)
@@ -144,7 +146,8 @@ final class BookshelfNativeSwipeTests: XCTestCase {
         let config = try XCTUnwrap(controller.tableView(table, trailingSwipeActionsConfigurationForRowAt: index))
         XCTAssertFalse(config.performsFirstActionWithFullSwipe)
         XCTAssertEqual(config.actions.map(\.style), [.destructive, .normal, .normal])
-        XCTAssertEqual(config.actions.compactMap(\.title), [String(localized: "删除"), String(localized: "详情"), String(localized: "置顶")])
+        XCTAssertTrue(config.actions.allSatisfy { $0.title == nil && $0.image != nil })
+        XCTAssertEqual(config.actions.compactMap(\.accessibilityLabel), [String(localized: "删除"), String(localized: "详情"), String(localized: "置顶")])
         BookshelfSwipeGate.isDrawerDragging = true
         defer { BookshelfSwipeGate.isDrawerDragging = false }
         XCTAssertNil(controller.tableView(table, trailingSwipeActionsConfigurationForRowAt: index))
