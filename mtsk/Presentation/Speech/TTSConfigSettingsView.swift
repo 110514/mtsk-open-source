@@ -909,9 +909,7 @@ struct TTSConfigSettingsView: View {
         if store.enablePrefetch != draftEnablePrefetch {
             store.enablePrefetch = draftEnablePrefetch
         }
-        if session.playbackRate != draftPlaybackRate {
-            session.playbackRate = draftPlaybackRate
-        }
+        session.setPlaybackRate(draftPlaybackRate)
         let previousFlag = SpeechDirectorFeatureFlag.current()
         let previousAdaptive = previousFlag.isEnabled && previousFlag.useAdaptiveDirector
         let policyChanged = (previousFlag.enableContinuousSynthesis != draftEnableContinuousSynthesis)

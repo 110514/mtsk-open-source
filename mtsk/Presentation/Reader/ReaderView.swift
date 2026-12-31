@@ -2841,10 +2841,7 @@ private struct ReaderScreen: View {
                 }
             },
             onSpeedChange: { rate in
-                let newRate = Float(rate)
-                if readAloudSession.playbackRate != newRate {
-                    readAloudSession.playbackRate = newRate
-                }
+                readAloudSession.setPlaybackRate(Float(rate))
             },
             onOpenListeningSetup: { chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() } },
             onOpenTTSConfig: { isShowingTTSConfigSheet = true },

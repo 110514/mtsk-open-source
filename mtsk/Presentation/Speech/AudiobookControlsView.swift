@@ -323,7 +323,7 @@ struct ListeningToolbar: View {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
                     Toggle(isOn: .radio(isOn: ListeningSpeed.matches(Double(session.playbackRate), rate)) {
-                        session.playbackRate = Float(rate)
+                        session.setPlaybackRate(Float(rate))
                     }) {
                         Text(Self.speedTitle(rate))
                     }
