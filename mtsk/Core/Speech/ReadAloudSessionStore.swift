@@ -2805,6 +2805,16 @@ final class ReadAloudSessionStore: ObservableObject {
         haltPlayback(clearingContent: true)
     }
 
+    /// 释放朗读播放器时按当前播放方校验：只有朗读仍是当前持有者（或无人占用）才关闭共享音频会话；
+    /// 已被有声书/视频/内嵌媒体接管时只重置自己的播放器，不撤销新持有者的音频会话与展示。
+    private func teardownPlaybackControllerRespectingOwnership() {
+        if playbackOwnership.current == playbackClaim || playbackOwnership.current == nil {
+            playbackController.stop()
+        } else {
+            playbackController.resetPlayback()
+        }
+    }
+
     /// 播放 halt：停播放器、取消异步工作、回到 idle。
     /// stop() 与 abandonResume() 共用；halt 本身不产生任何保存（快照由调用方先行入队）。
     /// 仅删除已删书籍时清空内容（clearingContent），stop 保留 segments 历史契约。
@@ -2822,7 +2832,7 @@ final class ReadAloudSessionStore: ObservableObject {
         initialResumeChapterLength = nil
         // 位置失效：Cue 即将清空，残留 segments 不得再生成快照（P1 倒退）。
         resumePositionValid = false
-        playbackController.stop()
+        teardownPlaybackControllerRespectingOwnership()
         invalidateInFlightWork()
         hasPendingTranscriptRoles = false
         readySegmentFiles.removeAll()
@@ -3124,7 +3134,7 @@ final class ReadAloudSessionStore: ObservableObject {
         logDiagnostic("bookEnded", detail: "chapter=\(currentChapterIndex) seg=\(currentSegmentIndex)/\(segments.count)")
         let resumeEntry = makeResumeEntry()
         // 整本书播完：释放 AVAudioSession 避免 8 分钟后被系统强杀，同时保留 `.ended` 展示态与末尾进度。
-        playbackController.stop()
+        teardownPlaybackControllerRespectingOwnership()
         if playbackOwnership.current == playbackClaim || playbackOwnership.current == nil {
             playbackController.clearNowPlaying()
         }

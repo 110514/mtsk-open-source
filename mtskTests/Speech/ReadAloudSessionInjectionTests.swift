@@ -296,4 +296,127 @@ struct ReadAloudSessionInjectionTests {
         if let first = received.first, case .pause = first { isPause = true }
         #expect(isPause)
     }
+
+    // MARK: - 媒体接管 / 锁屏命令 / 系统展示归属（PR-30 / T10）
+
+    @MainActor
+    @Test func oldOwnerStopDoesNotResetNewOwnerAudioSessionOrOverwriteDisplay() async throws {
+        let controller = RecordingPlaybackController()
+        let ownership = PlaybackOwnership(notificationCenter: NotificationCenter())
+        let profile = makeAudioProfile()
+        let harness = try Harness(
+            profile: profile,
+            provider: makeProvider(),
+            scheduler: ManualTimerScheduler(),
+            controller: controller,
+            ownership: ownership
+        )
+        defer { harness.cleanup() }
+        let defaults = UserDefaults.standard
+        let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
+        let previousRateObject = defaults.object(forKey: rateKey)
+        defaults.set(Float(1.0), forKey: rateKey)
+        defer {
+            if let previousRateObject {
+                defaults.set(previousRateObject, forKey: rateKey)
+            } else {
+                defaults.removeObject(forKey: rateKey)
+            }
+        }
+
+        startSession(harness, chapterIndex: 2, profile: profile)
+        await waitUntil("朗读进入播放") { harness.session.phase == .playing }
+        #expect(ownership.current?.kind == .readAloud)
+
+        let newOwner = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
+        ownership.claim(newOwner)
+        await waitUntil("朗读让路暂停") { harness.session.phase == .paused }
+        #expect(ownership.current == newOwner)
+
+        // 接管后旧回调/旧倍速变化不得覆盖新播放方的锁屏展示。
+        controller.resetRecording()
+        controller.onPlaybackStateChanged?(false)
+        harness.session.setPlaybackRate(1.5)
+        #expect(!controller.events.contains { event in
+            if case .updateNowPlaying = event { return true }
+            return false
+        })
+
+        // 旧持有者停止：只重置自己的播放器，不关闭共享音频会话、不清空新持有者展示。
+        controller.resetRecording()
+        harness.session.stop()
+        #expect(harness.session.phase == .idle)
+        #expect(ownership.current == newOwner)
+        #expect(controller.events.contains(.resetPlayback))
+        #expect(!controller.events.contains(.stop))
+        #expect(!controller.events.contains(.clearNowPlaying))
+    }
+
+    @MainActor
+    @Test func currentOwnerStopStillStopsControllerAndClearsDisplay() async throws {
+        let controller = RecordingPlaybackController()
+        let ownership = PlaybackOwnership(notificationCenter: NotificationCenter())
+        let profile = makeAudioProfile()
+        let harness = try Harness(
+            profile: profile,
+            provider: makeProvider(),
+            scheduler: ManualTimerScheduler(),
+            controller: controller,
+            ownership: ownership
+        )
+        defer { harness.cleanup() }
+
+        startSession(harness, chapterIndex: 2, profile: profile)
+        await waitUntil("朗读进入播放") { harness.session.phase == .playing }
+        #expect(ownership.current?.kind == .readAloud)
+        controller.resetRecording()
+
+        harness.session.stop()
+        #expect(harness.session.phase == .idle)
+        #expect(ownership.current == nil)
+        #expect(controller.events.contains(.stop))
+        #expect(controller.events.contains(.clearNowPlaying))
+    }
+
+    @MainActor
+    @Test func remoteCommandsRouteToCurrentOwnerAndFallBackToReadAloudWhenUnclaimed() {
+        let ownership = PlaybackOwnership(notificationCenter: NotificationCenter())
+        let readAloud = PlaybackOwnership.Claim(kind: .readAloud, id: UUID())
+        let audioBook = PlaybackOwnership.Claim(kind: .audioBook, id: UUID())
+        var readAloudCommands: [AudioPlaybackRemoteCommand] = []
+        var audioBookCommands: [AudioPlaybackRemoteCommand] = []
+        ownership.registerRemoteCommands(for: readAloud) { readAloudCommands.append($0) }
+        ownership.registerRemoteCommands(for: audioBook) { audioBookCommands.append($0) }
+
+        // 无人占用：保留朗读接收播放命令的能力。
+        #expect(ownership.dispatchRemoteCommand(.play))
+        #expect(readAloudCommands.count == 1)
+        #expect(audioBookCommands.isEmpty)
+
+        // 有声书接管：命令只给当前持有者，朗读不接受、不收到。
+        ownership.claim(audioBook)
+        #expect(!ownership.acceptsRemoteCommands(for: .readAloud))
+        #expect(ownership.acceptsRemoteCommands(for: .audioBook))
+        #expect(ownership.dispatchRemoteCommand(.togglePlayPause))
+        #expect(readAloudCommands.count == 1)
+        #expect(audioBookCommands.count == 1)
+
+        // 旧持有者释放/移除不撤销新持有者。
+        #expect(ownership.release(readAloud) == false)
+        #expect(ownership.current == audioBook)
+        ownership.removeRemoteCommands(for: readAloud)
+        #expect(ownership.current == audioBook)
+        #expect(ownership.dispatchRemoteCommand(.pause))
+        #expect(audioBookCommands.count == 2)
+        #expect(readAloudCommands.count == 1)
+
+        // 新持有者释放后回到无人占用；朗读重新注册后可再次接收命令。
+        #expect(ownership.release(audioBook) == true)
+        #expect(ownership.current == nil)
+        #expect(ownership.dispatchRemoteCommand(.pause) == false)
+        ownership.registerRemoteCommands(for: readAloud) { readAloudCommands.append($0) }
+        readAloudCommands.removeAll()
+        #expect(ownership.dispatchRemoteCommand(.pause))
+        #expect(readAloudCommands.count == 1)
+    }
 }
