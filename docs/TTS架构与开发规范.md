@@ -1,6 +1,6 @@
 # TTS 架构与开发规范
 
-> 状态基线：2026-12-31。当前 `main` 为 `bd08224`（已合入 PR-01~PR-23 / #263）；PR-24~PR-31（#264~#271）仍是**叠放候选分支**，尚未进入 `main`，待评审、原生 CI 全绿并按顺序合入后再转正。本文只登记已存在组件/候选实现与已实际运行的证据，不把计划项、候选分支文件存在或未验证场景写成已实现/已通过。
+> 状态基线：2026-12-31 22:55 北京时间 / 14:55 UTC。`main` 现为 `cd58246`（Merge PR #266）：已合入 PR-01~PR-26（含 #263、#264 `d83b4c8`、#265 `902caca`、#266 `cd58246`，由 `entyr233` 于 14:49–14:50 UTC 依序合入）。PR-27~PR-31（#267~#271）仍是**开放/待合入候选分支**，各自最新 head 的 `PR quality` 与 `iOS unit tests` 已原生 CI 绿（见 §5.1），无未处理评审；待维护者依序合入后再把候选标注转正。本文只登记已存在组件/候选实现与已实际运行的证据，不把计划项、候选分支文件存在或未验证场景写成已实现/已通过。
 
 ## 1. 分层与单向依赖
 
@@ -31,18 +31,17 @@
 
 状态口径：
 
-- **已合入 `main`（截至 `bd08224` / #263）**：配置存储基础（凭据先写失败不切换、未知条目/损坏原文保留、旧键迁移）、会话单一状态机与私有协作者（`OfficialQuotaBilling` / `SleepTimerPolicy` / `BackgroundGapSustainPolicy` / 恢复写入链 / 单一预取判断函数）、Provider 环境显式注入与 HTTP 传输统一、`ListeningSpeed` 7 档、预取/恢复/生命周期/配置观测基线测试。
-- **叠放候选（PR-24~PR-30 = #264~#270，未合入 `main`，待验证）**：倍速唯一设置入口 `setPlaybackRate`（#264）、设置提交边界 `SessionSyncSnapshot`/`applySettingsCommit`（#265）、`selectProfile(publishSessionSync:)` 静默写回（#266）、配置层去掉会话持有改 `bindSessionSync`（#267）、真实播放器命令序列测试（#268，纯测试）、队列速率/起播辅助去重（#269）、旧持有者退出音频会话校验与接管/锁屏命令回归（#270）。
-- **文档 PR-31（#271）**：随前置候选按顺序合入后，再把本文的候选标注转为已合入；在此之前本文不把候选能力写成 `main` 现状。
+- **已合入 `main`（截至 `cd58246` / #266）**：配置存储基础（凭据先写失败不切换、未知条目/损坏原文保留、旧键迁移）、会话单一状态机与私有协作者（`OfficialQuotaBilling` / `SleepTimerPolicy` / `BackgroundGapSustainPolicy` / 恢复写入链 / 单一预取判断函数）、Provider 环境显式注入与 HTTP 传输统一、`ListeningSpeed` 7 档、预取/恢复/生命周期/配置观测基线测试；以及本次依序合入的 PR-24 倍速唯一设置入口 `setPlaybackRate`（#264）、PR-25 设置提交边界 `SessionSyncSnapshot`/`applySettingsCommit`（#265）、PR-26 `selectProfile(publishSessionSync:)` 静默写回与目标会话单次强制切换（#266）。
+- **开放候选（PR-27~PR-31 = #267~#271，未合入 `main`，最新 head 已原生 CI 绿、待合入）**：配置层去掉会话持有改 `bindSessionSync`（#267）、真实播放器命令序列测试（#268，纯测试）、队列速率/起播辅助去重（#269）、旧持有者退出音频会话校验与接管/锁屏命令回归（#270）、文档归档（#271，本 PR）。各候选最新 head/run/结果见 §5.1；竞争性验证以 CI 为准，未合入前不写成 `main` 现状。
 
 | 组件 | 位置 | 已落地职责与约束 |
 | --- | --- | --- |
-| 配置存储 | [TTSProfileStore](../mtsk/Core/Speech/TTSProfileStore.swift) | 持久化配置/活动配置/未知条目与损坏备份；凭据先写成功再发布。叠放候选（#265/#267）新增：`SettingsDraft` 提交返回 `SessionSyncSnapshot`（最终有效配置 + 可用配置列表 + 强制刷新标记 + 可选迁移倍速），`bindSessionSync` 为唯一提交发布出口、不持有会话、无 `(session ?? .shared)` 回退（主干现状仍为 PR-23 之前的直接持有/回退） |
-| 会话状态机 | [ReadAloudSessionStore](../mtsk/Core/Speech/ReadAloudSessionStore.swift) | 章节/分段/播放/预取/恢复写入/配额/睡眠定时/后台保活；私有协作者 `OfficialQuotaBilling`、`SleepTimerPolicy`、`BackgroundGapSustainPolicy`、`ResumeWriteChain` 等只在同文件收敛。叠放候选新增：`setPlaybackRate` 倍速唯一入口（同值短路，#264）、`applyProfileSnapshot`/`applySettingsCommit` 协调倍速与最终快照（#265/#267）、旧持有者退出按所有权校验音频会话（#270） |
+| 配置存储 | [TTSProfileStore](../mtsk/Core/Speech/TTSProfileStore.swift) | 持久化配置/活动配置/未知条目与损坏备份；凭据先写成功再发布。已合入（#265）：`SettingsDraft` 提交返回 `SessionSyncSnapshot`（最终有效配置 + 可用配置列表 + 强制刷新标记），`applySessionSyncSnapshot` 为发布出口；开放候选（#267）：`bindSessionSync` 装配绑定、不持有会话、无 `(session ?? .shared)` 回退、可选迁移倍速随快照交付（最新 head CI 绿待合入） |
+| 会话状态机 | [ReadAloudSessionStore](../mtsk/Core/Speech/ReadAloudSessionStore.swift) | 章节/分段/播放/预取/恢复写入/配额/睡眠定时/后台保活；私有协作者 `OfficialQuotaBilling`、`SleepTimerPolicy`、`BackgroundGapSustainPolicy`、`ResumeWriteChain` 等只在同文件收敛。已合入：`setPlaybackRate` 倍速唯一入口（同值短路，#264）、`applyProfileSnapshot`/`applySettingsCommit` 协调倍速与最终快照（#265）。开放候选（#270）：旧持有者退出按所有权校验音频会话 |
 | 倍速档位 | [ListeningSpeed](../mtsk/Core/Speech/ListeningSpeed.swift) | 7 档统一档位（0.5–2.0）；设置页、阅读页、本地朗读、控制条、CarPlay 共用 |
 | 会话协调/合成 | [ReadAloudCoordinator](../mtsk/Core/Speech/ReadAloudCoordinator.swift)、[TTSProviderFactory](../mtsk/Core/Speech/TTSProviderFactory.swift) | 产线构造经工厂显式注入 `AppEnvironment`；HTTP 请求统一走 [TTSHTTPTransport](../mtsk/Core/Speech/Providers/TTSHTTPTransport.swift) 并共用响应校验 |
-| 播放器 | [AudioPlaybackController](../mtsk/Core/Speech/AudioPlaybackController.swift) | 系统语音 / 单段文件 / 连续队列；队列恢复确认与意外暂停恢复策略保持独立纯策略类型。叠放候选（#269）新增 `configureQueueRate` / `startQueuePlayback` 收敛重复速率/起播片段；真实命令序列基线见候选测试 #268 |
-| 播放所有权 | [PlaybackOwnership](../mtsk/Core/Speech/PlaybackOwnership.swift) | 唯一占用与远程命令裁决点；当前持有者优先，无人占用时保留朗读接收播放命令；旧持有者释放不撤销新持有者。叠放候选（#270）修正朗读停止/结束路径：仅在仍为持有者/无人占用时关闭共享音频会话 |
+| 播放器 | [AudioPlaybackController](../mtsk/Core/Speech/AudioPlaybackController.swift) | 系统语音 / 单段文件 / 连续队列；队列恢复确认与意外暂停恢复策略保持独立纯策略类型。开放候选（#269）：`configureQueueRate` / `startQueuePlayback` 收敛重复速率/起播片段；真实命令序列基线见候选测试 #268（两者最新 head 已原生 CI 绿，待合入） |
+| 播放所有权 | [PlaybackOwnership](../mtsk/Core/Speech/PlaybackOwnership.swift) | 唯一占用与远程命令裁决点；当前持有者优先，无人占用时保留朗读接收播放命令；旧持有者释放不撤销新持有者。开放候选（#270）：朗读停止/结束路径仅在仍为持有者/无人占用时关闭共享音频会话（最新 head CI 绿待合入） |
 | 锁屏展示 | [AudioPlaybackController](../mtsk/Core/Speech/AudioPlaybackController.swift) 的 `updateNowPlaying`、`NowPlayingRatePolicy` | `NowPlayingRatePolicy.rate` 在播放意图或实际出声任一为真时保持当前速率；会话 `updateNowPlaying` / `clearNowPlaying` 均带当前播放方校验，旧回调不覆盖新展示 |
 | 预取与队列 | `ReadAloudSessionStore` 内 `readyAudioRejection(...)` 单一判断函数 | 代际 + 段标识 + 预期缓存键三重核对收口；下一章正文/音频预取迟到结果不播出 |
 | 恢复与续播 | `ReadAloudSessionStore` 内恢复快照/串行写入链 | 停止不覆盖更新的阅读位置；全量重置不新增保存；debounce 等待保存与同步两段完成 |
@@ -72,18 +71,33 @@
 
 ## 5. 验收记录（M01 / A01 / S01 / E02）
 
-> 口径：只记录截至 2026-12-31 已实际运行或已归档的证据；**单测文件存在不等于测试通过**；叠放候选在各自原生 CI 结果回填前一律标注“候选待验证”，不写成已通过。准确 SHA / CI run / 日志链接在候选原生执行完成后回填；未重跑/未覆盖的场景明确标注，不把 CI 单测等同于真机验收。
+> 口径：只记录截至 2026-12-31 已实际运行或已归档的证据；**单测文件存在不等于测试通过**；候选未合入前保持“候选”标注，但已由原生 CI 执行通过的逐项列明确切 head、run 与结果（§5.1）；未重跑/未覆盖的场景明确标注，不把 CI 单测等同于真机验收或真机复测。
 
 | 验收项 | 已归档证据 | 结论 / 未覆盖说明 |
 | --- | --- | --- |
-| M01 朗读、听书与视频 | 已合入基线：`ReadAloudPositionChoiceTests`、`OfficialTTSFallbackTests`、`ReadAloudSessionBaselineTests`、`ReadAloudSessionRecoveryTests`、`ReadAloudSessionPrefetchQueueTests`、`ReadAloudSessionLifecycleTests`、`ReadAloudSessionResumeWriteTests`（主干单测）。真机续播证据：[PR #255 comment 8245729321](https://github.com/cloudmantou/mtsk-open-source/pull/255#issuecomment-8245729321)；真机睡眠定时/锁屏证据：[PR #257 comment 8251413082](https://github.com/cloudmantou/mtsk-open-source/pull/257#issuecomment-8251413082)。叠放候选待验证：PR-28 `AudioPlaybackControllerCommandSequenceTests`（#268）、PR-30 `ReadAloudSessionInjectionTests` 新增接管/锁屏命令用例（#270），原生 CI 执行结果回填前不作已通过结论 | 真机证据均为 **SelfSigned** 构建范围：#255 未实测删书/全量重置、长时后台杀进程；#257 未实测官方额度、固定 15/30/60 分钟及后台间隙保活；音视频接管真机复测未在本轮重跑。候选测试 #268/#270 当前仍叠放未合入，最终结果以各自 head 的原生 CI 为准 |
-| A01 应用、导航、生命周期 | 既有 `AutoResumeLastReadingPolicyTests`、`AppLaunchDiscoverSmokeTests` 等基线；叠放候选 #267 在 `DependencyContainer.configureReadAloudSession` 末尾绑定配置提交回调（待全链合入后生效，候选验证以 #267 head 原生 CI 为准） | 未新增 UI 测试；冷启动/挂起恢复的 TTS 专项端到端仅由既有 CI 单测与历史手工证据支撑，本轮未重跑真机启动场景 |
-| S01 设置与备份 | 已合入基线：`LegacySpeechBackupRestoreTests`、`TTSProfileStoreUnknownKindTests`、`TTSConfigCommitObservationTests`（#263 观测基线）、`ReadAloudSessionRecoveryTests`（配置降级写回）。叠放候选待验证：PR-27 `TTSProfileStoreBindingTests`（#267）、PR-24~26 倍速/提交边界相关用例（#264~#266）原生 CI 结果回填前不作已通过结论 | 缺键/旧键/未知条目/损坏备份/迁移倍速已有基线单测；候选分支的绑定与提交边界用例以各自 head 原生 CI 为准；恢复备份后真机冷启动未在本轮重跑 |
+| M01 朗读、听书与视频 | 已合入基线：`ReadAloudPositionChoiceTests`、`OfficialTTSFallbackTests`、`ReadAloudSessionBaselineTests`、`ReadAloudSessionRecoveryTests`、`ReadAloudSessionPrefetchQueueTests`、`ReadAloudSessionLifecycleTests`、`ReadAloudSessionResumeWriteTests`（主干单测）。真机续播证据：[PR #255 comment 8245729321](https://github.com/cloudmantou/mtsk-open-source/pull/255#issuecomment-8245729321)；真机睡眠定时/锁屏证据：[PR #257 comment 8251413082](https://github.com/cloudmantou/mtsk-open-source/pull/257#issuecomment-8251413082)。开放候选已原生 CI 验证（未合入）：PR-28 `AudioPlaybackControllerCommandSequenceTests`（#268）、PR-30 `ReadAloudSessionInjectionTests` 新增接管/锁屏命令用例（#270），确切 head/run 见 §5.1 | 真机证据均为 **SelfSigned** 构建范围：#255 未实测删书/全量重置、长时后台杀进程；#257 未实测官方额度、固定 15/30/60 分钟及后台间隙保活；音视频接管真机复测未在本轮重跑。候选测试仅原生 CI 单测验证，仍未合入 main |
+| A01 应用、导航、生命周期 | 既有 `AutoResumeLastReadingPolicyTests`、`AppLaunchDiscoverSmokeTests` 等基线；开放候选 #267 在 `DependencyContainer.configureReadAloudSession` 末尾绑定配置提交回调（head `3db9908` 原生 CI 绿，待合入后生效） | 未新增 UI 测试；冷启动/挂起恢复的 TTS 专项端到端仅由既有 CI 单测与历史手工证据支撑，本轮未重跑真机启动场景 |
+| S01 设置与备份 | 已合入基线：`LegacySpeechBackupRestoreTests`、`TTSProfileStoreUnknownKindTests`、`TTSConfigCommitObservationTests`（#263 观测基线）、`ReadAloudSessionRecoveryTests`（配置降级写回）；已合入 #264~#266 的倍速/提交边界相关用例（CI 绿，见 §5.1）。开放候选（#267 head `3db9908` 原生 CI 绿）：`TTSProfileStoreBindingTests`（绑定/迁移/恢复 4 用例） | 缺键/旧键/未知条目/损坏备份/迁移倍速已有基线单测；#267 绑定与迁移用例原生 CI 绿但未合入 main；恢复备份后真机冷启动未在本轮重跑 |
 | E02 权益和系统扩展 | 已合入基线：`OfficialTTSFallbackTests`、`PremiumGate` / `SpeechAccessPolicy` 既有测试、`TTSConfigCommitObservationTests` 显式注入 Pro gate 的用例（#263） | 权益判定未被本次重构触碰；StoreKit 未决/允许/拒绝/降级/恢复与小组件扩展内容一致性沿用既有基线，本轮未重跑真机 StoreKit 流程 |
+
+### 5.1 各 PR 最新 head / CI run / 结果（2026-12-31 22:55 北京时间实查）
+
+| PR | 状态 | 最新 head | PR quality run | iOS unit tests run | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| PR-24 / #264 倍速统一入口 | 已合入 main（merge `d83b4c8`，`entyr233` 14:49:07 UTC） | `48d67cf` | `52964634402` success | `52964634476` success | 无评审/评论；CI 全绿 |
+| PR-25 / #265 设置提交边界 | 已合入 main（merge `902caca`，`entyr233` 14:49:28 UTC） | `01fee13` | `52966524851` success | `52966524864` success | P2/P1 已处理并回复；CI 全绿 |
+| PR-26 / #266 静默写回与单次切换 | 已合入 main（merge `cd58246`，`entyr233` 14:50:32 UTC，现 main HEAD） | `fe0e8a0` | `52966549371` success | `52966549338` success | P2 已处理并回复；CI 全绿 |
+| PR-27 / #267 去配置层会话持有 | 开放候选（待合入） | `3db9908` | `52983515932` success | `52983515935` success | P2 已处理并回复；CI 全绿 |
+| PR-28 / #268 播放器命令序列测试 | 开放候选（待合入） | `df99f7c` | `52975041651` success | `52975041664` success | P2 已处理并回复；CI 全绿；仅测试、生产 0 改动 |
+| PR-29 / #269 队列速率/起播去重 | 开放候选（待合入） | `000e4f7` | `52975057748` success | `52975057771` success | 无评审；CI 全绿 |
+| PR-30 / #270 旧持有者退出校验与接管回归 | 开放候选（待合入） | `da56d05` | `52981087824` success | `52981087677` success | 无评审；CI 全绿（此前一次失败为无关既有 `ComicReaderNavigationTests` 5s 等待超时，重跑通过） |
+| PR-31 / #271 文档归档 | 开放候选（本 PR） | 见最新 PR head（证据回填提交前 `e56aed1`） | `52981099736` success（`e56aed1`） | `52981099690` success（`e56aed1`） | P2 已处理并回复；最新 head 的 CI 结果见 PR checks |
+
+> 说明：以上 run 均为对应 head 的原生 GitHub Actions 结果；候选 #267~#271 尚未合入 main，仍按候选记录，合入后由维护者/后续窗口把状态改为已合入并回填 merge commit。
 
 ## 6. 遗留项与待决
 
-- 候选转正与证据回填：PR-24~PR-31 尚未合入 `main`；在全链按顺序合入前需回填 #264~#271 各自最新 head 的原生 CI run 链接、确切 SHA 与结论，并把“叠放候选”标注改为已合入；在此之前本表候选项一律按待验证对待。
+- 候选转正：#264~#266 已合入 main（merge `d83b4c8`、`902caca`、`cd58246`）；#267~#271 最新 head 已原生 CI 绿、无未处理评审（§5.1），但仍开放待维护者依序合入。合入后需更新各自 merge commit 与 main 状态，并把本文剩余“开放候选”标注改为已合入；在合入前不把候选能力写成 main 现状。
 - 播放器仍有 `AudioPlaybackController.handleQueueItemPlaybackStalled` 内联 `playImmediately`（该路径原本不重设 `defaultRate`，PR-29 保守未改），如需统一可在确认行为后单独评估。
 - 实时活动组件已被 #249 删除；本文不登记相关组件，若产品恢复该功能需单独立项并重新验收 T10 的实时活动场景。
 - M01/A01/S01/E02 中标注“本轮未重跑”的真机场景（音视频接管、冷启动恢复、备份恢复后重启、StoreKit 全流程）应由后续真机回归批次补录证据。
