@@ -567,6 +567,31 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         }
     }
 
+    func bookmarkPageRange(forChapterID chapterID: String, chapterIndex: Int, pageIndex: Int) -> ReaderPageRange? {
+        guard currentChapterIndex == chapterIndex,
+              chapterID.isEmpty || currentChapterID.isEmpty || currentChapterID == chapterID else {
+            return nil
+        }
+        let ranges = bookmarkPageRanges
+        guard ranges.indices.contains(pageIndex), ranges[pageIndex].length > 0 else { return nil }
+        return ranges[pageIndex]
+    }
+
+    func bookmarkPageSnapshot(
+        forChapterID chapterID: String,
+        sourceID: String,
+        chapterIndex: Int,
+        pageIndex: Int
+    ) -> (range: ReaderPageRange, text: String)? {
+        guard sourceID.isEmpty || currentSourceID.isEmpty || currentSourceID == sourceID,
+              let range = bookmarkPageRange(forChapterID: chapterID, chapterIndex: chapterIndex, pageIndex: pageIndex),
+              !currentText.isEmpty,
+              range.location < currentText.utf16.count else {
+            return nil
+        }
+        return (range, currentText)
+    }
+
     public var currentVisibleSourceUTF16Range: NSRange? {
         if let offset = scrollContainer?.viewportSample?.textOffset { return NSRange(location: offset, length: 0) }
         return pageContainer?.currentVisiblePageVC?.pageModel?.sourceUTF16Range
@@ -693,7 +718,10 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     private var scrollContainer: MTSKReadScrollContainer?
     // 每次重新排版换一份缓存。已在后台运行的任务只能写入它捕获的旧实例。
     private var frameCache = MTSKReaderTextFrameCache() {
-        didSet { scrollContainer?.frameCache = frameCache }
+        didSet {
+            pageContainer?.frameCache = frameCache
+            scrollContainer?.frameCache = frameCache
+        }
     }
     var autoReadNavigation: ReaderAutoReadNavigation?
 
@@ -985,6 +1013,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         } else {
             // 分页模式 (0: 左右平移, 1: 仿真翻页, 2: 上下平移, 4: 纸页, 5: 微光)
             let page = MTSKReadPageContainer.create(turnPageType: turnPageType)
+            page.frameCache = frameCache
             page.chapterWindow = { [weak self] index in
                 self?.window(around: index) ?? .contiguous(around: index, count: 0)
             }

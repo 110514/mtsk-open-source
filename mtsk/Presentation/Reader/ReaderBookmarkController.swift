@@ -143,8 +143,35 @@ enum ReaderBookmarkController {
         // 显示的章节不是当前章节：视图模型的数据可能还是上一章的，按「这一页没有书签」处理，
         // 避免把上一章的已收藏状态显示到别的章节上。
         guard key == currentKey else { return nil }
+        return visibleEntry(
+            in: bookmarks,
+            canonicalChapterURL: chapterURL,
+            pageIndex: pageIndex,
+            pageRange: pageRange
+        )
+    }
+
+    static func visibleEntry(
+        in bookmarks: [BookmarkEntry],
+        canonicalChapterURL: String,
+        alternateChapterURL: String? = nil,
+        pageIndex: Int,
+        pageRange: ReaderPageRange?
+    ) -> BookmarkEntry? {
+        var keys = Set<String>()
+        let canonicalKey = normalizedChapterURLMatchText(canonicalChapterURL)
+        if !canonicalKey.isEmpty {
+            keys.insert(canonicalKey)
+        }
+        if let alternateChapterURL {
+            let alternateKey = normalizedChapterURLMatchText(alternateChapterURL)
+            if !alternateKey.isEmpty {
+                keys.insert(alternateKey)
+            }
+        }
+        guard !keys.isEmpty else { return nil }
         return bookmarks.first {
-            normalizedChapterURLMatchText($0.chapterURL) == key
+            keys.contains(normalizedChapterURLMatchText($0.chapterURL))
                 && containsPage($0, pageIndex: pageIndex, pageRange: pageRange)
         }
     }

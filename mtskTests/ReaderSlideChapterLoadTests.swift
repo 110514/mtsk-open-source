@@ -900,6 +900,125 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         XCTAssertNil(container.currentVisiblePageVC?.textViewR.attributedString)
     }
 
+    func testLightWipePinsSingleContentPageWithoutJitter() {
+        let width: CGFloat = 390
+        let height: CGFloat = 844
+        let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        scrollView.contentSize = CGSize(width: width * 3, height: height)
+
+        let leftPage = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        let leftBody = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        leftPage.addSubview(leftBody)
+        let emptyRightSlot = UIView(frame: CGRect(x: width, y: 0, width: width, height: height))
+        scrollView.addSubview(leftPage)
+        scrollView.addSubview(emptyRightSlot)
+
+        let coordinator = MTSKLightWipeLayerCoordinator()
+        func assertBeamHiddenAndBodyVisible(on page: UIView, body: UIView, file: StaticString = #filePath, line: UInt = #line) {
+            if let beam = coordinator.beamLayer(on: page) {
+                XCTAssertEqual(beam.name, MTSKLightWipeLayerCoordinator.beamLayerName, file: file, line: line)
+                XCTAssertTrue(beam.isHidden && beam.opacity == 0, file: file, line: line)
+            }
+            XCTAssertFalse(body.isHidden, file: file, line: line)
+            XCTAssertFalse(body.layer.isHidden, file: file, line: line)
+            XCTAssertEqual(body.layer.opacity, 1, file: file, line: line)
+        }
+
+        // 先建立静止态记录
+        scrollView.contentOffset = .zero
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: leftPage,
+            reduceMotion: false
+        )
+        XCTAssertTrue(coordinator.restingPageView === leftPage)
+        XCTAssertEqual(coordinator.lastRestingOriginX, 0)
+
+        // 前翻首帧：仅左页有内容、右槽为空，左页须锚定在屏幕 x = 0 且无遮罩/光带，正文保持可见，不覆盖静止态
+        scrollView.contentOffset = CGPoint(x: 24, y: 0)
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: leftPage,
+            reduceMotion: false
+        )
+        let leftPosition1 = (leftPage.center.x - leftPage.bounds.width / 2 - scrollView.contentOffset.x) / width
+        XCTAssertEqual(leftPage.transform.tx, -leftPosition1 * width, accuracy: 0.001)
+        XCTAssertEqual(leftPosition1 * width + leftPage.transform.tx, 0, accuracy: 0.001)
+        XCTAssertNil(leftPage.layer.mask)
+        XCTAssertEqual(leftPage.layer.zPosition, 0)
+        XCTAssertEqual(leftPage.layer.opacity, 1)
+        assertBeamHiddenAndBodyVisible(on: leftPage, body: leftBody)
+        XCTAssertTrue(coordinator.restingPageView === leftPage)
+        XCTAssertEqual(coordinator.lastRestingOriginX, 0)
+
+        // 双页就绪后过渡到双页合成，迁出页屏幕坐标仍恒为 0，且双页光带层均已激活
+        let incomingBody = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        emptyRightSlot.addSubview(incomingBody)
+        scrollView.contentOffset = CGPoint(x: 60, y: 0)
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: leftPage,
+            reduceMotion: false
+        )
+        let leftPosition2 = (leftPage.center.x - leftPage.bounds.width / 2 - scrollView.contentOffset.x) / width
+        XCTAssertEqual(leftPosition2 * width + leftPage.transform.tx, 0, accuracy: 0.001)
+        XCTAssertNotNil(emptyRightSlot.layer.mask)
+        XCTAssertNotNil(coordinator.beamLayer(on: leftPage))
+        XCTAssertFalse(coordinator.beamLayer(on: leftPage)?.isHidden ?? true)
+        XCTAssertNotNil(coordinator.beamLayer(on: emptyRightSlot))
+        XCTAssertFalse(coordinator.beamLayer(on: emptyRightSlot)?.isHidden ?? true)
+
+        // 回到静止态后复位：光带隐藏，正文子视图仍保持可见
+        scrollView.contentOffset = CGPoint(x: width, y: 0)
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: emptyRightSlot,
+            reduceMotion: false
+        )
+        XCTAssertEqual(leftPage.transform, .identity)
+        XCTAssertEqual(emptyRightSlot.transform, .identity)
+        XCTAssertNil(emptyRightSlot.layer.mask)
+        assertBeamHiddenAndBodyVisible(on: leftPage, body: leftBody)
+        assertBeamHiddenAndBodyVisible(on: emptyRightSlot, body: incomingBody)
+        XCTAssertTrue(coordinator.restingPageView === emptyRightSlot)
+        XCTAssertEqual(coordinator.lastRestingOriginX, width)
+
+        // 后翻首帧：仅右页有内容、左槽为空，右页须锚定在屏幕 x = 0，光带隐藏而正文可见
+        let emptyLeftSlot = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        let rightPage = UIView(frame: CGRect(x: width, y: 0, width: width, height: height))
+        let rightBody = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        rightPage.addSubview(rightBody)
+        scrollView.subviews.forEach { $0.removeFromSuperview() }
+        scrollView.addSubview(emptyLeftSlot)
+        scrollView.addSubview(rightPage)
+        scrollView.contentOffset = CGPoint(x: width - 24, y: 0)
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: rightPage,
+            reduceMotion: false
+        )
+        let rightPosition = (rightPage.center.x - rightPage.bounds.width / 2 - scrollView.contentOffset.x) / width
+        XCTAssertEqual(rightPage.transform.tx, -rightPosition * width, accuracy: 0.001)
+        XCTAssertEqual(rightPosition * width + rightPage.transform.tx, 0, accuracy: 0.001)
+        XCTAssertNil(rightPage.layer.mask)
+        assertBeamHiddenAndBodyVisible(on: rightPage, body: rightBody)
+
+        // Reduce Motion 下单页偏移仍保持 transform == .identity
+        coordinator.apply(
+            in: scrollView,
+            backgroundLuminance: 0.85,
+            currentVisibleVCView: rightPage,
+            reduceMotion: true
+        )
+        XCTAssertEqual(rightPage.transform, .identity)
+        XCTAssertNil(rightPage.layer.mask)
+    }
+
     // MARK: - Helpers
 
     private func makeContainer() -> MTSKReadPageContainer {
