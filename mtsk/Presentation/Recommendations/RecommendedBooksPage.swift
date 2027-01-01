@@ -17,24 +17,14 @@ struct RecommendedBooksPage: View {
     var topContentInset: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
-    /// 用书籍 id 记住当前轮播项：结果重排后不会因为下标错位而跳动。
-    @State private var heroID: String?
-    // 自动轮播暂停状态机：任一条件成立即暂停，手动交互后延迟恢复。
-    /// GestureState 在手势结束或被系统取消时自动复位，按压暂停不会卡死。
-    @GestureState private var isHeroPressed = false
-    @State private var isHeroDragging = false
     @State private var isPageVisible = false
     @State private var isVoiceOverRunning = AppAccessibility.isVoiceOverRunning
-    @State private var heroInteractionGeneration = 0
-    @State private var heroAutoAdvanceDelay: TimeInterval = RecommendedBooksPage.heroAutoAdvanceInterval
-    /// 程序滚动（自动轮播 / 点指示点 / 重排定位）期间忽略偏移回调，避免与用户拖动互相打架。
-    @State private var programmaticHeroTargetID: String?
     /// 首批内容入场：只有第一批 feed 上屏时淡入上浮，后续流式插入/分页
     /// 放行无动画，避免整表抖动；Reduce Motion 时直接显示。
     @State private var firstContentEntered = false
     @State private var hasEnteredFirstContent = false
-    @State private var heroOffsetChangeGeneration = 0
     @State private var isTasteSheetPresented = false
     @State private var inspectedReasonBook: RecommendedBook?
     @State private var toastMessage: String?
@@ -42,39 +32,22 @@ struct RecommendedBooksPage: View {
 
     /// 轮播条目数：候选充足时展示 8 本，不足时有多少显示多少，不凑数不重复。
     static let heroItemCount = 8
-    private static let heroAutoAdvanceInterval: TimeInterval = 6.5
-    private static let heroResumeDelayAfterInteraction: TimeInterval = 10
     private var accent: Color { DiscoverAppearanceKind.active.accent }
+    private var heroCardHeight: CGFloat { dynamicTypeSize.isAccessibilitySize ? 316 : 230 }
     private var heroItems: [RecommendedBook] { Array(viewModel.feed.prefix(Self.heroItemCount)) }
-    private var currentHero: RecommendedBook? {
-        if let heroID, let matched = heroItems.first(where: { $0.id == heroID }) { return matched }
-        return heroItems.first
-    }
-    private var currentHeroIndex: Int {
-        guard let currentHero else { return 0 }
-        return heroItems.firstIndex(where: { $0.id == currentHero.id }) ?? 0
+    private var listItems: [RecommendedBook] {
+        Self.listItems(from: viewModel.visibleFeed, heroCount: heroItems.count)
     }
 
-    /// 暂停条件集：拖动中 ∨ 按压中 ∨ 页面不可见 ∨ Reduce Motion ∨ VoiceOver。
-    private var isHeroAutoAdvancePaused: Bool {
-        reduceMotion
-            || isVoiceOverRunning
-            || scenePhase != .active
-            || !isPageVisible
-            || isHeroPressed
-            || isHeroDragging
-            || heroItems.count < 2
+    /// 列表区承接 Hero 之后的条目，彻底避免前 8 本主推在下方重复铺陈。
+    static func listItems(from visibleFeed: [RecommendedBook], heroCount: Int) -> [RecommendedBook] {
+        let skip = min(max(0, heroCount), visibleFeed.count)
+        guard skip < visibleFeed.count else { return [] }
+        return Array(visibleFeed.dropFirst(skip))
     }
 
-    /// 任一暂停条件、当前页、候选集或交互代次变化都重启计时任务，天然实现重置计时。
-    private var heroAutoAdvanceTaskID: String {
-        [
-            heroID ?? "",
-            heroItems.map(\.id).joined(separator: ","),
-            isHeroAutoAdvancePaused ? "paused" : "running",
-            String(heroInteractionGeneration),
-            String(heroAutoAdvanceDelay)
-        ].joined(separator: "|")
+    private func showsMediaBadge(for entry: RecommendedBook) -> Bool {
+        viewModel.mediaFilter == .all && entry.mediaKind != .text
     }
 
     var body: some View {
@@ -405,70 +378,101 @@ struct RecommendedBooksPage: View {
                 emptyState.padding(.top, 40)
             }
         } else {
+            let currentHeroItems = heroItems
+            let remainingList = listItems
+            let lastListID = remainingList.last?.id
+            let prefetchTriggerID = remainingList.count >= 4 ? remainingList[remainingList.count - 3].id : lastListID
+            let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
             VStack(alignment: .leading, spacing: 0) {
-                heroSection
-                    .reservesHomeSwipe()
-                if !viewModel.activeKeywords.isEmpty {
-                    keywordRow.padding(.horizontal, 16).padding(.top, 10)
-                }
+                RecommendationHeroCarousel(
+                    items: currentHeroItems,
+                    accent: accent,
+                    cardHeight: heroCardHeight,
+                    isPageVisible: isPageVisible,
+                    isVoiceOverRunning: isVoiceOverRunning,
+                    isInBookshelf: { viewModel.isInBookshelf($0) },
+                    showsMediaBadge: showsMediaBadge(for:),
+                    onSelect: { selected in
+                        viewModel.recordClick(selected)
+                        onSelectBook(selected.item)
+                    },
+                    onAddToBookshelf: handleQuickAddToBookshelf,
+                    onDismiss: handleDismiss,
+                    onSearchAuthor: onSearchAuthor,
+                    onInspectReason: { inspectedReasonBook = $0 },
+                    onRecordExposure: { viewModel.recordExposure($0) }
+                )
+                .reservesHomeSwipe()
+
                 if let error = viewModel.lastError {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .lineLimit(2)
                         .padding(.horizontal, 16)
-                        .padding(.top, 8)
+                        .padding(.top, 4)
                 }
-                // 分页：首屏一页（20 本），滚到底哨兵放行下一页；hero 8 本
-                // 取自完整 feed、不受分页影响。行 Equatable + 稳定 id，
-                // 流式重排只重绘真正变化的行。
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(viewModel.visibleFeed) { entry in
-                        RecommendationRowView(
-                            entry: entry,
-                            accent: accent,
-                            isInBookshelf: viewModel.isInBookshelf(entry.item),
-                            onSelect: { selected in
-                                viewModel.recordClick(selected)
-                                onSelectBook(selected.item)
-                            },
-                            onAddToBookshelf: handleQuickAddToBookshelf,
-                            onDismiss: handleDismiss,
-                            onSearchAuthor: onSearchAuthor,
-                            onInspectReason: { inspectedReasonBook = $0 }
-                        )
-                        .equatable()
-                        .task(id: isPageVisible && scenePhase == .active ? entry.id : "") {
-                            guard isPageVisible, scenePhase == .active else { return }
-                            try? await Task.sleep(nanoseconds: 800_000_000)
-                            guard !Task.isCancelled, isPageVisible, scenePhase == .active else { return }
-                            viewModel.recordExposure(entry)
+
+                if !remainingList.isEmpty || viewModel.hasMoreFeed {
+                    if !remainingList.isEmpty {
+                        Text(String(localized: "更多推荐"))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, currentHeroItems.count > 1 ? 2 : 14)
+                            .padding(.bottom, 4)
+                    }
+
+                    // 分页哨兵必须位于 LazyVStack 内部：滚入视口才挂载触发，
+                    // 并经 .task 异步调度调用 loadMoreFeed，避免在视图更新期同步改状态被丢弃。
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(remainingList) { entry in
+                            RecommendationRowView(
+                                entry: entry,
+                                accent: accent,
+                                isInBookshelf: viewModel.isInBookshelf(entry.item),
+                                showsMediaBadge: showsMediaBadge(for: entry),
+                                showsDivider: entry.id != lastListID,
+                                isAccessibilitySize: isAccessibilitySize,
+                                onSelect: { selected in
+                                    viewModel.recordClick(selected)
+                                    onSelectBook(selected.item)
+                                },
+                                onAddToBookshelf: handleQuickAddToBookshelf,
+                                onDismiss: handleDismiss,
+                                onSearchAuthor: onSearchAuthor,
+                                onInspectReason: { inspectedReasonBook = $0 }
+                            )
+                            .equatable()
+                            .onAppear {
+                                // 提前 3 行异步放行下一页，避免滑到底部再撞上加载指示器停顿。
+                                if viewModel.hasMoreFeed, entry.id == prefetchTriggerID {
+                                    Task { @MainActor in
+                                        viewModel.loadMoreFeed()
+                                    }
+                                }
+                            }
+                            .task(id: isPageVisible && scenePhase == .active ? entry.id : "") {
+                                guard isPageVisible, scenePhase == .active else { return }
+                                try? await Task.sleep(nanoseconds: 800_000_000)
+                                guard !Task.isCancelled, isPageVisible, scenePhase == .active else { return }
+                                viewModel.recordExposure(entry)
+                            }
+                        }
+
+                        if viewModel.hasMoreFeed {
+                            loadMoreSentinel
                         }
                     }
-                    if viewModel.hasMoreFeed {
-                        loadMoreSentinel
-                    }
                 }
-                .padding(.top, 6)
             }
             .opacity(firstContentEntered ? 1 : 0)
             .offset(y: firstContentEntered || reduceMotion ? 0 : 8)
         }
     }
 
-    private var keywordRow: some View {
-        HStack(spacing: 6) {
-            ForEach(Array(viewModel.activeKeywords.prefix(3).enumerated()), id: \.offset) { _, keyword in
-                Text("「\(keyword)」")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    /// 分页哨兵：滚入视口自动放行下一页，按钮同时给 VoiceOver/手动触发；
-    /// id 随可见条数变化，大屏一页填不满时仍在视口内会继续放行至填满或到底。
+    /// 分页哨兵：挂载于 LazyVStack 尾部，滚入视口经 .task 异步让出当前渲染帧后放行下一页；
+    /// 按钮同时供手动点击与 VoiceOver 触发；id 随已放行条数变化，大屏填不满时自动续放行。
     private var loadMoreSentinel: some View {
         Button {
             viewModel.loadMoreFeed()
@@ -486,196 +490,247 @@ struct RecommendedBooksPage: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("recommendations.loadMore")
-        .id(viewModel.visibleFeed.count)
-        .onAppear { viewModel.loadMoreFeed() }
+        .task(id: viewModel.visibleFeed.count) {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            viewModel.loadMoreFeed()
+        }
     }
 
-    // MARK: - 轮播（原生横向分页滚动 + 按 id 定位，重排不会错位）
+    // MARK: - 独立轮播子视图（隔离轮播手势、偏移与自动翻页状态，避免牵连下方列表重算）
 
-    private var heroSection: some View {
-        ScrollViewReader { scrollProxy in
-            VStack(spacing: 0) {
-                GeometryReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 0) {
-                            ForEach(Array(heroItems.enumerated()), id: \.element.id) { index, entry in
-                                RecommendationHeroCardView(
-                                    entry: entry,
-                                    accent: accent,
-                                    isInBookshelf: viewModel.isInBookshelf(entry.item),
-                                    onSelect: { selected in
-                                        viewModel.recordClick(selected)
-                                        onSelectBook(selected.item)
-                                    },
-                                    onAddToBookshelf: handleQuickAddToBookshelf,
-                                    onDismiss: handleDismiss,
-                                    onSearchAuthor: onSearchAuthor,
-                                    onInspectReason: { inspectedReasonBook = $0 }
-                                )
-                                .equatable()
-                                .padding(.horizontal, 16)
-                                .frame(width: max(1, proxy.size.width), height: 288, alignment: .top)
-                                .id(entry.id)
-                                .background(GeometryReader { pageProxy in
-                                    Color.clear.preference(
-                                        key: HorizontalPageOffsetKey.self,
-                                        value: [index: pageProxy.frame(in: .named("recommendation.hero")).minX]
+    private struct RecommendationHeroCarousel: View {
+        let items: [RecommendedBook]
+        let accent: Color
+        let cardHeight: CGFloat
+        let isPageVisible: Bool
+        let isVoiceOverRunning: Bool
+        let isInBookshelf: (SearchBookItem) -> Bool
+        let showsMediaBadge: (RecommendedBook) -> Bool
+        let onSelect: (RecommendedBook) -> Void
+        let onAddToBookshelf: (RecommendedBook) -> Void
+        let onDismiss: (RecommendedBook, RecommendationDismissReason) -> Void
+        let onSearchAuthor: ((String) -> Void)?
+        let onInspectReason: (RecommendedBook) -> Void
+        let onRecordExposure: (RecommendedBook) -> Void
+
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.scenePhase) private var scenePhase
+
+        private static let autoAdvanceInterval: TimeInterval = 6.5
+        private static let resumeDelayAfterInteraction: TimeInterval = 10
+
+        @State private var heroID: String?
+        @GestureState private var isHeroPressed = false
+        @State private var isHeroDragging = false
+        @State private var heroInteractionGeneration = 0
+        @State private var heroAutoAdvanceDelay: TimeInterval = RecommendationHeroCarousel.autoAdvanceInterval
+        @State private var programmaticHeroTargetID: String?
+        @State private var heroOffsetChangeGeneration = 0
+
+        private var currentHero: RecommendedBook? {
+            if let heroID, let matched = items.first(where: { $0.id == heroID }) { return matched }
+            return items.first
+        }
+
+        private var currentHeroIndex: Int {
+            guard let currentHero else { return 0 }
+            return items.firstIndex(where: { $0.id == currentHero.id }) ?? 0
+        }
+
+        private var isAutoAdvancePaused: Bool {
+            reduceMotion
+                || isVoiceOverRunning
+                || scenePhase != .active
+                || !isPageVisible
+                || isHeroPressed
+                || isHeroDragging
+                || items.count < 2
+        }
+
+        private var autoAdvanceTaskID: String {
+            [
+                heroID ?? "",
+                items.map(\.id).joined(separator: ","),
+                isAutoAdvancePaused ? "paused" : "running",
+                String(heroInteractionGeneration),
+                String(heroAutoAdvanceDelay)
+            ].joined(separator: "|")
+        }
+
+        var body: some View {
+            ScrollViewReader { scrollProxy in
+                VStack(spacing: 0) {
+                    GeometryReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 0) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                                    RecommendationHeroCardView(
+                                        entry: entry,
+                                        accent: accent,
+                                        isInBookshelf: isInBookshelf(entry.item),
+                                        showsMediaBadge: showsMediaBadge(entry),
+                                        cardHeight: cardHeight,
+                                        onSelect: onSelect,
+                                        onAddToBookshelf: onAddToBookshelf,
+                                        onDismiss: onDismiss,
+                                        onSearchAuthor: onSearchAuthor,
+                                        onInspectReason: onInspectReason
                                     )
-                                })
+                                    .equatable()
+                                    .padding(.horizontal, 16)
+                                    .frame(width: max(1, proxy.size.width), height: cardHeight, alignment: .top)
+                                    .id(entry.id)
+                                    .background(GeometryReader { pageProxy in
+                                        Color.clear.preference(
+                                            key: HorizontalPageOffsetKey.self,
+                                            value: [index: pageProxy.frame(in: .named("recommendation.hero")).minX]
+                                        )
+                                    })
+                                }
                             }
                         }
+                        .coordinateSpace(name: "recommendation.hero")
+                        .modifier(HorizontalPagingIfAvailable())
+                        .onPreferenceChange(HorizontalPageOffsetKey.self) { offsets in
+                            handleHeroOffsets(offsets)
+                        }
+                        .simultaneousGesture(heroPressGesture)
+                        .task(id: autoAdvanceTaskID) {
+                            await runHeroAutoAdvance(scrollProxy)
+                        }
+                        .task(id: isPageVisible && scenePhase == .active && !items.isEmpty
+                            ? "hero-\(currentHeroIndex)-\(items[min(currentHeroIndex, items.count - 1)].id)"
+                            : "") {
+                            guard isPageVisible, scenePhase == .active, !items.isEmpty else { return }
+                            let current = items[min(currentHeroIndex, items.count - 1)]
+                            try? await Task.sleep(nanoseconds: 800_000_000)
+                            guard !Task.isCancelled, isPageVisible, scenePhase == .active else { return }
+                            onRecordExposure(current)
+                        }
+                        .onChangeCompat(of: items.map(\.id)) { _ in
+                            syncHeroScrollPosition(scrollProxy)
+                        }
+                        .onChangeCompat(of: proxy.size.width) { _ in
+                            syncHeroScrollPosition(scrollProxy)
+                        }
                     }
-                    .coordinateSpace(name: "recommendation.hero")
-                    .modifier(HorizontalPagingIfAvailable())
-                    .onPreferenceChange(HorizontalPageOffsetKey.self) { offsets in
-                        handleHeroOffsets(offsets)
-                    }
-                    .simultaneousGesture(heroPressGesture)
-                    .task(id: heroAutoAdvanceTaskID) {
-                        await runHeroAutoAdvance(scrollProxy)
-                    }
-                    .task(id: isPageVisible && scenePhase == .active && !heroItems.isEmpty
-                        ? "hero-\(currentHeroIndex)-\(heroItems[min(currentHeroIndex, heroItems.count - 1)].id)"
-                        : "") {
-                        guard isPageVisible, scenePhase == .active, !heroItems.isEmpty else { return }
-                        let current = heroItems[min(currentHeroIndex, heroItems.count - 1)]
-                        try? await Task.sleep(nanoseconds: 800_000_000)
-                        guard !Task.isCancelled, isPageVisible, scenePhase == .active else { return }
-                        viewModel.recordExposure(current)
-                    }
-                    .onChangeCompat(of: heroItems.map(\.id)) { _ in
-                        syncHeroScrollPosition(scrollProxy)
-                    }
-                    .onChangeCompat(of: proxy.size.width) { _ in
-                        syncHeroScrollPosition(scrollProxy)
+                    .frame(height: cardHeight)
+                    .padding(.top, 12)
+                    if items.count > 1 {
+                        heroDots(scrollProxy)
                     }
                 }
-                .frame(height: 288)
-                .padding(.top, 12)
-                heroDots(scrollProxy)
             }
         }
-    }
 
-    /// 按压检测：手指按住 hero（看简介）期间暂停自动轮播；与滚动、按钮同时识别，不拦截滑动。
-    private var heroPressGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .updating($isHeroPressed) { _, state, _ in
-                state = true
-            }
-            .onEnded { value in
-                // 纵向滚动页面不算 hero 交互；横向滑动、点按、按住阅读都重置计时。
-                let translation = value.translation
-                if abs(translation.width) >= abs(translation.height)
-                    || hypot(translation.width, translation.height) < 10 {
-                    markHeroInteraction()
+        private var heroPressGesture: some Gesture {
+            DragGesture(minimumDistance: 0)
+                .updating($isHeroPressed) { _, state, _ in
+                    state = true
+                }
+                .onEnded { value in
+                    let translation = value.translation
+                    if abs(translation.width) >= abs(translation.height)
+                        || hypot(translation.width, translation.height) < 10 {
+                        markHeroInteraction()
+                    }
+                }
+        }
+
+        private func heroDots(_ scrollProxy: ScrollViewProxy) -> some View {
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                    Button {
+                        markHeroInteraction()
+                        scrollHero(to: entry.id, with: scrollProxy, animated: !reduceMotion)
+                    } label: {
+                        Capsule()
+                            .fill(index == currentHeroIndex ? accent : Color.secondary.opacity(0.35))
+                            .frame(width: index == currentHeroIndex ? 18 : 6, height: 6)
+                            .frame(width: 38, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(String(localized: "第 \(index + 1) 本，共 \(items.count) 本")))
+                    .accessibilityAddTraits(index == currentHeroIndex ? [.isButton, .isSelected] : [.isButton])
                 }
             }
-    }
+            .frame(maxWidth: .infinity)
+            .animation(AppMotion.standard, value: currentHeroIndex)
+        }
 
-    private func heroDots(_ scrollProxy: ScrollViewProxy) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(heroItems.enumerated()), id: \.element.id) { index, entry in
-                Button {
-                    markHeroInteraction()
-                    scrollHero(to: entry.id, with: scrollProxy, animated: !reduceMotion)
-                } label: {
-                    Capsule()
-                        .fill(index == currentHeroIndex ? accent : Color.secondary.opacity(0.35))
-                        .frame(width: index == currentHeroIndex ? 18 : 6, height: 6)
-                        .frame(width: 38, height: 44)
-                        .contentShape(Rectangle())
+        private func handleHeroOffsets(_ offsets: [Int: CGFloat]) {
+            guard let nearest = offsets.min(by: { abs($0.value) < abs($1.value) }),
+                  items.indices.contains(nearest.key) else { return }
+            if let targetID = programmaticHeroTargetID {
+                if items[nearest.key].id == targetID, abs(nearest.value) < 1 {
+                    programmaticHeroTargetID = nil
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(String(localized: "第 \(index + 1) 本，共 \(heroItems.count) 本")))
-                .accessibilityAddTraits(index == currentHeroIndex ? [.isButton, .isSelected] : [.isButton])
+                return
+            }
+            guard abs(nearest.value) > 2 else {
+                if isHeroDragging { isHeroDragging = false }
+                return
+            }
+            let nearestID = items[nearest.key].id
+            if heroID != nearestID { heroID = nearestID }
+            if !isHeroDragging {
+                isHeroDragging = true
+                markHeroInteraction()
+            }
+            heroOffsetChangeGeneration += 1
+            let generation = heroOffsetChangeGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                if heroOffsetChangeGeneration == generation { isHeroDragging = false }
             }
         }
-        .frame(maxWidth: .infinity)
-        .animation(AppMotion.standard, value: currentHeroIndex)
-    }
 
-    /// 偏移回调：同步当前页指示点，并近似检测用户拖动。
-    private func handleHeroOffsets(_ offsets: [Int: CGFloat]) {
-        guard let nearest = offsets.min(by: { abs($0.value) < abs($1.value) }),
-              heroItems.indices.contains(nearest.key) else { return }
-        if let targetID = programmaticHeroTargetID {
-            // 程序滚动中不回写当前页；到达目标页后解除标记。
-            if heroItems[nearest.key].id == targetID, abs(nearest.value) < 1 {
-                programmaticHeroTargetID = nil
-            }
-            return
+        private func markHeroInteraction() {
+            heroAutoAdvanceDelay = Self.resumeDelayAfterInteraction
+            heroInteractionGeneration += 1
         }
-        // 只有页间错位（用户滚动中）才回写当前页；静止对齐时的偏移变化多为
-        // 候选重排，交给 syncHeroScrollPosition 按 id 对齐，避免当前页被抢改。
-        guard abs(nearest.value) > 2 else {
-            if isHeroDragging { isHeroDragging = false }
-            return
-        }
-        let nearestID = heroItems[nearest.key].id
-        if heroID != nearestID { heroID = nearestID }
-        if !isHeroDragging {
-            isHeroDragging = true
-            markHeroInteraction()
-        }
-        // 低版本自由滑动可能停在页间：偏移静止 0.4 秒即视为拖动结束，避免永久暂停。
-        heroOffsetChangeGeneration += 1
-        let generation = heroOffsetChangeGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            if heroOffsetChangeGeneration == generation { isHeroDragging = false }
-        }
-    }
 
-    private func markHeroInteraction() {
-        heroAutoAdvanceDelay = Self.heroResumeDelayAfterInteraction
-        heroInteractionGeneration += 1
-    }
-
-    /// 程序滚动到指定页；滚动期间偏移回调只认到达，不与用户手势互相打架。
-    private func scrollHero(to id: String, with scrollProxy: ScrollViewProxy, animated: Bool) {
-        programmaticHeroTargetID = id
-        heroID = id
-        if animated {
-            withAnimation(AppMotion.content) {
+        private func scrollHero(to id: String, with scrollProxy: ScrollViewProxy, animated: Bool) {
+            programmaticHeroTargetID = id
+            heroID = id
+            if animated {
+                withAnimation(AppMotion.content) {
+                    scrollProxy.scrollTo(id, anchor: .leading)
+                }
+            } else {
                 scrollProxy.scrollTo(id, anchor: .leading)
             }
-        } else {
-            scrollProxy.scrollTo(id, anchor: .leading)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if programmaticHeroTargetID == id { programmaticHeroTargetID = nil }
+            }
         }
-        // 兜底解除标记：目标页已对齐时偏移回调会先解除，这里防动画被打断后标记残留。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            if programmaticHeroTargetID == id { programmaticHeroTargetID = nil }
-        }
-    }
 
-    /// 候选重排 / 换一批 / 宽度变化后，按 id 把滚动位置对齐回当前页，不跳乱。
-    private func syncHeroScrollPosition(_ scrollProxy: ScrollViewProxy) {
-        guard !isHeroDragging, !isHeroPressed, let first = heroItems.first else { return }
-        // 程序滚动中且当前页仍在候选内时不打断动画；当前页已被换掉则立即对齐新第一本。
-        if programmaticHeroTargetID != nil, heroItems.contains(where: { $0.id == heroID }) { return }
-        let targetID = heroItems.contains(where: { $0.id == heroID }) ? heroID : first.id
-        guard let targetID else { return }
-        if heroID != targetID { heroID = targetID }
-        programmaticHeroTargetID = targetID
-        scrollProxy.scrollTo(targetID, anchor: .leading)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            if programmaticHeroTargetID == targetID { programmaticHeroTargetID = nil }
+        private func syncHeroScrollPosition(_ scrollProxy: ScrollViewProxy) {
+            guard !isHeroDragging, !isHeroPressed, let first = items.first else { return }
+            if programmaticHeroTargetID != nil, items.contains(where: { $0.id == heroID }) { return }
+            let targetID = items.contains(where: { $0.id == heroID }) ? heroID : first.id
+            guard let targetID else { return }
+            if heroID != targetID { heroID = targetID }
+            programmaticHeroTargetID = targetID
+            scrollProxy.scrollTo(targetID, anchor: .leading)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if programmaticHeroTargetID == targetID { programmaticHeroTargetID = nil }
+            }
         }
-    }
 
-    /// 自动轮播计时：暂停时直接返回；否则睡满间隔后切下一页。
-    /// 任务 id 随暂停条件 / 当前页 / 交互代次变化而重启，旧任务自动取消。
-    private func runHeroAutoAdvance(_ scrollProxy: ScrollViewProxy) async {
-        guard !isHeroAutoAdvancePaused else { return }
-        do {
-            try await Task.sleep(nanoseconds: UInt64(heroAutoAdvanceDelay * 1_000_000_000))
-        } catch {
-            return
+        private func runHeroAutoAdvance(_ scrollProxy: ScrollViewProxy) async {
+            guard !isAutoAdvancePaused else { return }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(heroAutoAdvanceDelay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, !isAutoAdvancePaused, items.count > 1 else { return }
+            let next = items[(currentHeroIndex + 1) % items.count]
+            heroAutoAdvanceDelay = Self.autoAdvanceInterval
+            scrollHero(to: next.id, with: scrollProxy, animated: true)
         }
-        guard !Task.isCancelled, !isHeroAutoAdvancePaused, heroItems.count > 1 else { return }
-        let next = heroItems[(currentHeroIndex + 1) % heroItems.count]
-        heroAutoAdvanceDelay = Self.heroAutoAdvanceInterval
-        scrollHero(to: next.id, with: scrollProxy, animated: true)
     }
 
     // MARK: - Hero 卡片与列表行（Equatable：展示未变的行跳过重绘）
@@ -695,36 +750,48 @@ struct RecommendedBooksPage: View {
         }
     }
 
-    /// Hero 与列表行复用的快捷入架按钮（Hero 用紧凑圆形按钮适配窄屏，列表行用文字胶囊）。
+    /// Hero 与列表行复用的快捷入架按钮：两种明确形态（Hero 底栏胶囊文字 / 列表行右侧独立圆图标），均保证 >= 44pt 触控热区。
     private struct RecommendationBookshelfButton: View {
+        enum Style {
+            case prominentLabel
+            case compactIcon
+        }
+
         let isInBookshelf: Bool
         let accent: Color
-        let iconOnly: Bool
+        let style: Style
         let onAdd: () -> Void
 
         var body: some View {
             Button(action: onAdd) {
-                if iconOnly {
+                switch style {
+                case .compactIcon:
                     Image(systemName: isInBookshelf ? "checkmark" : "plus")
                         .font(.footnote.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 30, height: 30)
                         .background(
-                            Circle().fill(isInBookshelf ? Color.secondary.opacity(0.14) : accent.opacity(0.16))
+                            Circle().fill(isInBookshelf ? Color.secondary.opacity(0.12) : accent.opacity(0.14))
                         )
                         .foregroundStyle(isInBookshelf ? Color.secondary : accent)
-                        .contentShape(Circle())
-                } else {
+                        .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
+                        .contentShape(Rectangle())
+                case .prominentLabel:
                     Label(
                         isInBookshelf ? String(localized: "已在书架") : String(localized: "加入书架"),
                         systemImage: isInBookshelf ? "checkmark" : "plus"
                     )
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 40)
                     .background(
                         Capsule().fill(isInBookshelf ? Color.secondary.opacity(0.14) : accent.opacity(0.16))
                     )
                     .foregroundStyle(isInBookshelf ? Color.secondary : accent)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minHeight: AppControlMetrics.minimumTouchTarget)
+                    .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
@@ -734,62 +801,95 @@ struct RecommendedBooksPage: View {
         }
     }
 
-    /// Hero 与列表行复用的 4 项精细负反馈菜单（避免「已读过」误伤喜欢的作者与题材）。
-    private struct RecommendationDismissMenu: View {
+    /// Hero 与列表行复用的 4 项精细负反馈菜单项（避免「已读过」误伤喜欢的作者与题材）。
+    private struct RecommendationDismissMenuItems: View {
         let entry: RecommendedBook
-        let compactLabel: Bool
         let onDismiss: (RecommendedBook, RecommendationDismissReason) -> Void
 
         private var genreOrSubtagLabel: String? {
             entry.scoreBreakdown?.matchedSubtag ?? entry.scoreBreakdown?.subtags.first ?? entry.genre
         }
 
-        private var trimmedAuthor: String? {
-            let value = entry.item.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return value.isEmpty ? nil : value
+        var body: some View {
+            Button {
+                onDismiss(entry, .alreadyRead)
+            } label: {
+                Label(String(localized: "已经读过了"), systemImage: "checkmark.circle")
+            }
+            Button {
+                onDismiss(entry, .notThisBook)
+            } label: {
+                Label(String(localized: "不看这本书"), systemImage: "eye.slash")
+            }
+            if let label = genreOrSubtagLabel {
+                Button {
+                    onDismiss(entry, .lessLikeGenre)
+                } label: {
+                    Label(String(localized: "少推「\(label)」"), systemImage: "hand.thumbsdown")
+                }
+            }
+            if let author = entry.displayAuthor {
+                Button {
+                    onDismiss(entry, .lessLikeAuthor)
+                } label: {
+                    Label(String(localized: "少推作者「\(author)」"), systemImage: "person.slash")
+                }
+            }
         }
+    }
+
+    /// Hero（圆形 `×` 负反馈）与列表行（右侧 `···` 更多与负反馈）复用的原生 `Menu`，均满足 >= 44pt 触控热区。
+    private struct RecommendationActionMenu: View {
+        enum Style {
+            case heroDismissPill
+            case rowMoreEllipsis
+        }
+
+        let entry: RecommendedBook
+        let style: Style
+        let onDismiss: (RecommendedBook, RecommendationDismissReason) -> Void
+        var onSearchAuthor: ((String) -> Void)? = nil
+        var onInspectReason: ((RecommendedBook) -> Void)? = nil
 
         var body: some View {
             Menu {
-                Button {
-                    onDismiss(entry, .alreadyRead)
-                } label: {
-                    Label(String(localized: "已经读过了"), systemImage: "checkmark.circle")
-                }
-                Button {
-                    onDismiss(entry, .notThisBook)
-                } label: {
-                    Label(String(localized: "不看这本书"), systemImage: "eye.slash")
-                }
-                if let label = genreOrSubtagLabel {
-                    Button {
-                        onDismiss(entry, .lessLikeGenre)
-                    } label: {
-                        Label(String(localized: "少推「\(label)」"), systemImage: "hand.thumbsdown")
+                RecommendationDismissMenuItems(entry: entry, onDismiss: onDismiss)
+                if style == .rowMoreEllipsis {
+                    Divider()
+                    if let onSearchAuthor, let author = entry.displayAuthor {
+                        Button {
+                            onSearchAuthor(author)
+                        } label: {
+                            Label(String(localized: "查看作者「\(author)」的作品"), systemImage: "person.text.rectangle")
+                        }
                     }
-                }
-                if let author = trimmedAuthor {
-                    Button {
-                        onDismiss(entry, .lessLikeAuthor)
-                    } label: {
-                        Label(String(localized: "少推作者「\(author)」"), systemImage: "person.slash")
+                    if let onInspectReason {
+                        Button {
+                            onInspectReason(entry)
+                        } label: {
+                            Label(String(localized: "查看推荐依据"), systemImage: "sparkles.rectangle.stack")
+                        }
                     }
                 }
             } label: {
-                if compactLabel {
-                    Image(systemName: "xmark.circle")
-                        .font(.subheadline)
+                switch style {
+                case .heroDismissPill:
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Color.secondary.opacity(0.12)))
+                        .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
                         .contentShape(Rectangle())
-                } else {
-                    Label(String(localized: "不感兴趣"), systemImage: "xmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
+                case .rowMoreEllipsis:
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary.opacity(0.75))
+                        .frame(minWidth: AppControlMetrics.minimumTouchTarget, minHeight: AppControlMetrics.minimumTouchTarget)
                         .contentShape(Rectangle())
                 }
             }
+            .accessibilityLabel(style == .heroDismissPill ? String(localized: "不感兴趣") : String(localized: "更多操作与不感兴趣"))
             .accessibilityIdentifier("recommendations.dismiss")
         }
     }
@@ -811,9 +911,7 @@ struct RecommendedBooksPage: View {
                         Label(String(localized: "加入书架"), systemImage: "plus.circle")
                     }
                 }
-                if let onSearchAuthor,
-                   let author = entry.item.author?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !author.isEmpty {
+                if let onSearchAuthor, let author = entry.displayAuthor {
                     Button {
                         onSearchAuthor(author)
                     } label: {
@@ -835,6 +933,8 @@ struct RecommendedBooksPage: View {
         let entry: RecommendedBook
         let accent: Color
         let isInBookshelf: Bool
+        let showsMediaBadge: Bool
+        let cardHeight: CGFloat
         let onSelect: (RecommendedBook) -> Void
         let onAddToBookshelf: (RecommendedBook) -> Void
         let onDismiss: (RecommendedBook, RecommendationDismissReason) -> Void
@@ -845,56 +945,65 @@ struct RecommendedBooksPage: View {
             lhs.entry.isDisplayEqual(to: rhs.entry)
                 && lhs.accent == rhs.accent
                 && lhs.isInBookshelf == rhs.isInBookshelf
+                && lhs.showsMediaBadge == rhs.showsMediaBadge
+                && lhs.cardHeight == rhs.cardHeight
         }
 
         var body: some View {
-            HStack(alignment: .top, spacing: 16) {
-                Button {
-                    AppHaptics.selection()
-                    onSelect(entry)
-                } label: {
-                    RecommendationCoverView(
-                        sourceID: entry.item.sourceID,
-                        urlString: entry.item.cover,
-                        width: 132,
-                        height: 188,
-                        cornerRadius: 16,
-                        accent: accent
-                    )
-                    .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(entry.item.bookName)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
+                    Button {
+                        AppHaptics.selection()
+                        onSelect(entry)
+                    } label: {
+                        RecommendationCoverView(
+                            sourceID: entry.item.sourceID,
+                            urlString: entry.item.cover,
+                            width: 116,
+                            height: 164,
+                            cornerRadius: 13,
+                            accent: accent
+                        )
+                        .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 5)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(entry.item.bookName)
 
-                VStack(alignment: .leading, spacing: 7) {
                     Button {
                         AppHaptics.selection()
                         onSelect(entry)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            RecommendationMediaBadge(kind: entry.mediaKind, accent: accent)
-                            Text(entry.item.bookName)
-                                .font(.title3.bold())
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.85)
-                                .foregroundStyle(InkPaper.primaryText)
-                            if let author = entry.item.author, !author.isEmpty {
-                                Text(author)
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(entry.item.bookName)
+                                    .font(.title3.bold())
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.85)
+                                    .foregroundStyle(InkPaper.primaryText)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if showsMediaBadge {
+                                    RecommendationMediaBadge(kind: entry.mediaKind, accent: accent)
+                                        .fixedSize()
+                                }
+                            }
+
+                            if let meta = entry.authorCategoryMetaLine {
+                                Text(meta)
                                     .font(.subheadline)
                                     .foregroundStyle(InkPaper.secondaryText)
                                     .lineLimit(1)
                             }
-                            Label(entry.reason, systemImage: "sparkles")
-                                .font(.caption)
-                                .foregroundStyle(accent)
-                                .lineLimit(2)
-                            if let category = entry.item.category, !category.isEmpty {
-                                Text(category)
+
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Image(systemName: "sparkles")
                                     .font(.caption2)
-                                    .foregroundStyle(InkPaper.tertiaryText)
-                                    .lineLimit(1)
+                                Text(entry.reason)
+                                    .font(.caption)
+                                    .lineLimit(2)
                             }
-                            if let desc = entry.item.desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            .foregroundStyle(accent)
+
+                            if let desc = entry.displayDesc {
                                 Text(desc)
                                     .font(.caption)
                                     .foregroundStyle(InkPaper.secondaryText)
@@ -902,47 +1011,46 @@ struct RecommendedBooksPage: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 164, alignment: .topLeading)
                         .multilineTextAlignment(.leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            AppHaptics.selection()
-                            onSelect(entry)
-                        } label: {
-                            Label(String(localized: "查看详情"), systemImage: "book")
-                                .font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(accent))
-                                .foregroundStyle(Color.white)
-                        }
-                        .buttonStyle(.plain)
-
-                        RecommendationBookshelfButton(
-                            isInBookshelf: isInBookshelf,
-                            accent: accent,
-                            iconOnly: true,
-                            onAdd: { onAddToBookshelf(entry) }
-                        )
-
-                        RecommendationDismissMenu(
-                            entry: entry,
-                            compactLabel: true,
-                            onDismiss: onDismiss
-                        )
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 10) {
+                    Button {
+                        AppHaptics.selection()
+                        onSelect(entry)
+                    } label: {
+                        Label(String(localized: "查看详情"), systemImage: "book")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 40)
+                            .background(Capsule().fill(accent))
+                            .foregroundStyle(Color.white)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minHeight: AppControlMetrics.minimumTouchTarget)
+
+                    RecommendationBookshelfButton(
+                        isInBookshelf: isInBookshelf,
+                        accent: accent,
+                        style: .prominentLabel,
+                        onAdd: { onAddToBookshelf(entry) }
+                    )
+
+                    RecommendationActionMenu(
+                        entry: entry,
+                        style: .heroDismissPill,
+                        onDismiss: onDismiss
+                    )
+                }
             }
             .padding(.top, 4)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .frame(height: 276, alignment: .top)
+            .frame(height: cardHeight, alignment: .top)
             .modifier(
                 RecommendationBookContextMenu(
                     entry: entry,
@@ -955,12 +1063,15 @@ struct RecommendedBooksPage: View {
         }
     }
 
-    /// 列表行：无逐行阴影/材质（封面走共享管线且不带投影，角标为扁平色块），
-    /// Equatable 按展示相等跳过未变行；闭包不参与比较（同 hero 说明）。
+    /// 极简三行列表行：左主点击区（64×90 封面 + 书名 / 作者·题材 / 2 行简介）与右侧独立双图标（`+` / `···`）
+    /// 同级并列、绝不嵌套也不叠封面；无障碍大字号下双图标自动落到底部横排。
     private struct RecommendationRowView: View, Equatable {
         let entry: RecommendedBook
         let accent: Color
         let isInBookshelf: Bool
+        let showsMediaBadge: Bool
+        let showsDivider: Bool
+        let isAccessibilitySize: Bool
         let onSelect: (RecommendedBook) -> Void
         let onAddToBookshelf: (RecommendedBook) -> Void
         let onDismiss: (RecommendedBook, RecommendationDismissReason) -> Void
@@ -971,78 +1082,118 @@ struct RecommendedBooksPage: View {
             lhs.entry.isDisplayEqual(to: rhs.entry)
                 && lhs.accent == rhs.accent
                 && lhs.isInBookshelf == rhs.isInBookshelf
+                && lhs.showsMediaBadge == rhs.showsMediaBadge
+                && lhs.showsDivider == rhs.showsDivider
+                && lhs.isAccessibilitySize == rhs.isAccessibilitySize
+        }
+
+        private var mainBookButton: some View {
+            Button {
+                AppHaptics.selection()
+                onSelect(entry)
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    RecommendationCoverView(
+                        sourceID: entry.item.sourceID,
+                        urlString: entry.item.cover,
+                        width: 64,
+                        height: 90,
+                        cornerRadius: 8,
+                        accent: accent
+                    )
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(entry.item.bookName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(InkPaper.primaryText)
+                                .lineLimit(isAccessibilitySize ? 2 : 1)
+                            if showsMediaBadge {
+                                RecommendationMediaBadge(kind: entry.mediaKind, accent: accent)
+                                    .fixedSize()
+                            }
+                        }
+
+                        if let subtitle = entry.compactRowMetaLine {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(InkPaper.secondaryText)
+                                .lineLimit(1)
+                        }
+
+                        if let desc = entry.displayDesc {
+                            Text(desc)
+                                .font(.caption)
+                                .foregroundStyle(InkPaper.secondaryText.opacity(0.85))
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text(String(localized: "暂无简介"))
+                                .font(.caption)
+                                .foregroundStyle(InkPaper.secondaryText.opacity(0.5))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 90, alignment: .topLeading)
+                }
+                .multilineTextAlignment(.leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+
+        private var addBookshelfControl: some View {
+            RecommendationBookshelfButton(
+                isInBookshelf: isInBookshelf,
+                accent: accent,
+                style: .compactIcon,
+                onAdd: { onAddToBookshelf(entry) }
+            )
+        }
+
+        private var moreActionsControl: some View {
+            RecommendationActionMenu(
+                entry: entry,
+                style: .rowMoreEllipsis,
+                onDismiss: onDismiss,
+                onSearchAuthor: onSearchAuthor,
+                onInspectReason: onInspectReason
+            )
         }
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    AppHaptics.selection()
-                    onSelect(entry)
-                } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        RecommendationCoverView(
-                            sourceID: entry.item.sourceID,
-                            urlString: entry.item.cover,
-                            width: 56,
-                            height: 78,
-                            cornerRadius: 8,
-                            accent: accent
-                        )
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(entry.item.bookName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                RecommendationMediaBadge(kind: entry.mediaKind, accent: accent)
+            VStack(spacing: 0) {
+                Group {
+                    if isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            mainBookButton
+                            HStack(spacing: 8) {
+                                Spacer(minLength: 0)
+                                addBookshelfControl
+                                moreActionsControl
                             }
-                            if let author = entry.item.author, !author.isEmpty {
-                                Text(author)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Label(entry.reason, systemImage: "sparkles")
-                                .font(.caption)
-                                .foregroundStyle(accent)
-                                .lineLimit(1)
-                            if let desc = entry.item.desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Text(desc)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            Text(entry.item.sourceName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
                         }
-                        Spacer(minLength: 0)
+                        .padding(.horizontal, 16)
+                    } else {
+                        HStack(alignment: .center, spacing: 6) {
+                            mainBookButton
+                            VStack(spacing: 2) {
+                                addBookshelfControl
+                                moreActionsControl
+                            }
+                        }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 8)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .multilineTextAlignment(.leading)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .padding(.vertical, 10)
 
-                HStack(spacing: 12) {
-                    Spacer(minLength: 0)
-                    RecommendationBookshelfButton(
-                        isInBookshelf: isInBookshelf,
-                        accent: accent,
-                        iconOnly: false,
-                        onAdd: { onAddToBookshelf(entry) }
-                    )
-                    RecommendationDismissMenu(
-                        entry: entry,
-                        compactLabel: false,
-                        onDismiss: onDismiss
-                    )
+                if showsDivider {
+                    Divider()
+                        .opacity(0.45)
+                        .padding(.leading, 92)
+                        .padding(.trailing, 16)
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
             }
             .modifier(
                 RecommendationBookContextMenu(
@@ -1063,15 +1214,21 @@ struct RecommendedBooksPage: View {
     /// 一道柔光（单动画，非逐块呼吸）；Reduce Motion 时静止。
     private var loadingSkeleton: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top, spacing: 16) {
-                skeletonBlock(cornerRadius: 16)
-                    .frame(width: 132, height: 188)
-                VStack(alignment: .leading, spacing: 10) {
-                    skeletonBlock(cornerRadius: 6).frame(width: 60, height: 18)
-                    skeletonBlock(cornerRadius: 6).frame(height: 22)
-                    skeletonBlock(cornerRadius: 6).frame(width: 120, height: 14)
-                    skeletonBlock(cornerRadius: 6).frame(height: 14)
-                    skeletonBlock(cornerRadius: 14).frame(width: 108, height: 32)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
+                    skeletonBlock(cornerRadius: 13)
+                        .frame(width: 116, height: 164)
+                    VStack(alignment: .leading, spacing: 10) {
+                        skeletonBlock(cornerRadius: 6).frame(height: 22)
+                        skeletonBlock(cornerRadius: 6).frame(width: 130, height: 14)
+                        skeletonBlock(cornerRadius: 6).frame(height: 14)
+                        skeletonBlock(cornerRadius: 6).frame(height: 40)
+                    }
+                }
+                HStack(spacing: 10) {
+                    skeletonBlock(cornerRadius: 20).frame(height: 40)
+                    skeletonBlock(cornerRadius: 20).frame(width: 96, height: 40)
+                    skeletonBlock(cornerRadius: 20).frame(width: 40, height: 40)
                 }
             }
             .padding(.top, 4)
@@ -1083,13 +1240,14 @@ struct RecommendedBooksPage: View {
                     .padding(.horizontal, 16)
             }
             ForEach(0..<4, id: \.self) { _ in
-                HStack(alignment: .top, spacing: 12) {
-                    skeletonBlock(cornerRadius: 8).frame(width: 56, height: 78)
+                HStack(alignment: .center, spacing: 12) {
+                    skeletonBlock(cornerRadius: 8).frame(width: 64, height: 90)
                     VStack(alignment: .leading, spacing: 8) {
                         skeletonBlock(cornerRadius: 6).frame(height: 16)
-                        skeletonBlock(cornerRadius: 6).frame(width: 100, height: 12)
-                        skeletonBlock(cornerRadius: 6).frame(width: 160, height: 12)
+                        skeletonBlock(cornerRadius: 6).frame(width: 110, height: 12)
+                        skeletonBlock(cornerRadius: 6).frame(height: 28)
                     }
+                    skeletonBlock(cornerRadius: 15).frame(width: 30, height: 30)
                 }
                 .padding(.horizontal, 16)
             }
@@ -1157,6 +1315,9 @@ struct RecommendedBooksPage: View {
     }
 
     private var emptySubtitle: String {
+        if viewModel.channelFilter != .all {
+            return String(localized: "可以切换上方其他频道，或查看全部频道推荐。")
+        }
         if viewModel.mediaFilter != .all {
             return String(localized: "可以点上方其他类别切换，或查看全部推荐。")
         }
@@ -1166,7 +1327,7 @@ struct RecommendedBooksPage: View {
 
 /// 封面适配层：只提供推荐页的主题渐变占位与尺寸，加载/解码/缓存全部复用
 /// 共享封面管线 `DecodedCoverImageView`（与搜索/发现/详情同路）：
-/// 按显示尺寸降采样解码（hero 132×188 与列表 56×78 分档）、内存缓存
+/// 按显示尺寸降采样解码（hero 116×164 与列表 64×90 分档）、内存缓存
 /// （DisplayImageDecoder + RecentCoverImages）、磁盘缓存（CoverStore），
 /// 并支持书源请求头/图片解码与占位图剔除。封面地址已在候选合并时
 /// 经 `RecommendationCoverURL.upscale` 升级，这里不再直加载原图。
@@ -1237,7 +1398,7 @@ private struct RecommendationTasteSheet: View {
     private var topAuthors: [String] {
         let muted = viewModel.feedbackSnapshot.negativeAuthors
         return (viewModel.profile?.authorWeights ?? [:])
-            .filter { muted[$0.key] == nil }
+            .filter { muted[$0.key] == nil && RecommendationKeywordPlanner.isMeaningfulAuthor($0.key) }
             .sorted { $0.value > $1.value }
             .prefix(8)
             .map(\.key)
@@ -1410,11 +1571,15 @@ private struct RecommendationTasteSheet: View {
                     ForEach(items, id: \.self) { label in
                         let chip = HStack(spacing: 4) {
                             Text(label)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                             if let symbol {
                                 Image(systemName: symbol)
                                     .font(.caption2)
+                                    .fixedSize()
                             }
                         }
+                        .frame(maxWidth: 220, alignment: .leading)
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -1432,5 +1597,57 @@ private struct RecommendationTasteSheet: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// 推荐页 Hero 与列表行共用的轻量展示文本格式化（单一来源，避免卡片内重复清洗字符串）。
+private extension RecommendedBook {
+    var displayAuthor: String? {
+        let value = item.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
+    var displayDesc: String? {
+        guard let raw = item.desc else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: "\u{3000}", with: " ")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? nil : collapsed
+    }
+
+    var preferredCategoryLabel: String? {
+        let raw = item.category?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !raw.isEmpty { return raw }
+        let fallback = genre?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return fallback.isEmpty ? nil : fallback
+    }
+
+    private var metaBaseParts: [String] {
+        var parts: [String] = []
+        if let author = displayAuthor { parts.append(author) }
+        if let category = preferredCategoryLabel, !parts.contains(category) {
+            parts.append(category)
+        }
+        return parts
+    }
+
+    var authorCategoryMetaLine: String? {
+        let parts = metaBaseParts
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// 列表行极简副标题：`作者 · 题材`，仅基于 `isDisplayEqual` 覆盖字段附加 2–4 字短标签（确保流式刷新不漏绘）。
+    var compactRowMetaLine: String? {
+        var parts = metaBaseParts
+        if reason.hasPrefix("换个口味") {
+            parts.append(String(localized: "换个口味"))
+        } else if reason.hasPrefix("书源") {
+            parts.append(String(localized: "热榜"))
+        } else if reason.contains("作者的作品") {
+            parts.append(String(localized: "同作者"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

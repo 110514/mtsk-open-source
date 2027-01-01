@@ -97,15 +97,15 @@ enum RecommendationKeywordPlanner {
                 }
                 let topAuthors = profile.authorWeights
                     .sorted { $0.value > $1.value }
-                    .prefix(5)
                     .map(\.key)
-                    .filter { !$0.isEmpty }
+                    .filter(isSearchableAuthorKeyword)
+                    .prefix(5)
                 let topSubtags = (profile.subtagWeights ?? [:])
                     .sorted { $0.value > $1.value }
                     .prefix(3)
                     .map(\.key)
                     .filter { !$0.isEmpty }
-                let rotatingPool = topAuthors + topSubtags
+                let rotatingPool = Array(topAuthors) + topSubtags
                 if !rotatingPool.isEmpty {
                     let keyword = rotatingPool[((rotation % rotatingPool.count) + rotatingPool.count) % rotatingPool.count]
                     routes.append(RecommendationRecallRoute(lane: .personalized, keyword: keyword))
@@ -131,6 +131,27 @@ enum RecommendationKeywordPlanner {
             return fallbackKeywords.prefix(2).map { RecommendationRecallRoute(lane: .popular, keyword: $0) }
         }
         return Array(unique.prefix(maxKeywords))
+    }
+
+    /// 历史记录或导入流程产生的占位作者名（如无作者本地书的「本地导入」），不得进入口味画像或全源搜索。
+    private static let placeholderAuthors: Set<String> = [
+        "本地导入", "本地书籍", "未知", "未知作者", "佚名", "无", "暂无", "网络", "整理", "unknown", "anonymous"
+    ]
+
+    /// 判断是否为有效作者名（排除空白与「本地导入」「未知」「佚名」等占位词）。
+    static func isMeaningfulAuthor(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return !placeholderAuthors.contains(trimmed.lowercased())
+    }
+
+    /// 过滤占位作者、多主播拼接串与超长噪声作者名（如「本地导入」「主播A,主播B,...」），避免白白占用全源搜索召回配额。
+    static func isSearchableAuthorKeyword(_ raw: String) -> Bool {
+        guard isMeaningfulAuthor(raw) else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= 14 else { return false }
+        let separators = CharacterSet(charactersIn: ",，、/;；|")
+        return trimmed.rangeOfCharacter(from: separators) == nil
     }
 
     /// 换口味探索题材：画像未覆盖的题材桶，按 rotation 轮换。

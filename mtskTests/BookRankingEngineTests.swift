@@ -781,4 +781,153 @@ final class BookRankingEngineTests: XCTestCase {
         XCTAssertEqual(RecommendationExplorationPreset.balanced.quota, .default)
         XCTAssertEqual(RecommendationExplorationPreset.adventurous.quota.explore, 0.5, accuracy: 0.001)
     }
+
+    func testOrientationMatchingBoostsPreferredAndDampsUnrelatedNicheOrientation() {
+        var deterministicWeights = BookRankingWeights.default
+        deterministicWeights.jitterPersonalized = 0
+        deterministicWeights.jitterPlain = 0
+
+        let regular = makeItem(0, category: "现代言情", sourceID: "src-regular", bookName: "普通现言", author: "甲")
+        let pureLove = makeItem(1, category: "纯爱 近代现代", sourceID: "src-purelove", bookName: "纯爱双男主", author: "乙")
+
+        var romanceProfile = UserTasteProfile()
+        romanceProfile.genreWeights = ["言情": 5.0]
+        romanceProfile.channelWeights = [ContentChannel.female.rawValue: 5.0]
+        let forRomanceReader = BookRankingEngine.rank(
+            candidates: [pureLove, regular],
+            profile: romanceProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10,
+            weights: deterministicWeights
+        )
+        XCTAssertEqual(forRomanceReader.first?.item.bookName, "普通现言")
+        XCTAssertEqual(
+            (forRomanceReader[0].scoreBreakdown?.taste ?? 0) - (forRomanceReader[1].scoreBreakdown?.taste ?? 0),
+            0.35,
+            accuracy: 0.0001
+        )
+
+        var blProfile = romanceProfile
+        blProfile.orientationWeights = [ContentOrientation.pureLove.rawValue: 5.0]
+        let forBLReader = BookRankingEngine.rank(
+            candidates: [regular, pureLove],
+            profile: blProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10,
+            weights: deterministicWeights
+        )
+        XCTAssertEqual(forBLReader.first?.item.bookName, "纯爱双男主")
+        XCTAssertEqual(
+            (forBLReader[0].scoreBreakdown?.taste ?? 0) - (forBLReader[1].scoreBreakdown?.taste ?? 0),
+            deterministicWeights.channel,
+            accuracy: 0.0001
+        )
+
+        // 独立 sourceID + 零微扰隔离同源衰减与随机项：验证「百合花」普通词义不触发 CP 阻尼，
+        // 而明确带「百合」分类标签的对照项确实被降权。
+        let scifiLily = makeItem(2, category: "科幻", sourceID: "src-scifi-a", bookName: "星海植物学", author: "丙", desc: "研究员在实验室培育百合花。")
+        let scifiPlain = makeItem(3, category: "科幻", sourceID: "src-scifi-b", bookName: "星海天文学", author: "丁", desc: "研究员在实验室观测星云。")
+        let scifiExplicitYuri = makeItem(4, category: "科幻 百合", sourceID: "src-scifi-c", bookName: "星海双星", author: "戊", desc: "研究员在实验室观测星云。")
+        var scifiProfile = UserTasteProfile()
+        scifiProfile.genreWeights = ["科幻": 5.0]
+        scifiProfile.channelWeights = [ContentChannel.male.rawValue: 5.0]
+        let scifiRanked = BookRankingEngine.rank(
+            candidates: [scifiLily, scifiPlain, scifiExplicitYuri],
+            profile: scifiProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10,
+            weights: deterministicWeights
+        )
+        XCTAssertEqual(scifiRanked.count, 3)
+        let lilyEntry = scifiRanked.first { $0.item.bookName == "星海植物学" }
+        let plainEntry = scifiRanked.first { $0.item.bookName == "星海天文学" }
+        let yuriEntry = scifiRanked.first { $0.item.bookName == "星海双星" }
+        XCTAssertNotNil(lilyEntry)
+        XCTAssertNotNil(plainEntry)
+        XCTAssertNotNil(yuriEntry)
+        XCTAssertEqual(lilyEntry?.scoreBreakdown?.taste ?? -1, plainEntry?.scoreBreakdown?.taste ?? -2, accuracy: 0.0001)
+        XCTAssertEqual(lilyEntry?.score ?? -1, plainEntry?.score ?? -2, accuracy: 0.0001)
+        XCTAssertGreaterThan((lilyEntry?.scoreBreakdown?.taste ?? 0) - (yuriEntry?.scoreBreakdown?.taste ?? 0), 0.34)
+    }
+
+    func testHeroAndListPartitionHasNoOverlapAndHandlesSmallFeed() {
+        let feed = (0..<12).map { index in
+            RecommendedBook(
+                item: makeItem(index, category: "玄幻", bookName: "去重书 \(index)", author: "作者 \(index)"),
+                score: Double(12 - index),
+                reason: "热门",
+                genre: "玄幻",
+                mediaKind: .text
+            )
+        }
+        let hero = Array(feed.prefix(RecommendedBooksPage.heroItemCount))
+        let list = RecommendedBooksPage.listItems(from: feed, heroCount: hero.count)
+        XCTAssertEqual(list.count, 4)
+        XCTAssertTrue(Set(hero.map(\.id)).isDisjoint(with: Set(list.map(\.id))))
+        XCTAssertEqual(list.first?.item.bookName, "去重书 8")
+
+        // 总数 <= heroItemCount 时列表为空，不重复展示且不越界。
+        let small = Array(feed.prefix(5))
+        XCTAssertTrue(RecommendedBooksPage.listItems(from: small, heroCount: small.count).isEmpty)
+        XCTAssertTrue(RecommendedBooksPage.listItems(from: small, heroCount: RecommendedBooksPage.heroItemCount).isEmpty)
+    }
+
+    func testKeywordPlannerSkipsMultiNarratorAuthorStrings() {
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["仙侠": 10.0]
+        profile.authorWeights = [
+            "本地导入": 30.0,
+            "未知": 25.0,
+            "游美有声-笔记说书,沐小微,相缘,猫不理UU,小妖OMEN": 20.0,
+            "爱潜水的乌贼": 8.0
+        ]
+        let routes = RecommendationKeywordPlanner.planRoutes(
+            profile: profile,
+            historyKeywords: [],
+            historyCount: 10,
+            rotation: 0
+        )
+        let keywords = routes.map(\.keyword)
+        XCTAssertFalse(keywords.contains("本地导入"))
+        XCTAssertFalse(keywords.contains("未知"))
+        XCTAssertFalse(keywords.contains { $0.contains("游美有声") })
+        XCTAssertTrue(keywords.contains("爱潜水的乌贼"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isMeaningfulAuthor("本地导入"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isMeaningfulAuthor("佚名"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isSearchableAuthorKeyword("甲,乙"))
+        XCTAssertTrue(RecommendationKeywordPlanner.isSearchableAuthorKeyword("爱潜水的乌贼"))
+    }
+
+    func testExploreReasonAvoidsRedundancyAndContradictionWithFamiliarGenre() {
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["玄幻": 10.0]
+        profile.representativeTitles = ["夜无疆"]
+
+        let exploreFamiliar = makeItem(0, category: "玄幻", sourceID: "src-e1", bookName: "魔法科学家", author: "曲予")
+        let exploreNew = makeItem(1, category: "都市", sourceID: "src-e2", bookName: "下山即无敌", author: "冯一病")
+        let lanes: [String: RecommendationLane] = [
+            exploreFamiliar.id: .explore,
+            exploreNew.id: .explore
+        ]
+        let ranked = BookRankingEngine.rank(
+            candidates: [exploreFamiliar, exploreNew],
+            profile: profile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            limit: 10,
+            lanes: lanes
+        )
+        XCTAssertEqual(ranked.count, 2)
+        for entry in ranked {
+            XCTAssertTrue(entry.reason.hasPrefix("换个口味"))
+            XCTAssertFalse(entry.reason.contains("探索新题材"))
+            XCTAssertFalse(entry.reason.contains("与你常读的"))
+        }
+    }
 }

@@ -265,6 +265,18 @@ enum BookRankingEngine {
                 taste += bestSubtagScore * weights.subtag
             }
 
+            // 性向 / CP 隔离：命中用户偏好取向时加权；未读过纯爱/百合/女尊时轻度降权避免串推。
+            if !taxonomy.orientations.isEmpty {
+                let orientationWeights = profile.orientationWeights ?? [:]
+                let maxOrientation = max(orientationWeights.values.max() ?? 0, 0.0001)
+                let matchedOrientationWeight = taxonomy.orientations.compactMap { orientationWeights[$0.rawValue] }.max()
+                if let matchedOrientationWeight {
+                    taste += (matchedOrientationWeight / maxOrientation) * weights.channel
+                } else if taxonomy.orientations.contains(where: \.requiresExplicitPreference) {
+                    taste -= 0.35
+                }
+            }
+
             var authorHit = 0.0
             if let author = item.author, let weight = profile.authorWeights[author] {
                 authorHit = weight / maxAuthor
@@ -547,7 +559,7 @@ enum BookRankingEngine {
                 if lane == .explore, !entry.reason.hasPrefix("换个口味") {
                     entry = RecommendedBook(
                         item: entry.item, score: entry.score,
-                        reason: String(localized: "换个口味 · \(entry.reason)"),
+                        reason: exploreReason(for: entry),
                         genre: entry.genre, mediaKind: entry.mediaKind,
                         scoreBreakdown: entry.scoreBreakdown
                     )
@@ -567,6 +579,17 @@ enum BookRankingEngine {
             }
         }
         return result
+    }
+
+    /// 探索通道统一生成简洁、无重复词且不自相矛盾的理由（始终以「换个口味」开头）。
+    private static func exploreReason(for entry: RecommendedBook) -> String {
+        if let genre = entry.genre?.trimmingCharacters(in: .whitespacesAndNewlines), !genre.isEmpty {
+            return String(localized: "换个口味 · \(genre)")
+        }
+        if let rank = entry.scoreBreakdown?.listRank, rank > 0 {
+            return String(localized: "换个口味 · 书源榜单 Top \(rank)")
+        }
+        return String(localized: "换个口味 · 热门探索")
     }
 
     static func normalized(_ title: String) -> String {

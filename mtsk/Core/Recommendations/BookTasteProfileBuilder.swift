@@ -85,7 +85,7 @@ enum BookTasteProfileBuilder {
         var candidateByAuthor: [String: SearchBookItem] = [:]
         for item in candidates {
             candidateByTitle[normalizeTitle(item.bookName)] = item
-            if let author = item.author, !author.isEmpty {
+            if let author = item.author, RecommendationKeywordPlanner.isMeaningfulAuthor(author) {
                 candidateByAuthor[author.lowercased()] = item
             }
         }
@@ -96,6 +96,7 @@ enum BookTasteProfileBuilder {
 
         var channelWeights: [String: Double] = [:]
         var subtagWeights: [String: Double] = [:]
+        var orientationWeights: [String: Double] = [:]
         let ranked = books.values.sorted { $0.weight > $1.weight }
         for entry in ranked {
             guard entry.weight > 0.01 else { continue }
@@ -108,7 +109,7 @@ enum BookTasteProfileBuilder {
                 taxonomy = ContentTaxonomy.classify(category: localCategory)
             } else {
                 var matched = candidateByTitle[normalizeTitle(entry.title)]
-                if matched == nil, !entry.author.isEmpty {
+                if matched == nil, RecommendationKeywordPlanner.isMeaningfulAuthor(entry.author) {
                     matched = candidateByAuthor[entry.author.lowercased()]
                 }
                 taxonomy = ContentTaxonomy.classify(category: matched?.category, description: matched?.desc, sourceType: matched?.sourceType)
@@ -123,7 +124,10 @@ enum BookTasteProfileBuilder {
             for tag in taxonomy.subtags {
                 subtagWeights[tag, default: 0] += entry.weight * 0.7
             }
-            if !entry.author.isEmpty {
+            for orientation in taxonomy.orientations {
+                orientationWeights[orientation.rawValue, default: 0] += entry.weight
+            }
+            if RecommendationKeywordPlanner.isMeaningfulAuthor(entry.author) {
                 profile.authorWeights[entry.author, default: 0] += entry.weight * 0.8
             }
             for media in entry.mediaTypes {
@@ -139,6 +143,9 @@ enum BookTasteProfileBuilder {
         }
         if !subtagWeights.isEmpty {
             profile.subtagWeights = Dictionary(uniqueKeysWithValues: subtagWeights.sorted { $0.value > $1.value }.prefix(16).map { ($0.key, $0.value) })
+        }
+        if !orientationWeights.isEmpty {
+            profile.orientationWeights = Dictionary(uniqueKeysWithValues: orientationWeights.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) })
         }
         profile.authorWeights = Dictionary(uniqueKeysWithValues: profile.authorWeights.sorted { $0.value > $1.value }.prefix(12).map { ($0.key, $0.value) })
         profile.mediaWeights = Dictionary(uniqueKeysWithValues: profile.mediaWeights.sorted { $0.value > $1.value }.prefix(5).map { ($0.key, $0.value) })

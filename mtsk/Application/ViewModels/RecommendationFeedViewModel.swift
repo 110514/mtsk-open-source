@@ -77,10 +77,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     @Published private(set) var feed: [RecommendedBook] = []
     @Published private(set) var isWorking = false
     @Published private(set) var statusText = ""
-    @Published private(set) var progressText = ""
     @Published private(set) var lastError: String?
     @Published private(set) var profile: UserTasteProfile?
-    @Published private(set) var activeKeywords: [String] = []
     @Published var enabled: Bool = BookRecommendationPreference.isEnabled
     @Published var hasSeenConsent: Bool = BookRecommendationPreference.hasSeenConsent
     @Published private(set) var dismissedIDs: Set<String> = BookRecommendationPreference.dismissedBookIDs
@@ -176,8 +174,6 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var runtimeKinds: [String: String] = [:]
     private var batchSeed = 0
     private var keywordRotation = 0
-    private var targetSourceCount = 0
-    private var completedSourceCount = 0
     private var loadedOnce = false
     /// 当前 feed 是否为上次快照占位（后台刷新替换前需按现存书源过滤）。
     private var showingSnapshot = false
@@ -301,6 +297,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 空闲预取管线受其门控（Wi-Fi/间隔）不在此取消。已展示 feed 保留，
     /// 返回时 onAppear 按新鲜期决定是否补刷。
     func pageDidDisappear() {
+        // 离页前立刻刷出缓冲中的曝光批次，避免丢失本次浏览反馈。
+        flushPendingExposures()
         // 新鲜校验未完成就离页：取消校验，返回时重新校验，不在后台补刷。
         freshnessValidationTask?.cancel()
         freshnessValidationTask = nil
@@ -500,6 +498,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         BookRecommendationPreference.isEnabled = false
         hasSeenConsent = true
         enabled = false
+        discardPendingExposures()
         reload(advanceKeyword: false)
     }
 
@@ -520,6 +519,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         showingSnapshot = false
         keywordRotation = 0
         cachedFeedback = nil
+        discardPendingExposures()
         exposedKeysThisSession = []
         rankingRanks = [:]
         pendingDetailSession = nil
@@ -645,14 +645,39 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     /// 本次会话已计曝光的书，避免流式重排反复计数；换一批 / 刷新后重新计。
     private var exposedKeysThisSession: Set<String> = []
+    /// 待合并落盘的曝光键缓冲与防抖任务：滚动期间每 1.5s 批量写一次 UserDefaults，避免逐行同步编解码导致滑动卡顿。
+    private var pendingExposureKeys: [String] = []
+    private var exposureFlushTask: Task<Void, Never>?
 
     /// 单条视口停留曝光回流（可见停留 ≥ 0.8s 且前台激活时调用）：
-    /// 仅授权个性化时记录，不触发 `@Published feed` 重算或隐式动画。
+    /// 仅授权个性化时记录，批处理落盘，不触发 `@Published feed` 重算或主线程高频 I/O。
     func recordExposure(_ entry: RecommendedBook) {
         guard enabled else { return }
         let key = BookRankingEngine.feedbackKey(for: entry.item)
         guard exposedKeysThisSession.insert(key).inserted else { return }
-        RecommendationFeedbackStore.recordExposures(keys: [key])
+        pendingExposureKeys.append(key)
+        guard exposureFlushTask == nil else { return }
+        exposureFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingExposures()
+        }
+    }
+
+    private func flushPendingExposures() {
+        exposureFlushTask?.cancel()
+        exposureFlushTask = nil
+        guard !pendingExposureKeys.isEmpty else { return }
+        let keys = pendingExposureKeys
+        pendingExposureKeys = []
+        guard enabled else { return }
+        RecommendationFeedbackStore.recordExposures(keys: keys)
+    }
+
+    private func discardPendingExposures() {
+        exposureFlushTask?.cancel()
+        exposureFlushTask = nil
+        pendingExposureKeys = []
     }
 
     /// 点击回流：点过的书不再受曝光衰减惩罚，并记录纯内存详情会话用于秒退检测（不碰阅读进度）。
@@ -708,20 +733,10 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     // MARK: - 搜索进度回调（由观察者转发）
 
-    func handleSearchStarted(targetSourceCount: Int, runID: Int) {
+    func handleSearchProgress(items: [SearchBookItem], runID: Int) {
         guard runID == self.runID else { return }
-        self.targetSourceCount = targetSourceCount
-        completedSourceCount = 0
-        progressText = String(localized: "已搜索 0/\(targetSourceCount) 个书源")
-    }
-
-    func handleSearchProgress(items: [SearchBookItem], completed: Int, runID: Int) {
-        guard runID == self.runID else { return }
-        completedSourceCount = max(completedSourceCount, completed)
         merge(items, lane: primaryLane)
         publishFeedThrottled()
-        let total = max(targetSourceCount, completedSourceCount)
-        progressText = String(localized: "已搜索 \(completedSourceCount)/\(total) 个书源 · 已发现 \(feed.count) 本")
     }
 
     // MARK: - 主流程
@@ -730,6 +745,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         pipelineOrigin = origin
         // 换一批/刷新/授权变化都回到首屏分页；流式发布本身不重置已放行页数。
         paging.reset()
+        flushPendingExposures()
         exposedKeysThisSession = []
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
@@ -751,9 +767,6 @@ final class RecommendationFeedViewModel: ObservableObject {
     private func runPipeline(id: Int) async {
         isWorking = true
         lastError = nil
-        completedSourceCount = 0
-        targetSourceCount = 0
-        progressText = ""
         defer {
             if id == runID {
                 isWorking = false
@@ -810,8 +823,6 @@ final class RecommendationFeedViewModel: ObservableObject {
             historyCount: enabled ? historyViewModel.items.count : 0,
             rotation: keywordRotation
         )
-        let keywords = routes.map(\.keyword)
-        activeKeywords = keywords
         logger.log("[recommend] pipeline routes=\(routes.map { "\($0.lane.rawValue):\($0.keyword)" }.joined(separator: "|")) personalized=\(enabled) candidates=\(candidates.count)", category: "diagnostic")
         guard let primaryRoute = routes.first else {
             lastError = String(localized: "暂无可用的推荐关键词")
@@ -1322,22 +1333,18 @@ private final class RecommendationSearchObserver: SearchProgressObserver, @unche
         self.runID = runID
     }
 
-    func searchStarted(targetSourceCount: Int) async {
-        let owner = self.owner
-        let runID = self.runID
-        await owner?.handleSearchStarted(targetSourceCount: targetSourceCount, runID: runID)
-    }
+    func searchStarted(targetSourceCount: Int) async {}
 
     func searchProgressUpdated(_ items: [SearchBookItem], reports: [SourceRunReport]) async {
         let owner = self.owner
         let runID = self.runID
-        await owner?.handleSearchProgress(items: items, completed: reports.count, runID: runID)
+        await owner?.handleSearchProgress(items: items, runID: runID)
     }
 
     func searchProgressUpdated(_ items: [SearchBookItem], rawItems: [SearchBookItem], reports: [SourceRunReport]) async {
         let owner = self.owner
         let runID = self.runID
-        await owner?.handleSearchProgress(items: items, completed: reports.count, runID: runID)
+        await owner?.handleSearchProgress(items: items, runID: runID)
     }
 
     func searchFinished(isEmpty: Bool, hasMore: Bool) async {}
