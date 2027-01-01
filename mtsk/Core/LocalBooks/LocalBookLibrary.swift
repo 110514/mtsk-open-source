@@ -134,7 +134,10 @@ actor LocalBookLibraryWorker {
     /// decode([LocalBook].self)，遇到不认识的 Format 会让整个书库都打不开。
     private func decodeEntries(at url: URL) throws -> DecodedIndex {
         guard manager.fileExists(atPath: url.path) else { return DecodedIndex() }
-        let data = try Data(contentsOf: url)
+        return try Self.decodeEntries(from: try Data(contentsOf: url))
+    }
+
+    private static func decodeEntries(from data: Data) throws -> DecodedIndex {
         guard !data.isEmpty else { return DecodedIndex() }
         guard let elements = try JSONSerialization.jsonObject(with: data) as? [Any] else {
             throw LocalBookImportError.invalid("本地书架索引格式无效。")
@@ -206,19 +209,20 @@ actor LocalBookLibraryWorker {
         let legacy = books.filter { !$0.format.isMOBIComic }
         let comics = books.filter { $0.format.isMOBIComic }
         let keepsComics = !comics.isEmpty || !preservedEntries.comic.isEmpty
-        var writes: [(url: URL, data: Data)] = []
+        var writes: [(url: URL, books: [LocalBook], preserved: [Data])] = []
         if keepsComics {
-            writes.append((url: comicIndex, data: try Self.encode(comics, preserving: preservedEntries.comic)))
+            writes.append((url: comicIndex, books: comics, preserved: preservedEntries.comic))
         }
-        writes.append((url: index, data: try Self.encode(legacy, preserving: preservedEntries.main)))
+        writes.append((url: index, books: legacy, preserved: preservedEntries.main))
 
         var committed: [(url: URL, previous: Data?)] = []
         do {
             for write in writes {
-                // 内容没变就不提交：单格式操作因此只会碰自己那份索引。
                 let previous = try? Data(contentsOf: write.url)
-                guard previous != write.data else { continue }
-                try indexWriter(write.data, write.url)
+                // 内容没变就不提交：单格式操作因此只会碰自己那份索引。
+                guard Self.changed(write.books, preserving: write.preserved, from: previous) else { continue }
+                let data = try Self.encode(write.books, preserving: write.preserved)
+                try indexWriter(data, write.url)
                 committed.append((url: write.url, previous: previous))
             }
         } catch {
@@ -233,6 +237,17 @@ actor LocalBookLibraryWorker {
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
         try? manager.removeItem(at: comicProgressIndex)
+    }
+
+    /// 这份索引要不要重写：按内容判等，不比字节。
+    /// 读索引走 JSONSerialization、写索引走 JSONEncoder，两者的键顺序不同，逻辑上原样不动的内容
+    /// 重新编码出来也和磁盘上的字节不一样 —— 比字节会把「什么都没改」当成改动，
+    /// 于是一次只该动漫画索引的删除连带着去写 library.json，那边一失败整个操作就被判失败。
+    private static func changed(_ books: [LocalBook], preserving extra: [Data], from previous: Data?) -> Bool {
+        guard let previous, !previous.isEmpty,
+              let decoded = try? decodeEntries(from: previous) else { return true }
+        // 读不懂的条目本来就解不出来，只比条数：它们只在 load() 时读进来，一次会话里不会变。
+        return decoded.books != books || decoded.preserved.count != extra.count
     }
 
     /// 把一份索引退回保存前的字节；它原本不存在就把刚写的这份删掉。
