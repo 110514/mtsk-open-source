@@ -197,4 +197,57 @@ struct LocalBookIndexTransactionTests {
         #expect(comic.groupID == "g1", "两份索引都该还是改动前的样子")
         #expect(try Data(contentsOf: originalURL(root, seeded.comicA)) == seeded.comicABytes)
     }
+
+    /// 删掉最后一本漫画：漫画索引还在盘上，这次删除同样要经过一次事务写。
+    /// 写失败就整体失败、目录搬回去；不能留下一条指向已搬走目录的条目 ——
+    /// 重启的孤儿清扫会删掉目录，书架上却挂着一本点不开的漫画。
+    @Test func deletingTheLastComicFailsWhenItsIndexCannotBeWritten() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seeded = try seed(root)
+
+        let trimming = LocalBookLibraryWorker(rootURL: root)
+        _ = try await trimming.load()
+        _ = try await trimming.remove(id: seeded.comicB.id)
+        let comicIndexBefore = try Data(contentsOf: indexURL(root, comic: true))
+
+        let worker = LocalBookLibraryWorker(rootURL: root, indexWriter: failingWrites(to: "library-comic.json"))
+        _ = try await worker.load()
+        await #expect(throws: CocoaError.self) { try await worker.remove(id: seeded.comicA.id) }
+
+        #expect(try Data(contentsOf: indexURL(root, comic: true)) == comicIndexBefore,
+                "最后一本漫画的删除失败时，漫画索引必须还是原字节")
+        #expect(try Data(contentsOf: originalURL(root, seeded.comicA)) == seeded.comicABytes,
+                "删除失败之后原文件必须搬回原位")
+
+        let restarted = try await LocalBookLibraryWorker(rootURL: root).load()
+        #expect(Set(restarted.map(\.id)) == Set([seeded.epub.id, seeded.comicA.id]))
+        #expect(try Data(contentsOf: originalURL(root, seeded.comicA)) == seeded.comicABytes)
+    }
+
+    /// 成功删掉最后一本漫画之后重启：索引里不能再有它，目录也不该被当成孤儿留下，
+    /// 只在 library.json 里的那本 EPUB 照旧能打开。
+    @Test func deletingTheLastComicLeavesNoGhostEntry() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seeded = try seed(root)
+        let libraryBefore = try Data(contentsOf: indexURL(root))
+
+        let worker = LocalBookLibraryWorker(rootURL: root)
+        _ = try await worker.load()
+        _ = try await worker.remove(id: seeded.comicB.id)
+        let afterLast = try await worker.remove(id: seeded.comicA.id)
+        #expect(Set(afterLast.map(\.id)) == Set([seeded.epub.id]))
+
+        #expect(!FileManager.default.fileExists(atPath: directory(root, seeded.comicA.id).path))
+        #expect(!FileManager.default.fileExists(atPath: directory(root, seeded.comicB.id).path))
+        let comicIndexData = try? Data(contentsOf: indexURL(root, comic: true))
+        #expect(comicIndexData == nil || comicIndexData == Data("[]".utf8),
+                "漫画索引要么清掉，要么留一个空数组")
+
+        let restarted = try await LocalBookLibraryWorker(rootURL: root).load()
+        #expect(Set(restarted.map(\.id)) == Set([seeded.epub.id]), "重启后不能有幽灵条目")
+        #expect(try Data(contentsOf: indexURL(root)) == libraryBefore, "删漫画不该碰 library.json")
+        #expect(try Data(contentsOf: originalURL(root, seeded.epub)) == seeded.epubBytes)
+    }
 }

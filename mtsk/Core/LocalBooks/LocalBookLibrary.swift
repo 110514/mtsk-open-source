@@ -209,8 +209,12 @@ actor LocalBookLibraryWorker {
         let legacy = books.filter { !$0.format.isMOBIComic }
         let comics = books.filter { $0.format.isMOBIComic }
         let keepsComics = !comics.isEmpty || !preservedEntries.comic.isEmpty
+        // 漫画索引已经在盘上时，删空了也要走一次事务写：直接把文件删掉的话，删除失败
+        // 会被吞掉，旧索引留着一条指向已搬走目录的条目，重启后就是点不开的幽灵书。
+        // 先原子写成 []，删掉这个空文件只是事后的清理，失败也无所谓。
+        let comicsOnDisk = manager.fileExists(atPath: comicIndex.path)
         var writes: [(url: URL, books: [LocalBook], preserved: [Data])] = []
-        if keepsComics {
+        if keepsComics || comicsOnDisk {
             writes.append((url: comicIndex, books: comics, preserved: preservedEntries.comic))
         }
         writes.append((url: index, books: legacy, preserved: preservedEntries.main))
@@ -230,7 +234,7 @@ actor LocalBookLibraryWorker {
             for step in committed.reversed() { restore(step.previous, to: step.url) }
             throw error
         }
-        // 两份都提交成功后才删掉不再需要的旧文件。
+        // 两份都提交成功后才清理：漫画索引这一刻已经是 []，删不掉也只是留个空文件。
         if !keepsComics { try? manager.removeItem(at: comicIndex) }
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
