@@ -97,15 +97,15 @@ enum RecommendationKeywordPlanner {
                 }
                 let topAuthors = profile.authorWeights
                     .sorted { $0.value > $1.value }
-                    .prefix(5)
                     .map(\.key)
-                    .filter { !$0.isEmpty }
+                    .filter(isSearchableAuthorKeyword)
+                    .prefix(5)
                 let topSubtags = (profile.subtagWeights ?? [:])
                     .sorted { $0.value > $1.value }
                     .prefix(3)
                     .map(\.key)
                     .filter { !$0.isEmpty }
-                let rotatingPool = topAuthors + topSubtags
+                let rotatingPool = Array(topAuthors) + topSubtags
                 if !rotatingPool.isEmpty {
                     let keyword = rotatingPool[((rotation % rotatingPool.count) + rotatingPool.count) % rotatingPool.count]
                     routes.append(RecommendationRecallRoute(lane: .personalized, keyword: keyword))
@@ -131,6 +131,14 @@ enum RecommendationKeywordPlanner {
             return fallbackKeywords.prefix(2).map { RecommendationRecallRoute(lane: .popular, keyword: $0) }
         }
         return Array(unique.prefix(maxKeywords))
+    }
+
+    /// 过滤多主播拼接串与超长噪声作者名（如「主播A,主播B,主播C,...」），避免白白占用全源搜索召回配额。
+    static func isSearchableAuthorKeyword(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 14 else { return false }
+        let separators = CharacterSet(charactersIn: ",，、/;；|")
+        return trimmed.rangeOfCharacter(from: separators) == nil
     }
 
     /// 换口味探索题材：画像未覆盖的题材桶，按 rotation 轮换。

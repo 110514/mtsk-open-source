@@ -144,4 +144,44 @@ final class ContentTaxonomyTests: XCTestCase {
         XCTAssertTrue(englishDesc.orientations.isEmpty)
         XCTAssertFalse(englishDesc.subtags.contains("虐恋情深"))
     }
+
+    func testOrientationDisambiguatesOrdinaryDescriptionWordsAndKeepsNoCPNeutral() {
+        // 反例 1：简介中普通植物词「百合花」不得误命中 .yuri、改判女频或附带百合细标签
+        let lilyFlower = ContentTaxonomy.classify(category: "科幻", description: "研究员在实验室培育百合花。")
+        XCTAssertTrue(lilyFlower.orientations.isEmpty)
+        XCTAssertEqual(lilyFlower.genres.first?.genre, .scifi)
+        XCTAssertNotNil(lilyFlower.channels[.male])
+        XCTAssertNil(lilyFlower.channels[.female])
+        XCTAssertFalse(lilyFlower.subtags.contains("百合双女主"))
+
+        // 反例 2：近代现代 + 无CP 为中性偏好，不得归为言情或抬升女频
+        let neutralNoCP = ContentTaxonomy.classify(category: "近代现代 无CP", description: "研究员的日常实验。")
+        XCTAssertEqual(neutralNoCP.orientations, [.noCP])
+        XCTAssertEqual(neutralNoCP.genres.first?.genre, .urban)
+        XCTAssertFalse(neutralNoCP.genres.contains { $0.genre == .romance })
+        XCTAssertNil(neutralNoCP.channels[.female])
+        XCTAssertTrue(neutralNoCP.subtags.contains("无CP"))
+
+        // 正例对照 1：明确分类标签「百合」「双女主」「纯爱」仍准确识别并归入对应频道与细标签
+        let explicitYuri = ContentTaxonomy.classify(category: "百合", description: "两位女主携手破案。")
+        XCTAssertEqual(explicitYuri.orientations, [.yuri])
+        XCTAssertNotNil(explicitYuri.channels[.female])
+        XCTAssertTrue(explicitYuri.subtags.contains("百合双女主"))
+
+        let explicitDualHeroine = ContentTaxonomy.classify(category: "双女主", description: "星际舰长并肩作战。")
+        XCTAssertEqual(explicitDualHeroine.orientations, [.yuri])
+        XCTAssertNotNil(explicitDualHeroine.channels[.female])
+
+        let explicitPureLove = ContentTaxonomy.classify(category: "纯爱", description: "校园强强联手。")
+        XCTAssertEqual(explicitPureLove.orientations, [.pureLove])
+        XCTAssertNotNil(explicitPureLove.channels[.female])
+        XCTAssertTrue(explicitPureLove.subtags.contains("纯爱双男主"))
+
+        // 正例对照 2：简介中「百合」配合明确情感协同信号可识别，单靠「百合花」加情感词仍被短语排除保护
+        let descYuriWithCue = ContentTaxonomy.classify(category: "现代言情", description: "校园暗恋甜宠百合故事。")
+        XCTAssertTrue(descYuriWithCue.orientations.contains(.yuri))
+
+        let flowerWithRomanceWord = ContentTaxonomy.classify(category: "科幻", description: "研究员在实验室培育百合花，记录一段恋爱回忆。")
+        XCTAssertFalse(flowerWithRomanceWord.orientations.contains(.yuri))
+    }
 }

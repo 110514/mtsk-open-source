@@ -810,5 +810,64 @@ final class BookRankingEngineTests: XCTestCase {
             limit: 10
         )
         XCTAssertEqual(forBLReader.first?.item.bookName, "纯爱双男主")
+
+        // 简介里的普通词义「百合花」不得误触 .yuri 降权（对比普通科幻书分差仅来自稳定微扰，不出现 -0.35 断层）。
+        let scifiLily = makeItem(2, category: "科幻", bookName: "星海植物学", author: "丙", desc: "研究员在实验室培育百合花。")
+        let scifiPlain = makeItem(3, category: "科幻", bookName: "星海天文学", author: "丁", desc: "研究员在实验室观测星云。")
+        var scifiProfile = UserTasteProfile()
+        scifiProfile.genreWeights = ["科幻": 5.0]
+        scifiProfile.channelWeights = [ContentChannel.male.rawValue: 5.0]
+        let scifiRanked = BookRankingEngine.rank(
+            candidates: [scifiLily, scifiPlain],
+            profile: scifiProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10
+        )
+        XCTAssertEqual(scifiRanked.count, 2)
+        XCTAssertLessThan(abs(scifiRanked[0].score - scifiRanked[1].score), 0.1)
+    }
+
+    func testHeroAndListPartitionHasNoOverlapAndHandlesSmallFeed() {
+        let feed = (0..<12).map { index in
+            RecommendedBook(
+                item: makeItem(index, category: "玄幻", bookName: "去重书 \(index)", author: "作者 \(index)"),
+                score: Double(12 - index),
+                reason: "热门",
+                genre: "玄幻",
+                mediaKind: .text
+            )
+        }
+        let hero = Array(feed.prefix(RecommendedBooksPage.heroItemCount))
+        let list = RecommendedBooksPage.listItems(from: feed, heroCount: hero.count)
+        XCTAssertEqual(list.count, 4)
+        XCTAssertTrue(Set(hero.map(\.id)).isDisjoint(with: Set(list.map(\.id))))
+        XCTAssertEqual(list.first?.item.bookName, "去重书 8")
+
+        // 总数 <= heroItemCount 时列表为空，不重复展示且不越界。
+        let small = Array(feed.prefix(5))
+        XCTAssertTrue(RecommendedBooksPage.listItems(from: small, heroCount: small.count).isEmpty)
+        XCTAssertTrue(RecommendedBooksPage.listItems(from: small, heroCount: RecommendedBooksPage.heroItemCount).isEmpty)
+    }
+
+    func testKeywordPlannerSkipsMultiNarratorAuthorStrings() {
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["仙侠": 10.0]
+        profile.authorWeights = [
+            "游美有声-笔记说书,沐小微,相缘,猫不理UU,小妖OMEN": 20.0,
+            "爱潜水的乌贼": 8.0
+        ]
+        let routes = RecommendationKeywordPlanner.planRoutes(
+            profile: profile,
+            historyKeywords: [],
+            historyCount: 10,
+            rotation: 0
+        )
+        let keywords = routes.map(\.keyword)
+        XCTAssertFalse(keywords.contains { $0.contains("游美有声") })
+        XCTAssertTrue(keywords.contains("爱潜水的乌贼"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isSearchableAuthorKeyword("甲,乙"))
+        XCTAssertTrue(RecommendationKeywordPlanner.isSearchableAuthorKeyword("爱潜水的乌贼"))
     }
 }

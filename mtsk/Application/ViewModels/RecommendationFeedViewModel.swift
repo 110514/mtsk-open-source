@@ -77,10 +77,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     @Published private(set) var feed: [RecommendedBook] = []
     @Published private(set) var isWorking = false
     @Published private(set) var statusText = ""
-    @Published private(set) var progressText = ""
     @Published private(set) var lastError: String?
     @Published private(set) var profile: UserTasteProfile?
-    @Published private(set) var activeKeywords: [String] = []
     @Published var enabled: Bool = BookRecommendationPreference.isEnabled
     @Published var hasSeenConsent: Bool = BookRecommendationPreference.hasSeenConsent
     @Published private(set) var dismissedIDs: Set<String> = BookRecommendationPreference.dismissedBookIDs
@@ -176,8 +174,6 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var runtimeKinds: [String: String] = [:]
     private var batchSeed = 0
     private var keywordRotation = 0
-    private var targetSourceCount = 0
-    private var completedSourceCount = 0
     private var loadedOnce = false
     /// 当前 feed 是否为上次快照占位（后台刷新替换前需按现存书源过滤）。
     private var showingSnapshot = false
@@ -708,20 +704,10 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     // MARK: - 搜索进度回调（由观察者转发）
 
-    func handleSearchStarted(targetSourceCount: Int, runID: Int) {
+    func handleSearchProgress(items: [SearchBookItem], runID: Int) {
         guard runID == self.runID else { return }
-        self.targetSourceCount = targetSourceCount
-        completedSourceCount = 0
-        progressText = String(localized: "已搜索 0/\(targetSourceCount) 个书源")
-    }
-
-    func handleSearchProgress(items: [SearchBookItem], completed: Int, runID: Int) {
-        guard runID == self.runID else { return }
-        completedSourceCount = max(completedSourceCount, completed)
         merge(items, lane: primaryLane)
         publishFeedThrottled()
-        let total = max(targetSourceCount, completedSourceCount)
-        progressText = String(localized: "已搜索 \(completedSourceCount)/\(total) 个书源 · 已发现 \(feed.count) 本")
     }
 
     // MARK: - 主流程
@@ -751,9 +737,6 @@ final class RecommendationFeedViewModel: ObservableObject {
     private func runPipeline(id: Int) async {
         isWorking = true
         lastError = nil
-        completedSourceCount = 0
-        targetSourceCount = 0
-        progressText = ""
         defer {
             if id == runID {
                 isWorking = false
@@ -810,8 +793,6 @@ final class RecommendationFeedViewModel: ObservableObject {
             historyCount: enabled ? historyViewModel.items.count : 0,
             rotation: keywordRotation
         )
-        let keywords = routes.map(\.keyword)
-        activeKeywords = keywords
         logger.log("[recommend] pipeline routes=\(routes.map { "\($0.lane.rawValue):\($0.keyword)" }.joined(separator: "|")) personalized=\(enabled) candidates=\(candidates.count)", category: "diagnostic")
         guard let primaryRoute = routes.first else {
             lastError = String(localized: "暂无可用的推荐关键词")
@@ -1322,22 +1303,18 @@ private final class RecommendationSearchObserver: SearchProgressObserver, @unche
         self.runID = runID
     }
 
-    func searchStarted(targetSourceCount: Int) async {
-        let owner = self.owner
-        let runID = self.runID
-        await owner?.handleSearchStarted(targetSourceCount: targetSourceCount, runID: runID)
-    }
+    func searchStarted(targetSourceCount: Int) async {}
 
     func searchProgressUpdated(_ items: [SearchBookItem], reports: [SourceRunReport]) async {
         let owner = self.owner
         let runID = self.runID
-        await owner?.handleSearchProgress(items: items, completed: reports.count, runID: runID)
+        await owner?.handleSearchProgress(items: items, runID: runID)
     }
 
     func searchProgressUpdated(_ items: [SearchBookItem], rawItems: [SearchBookItem], reports: [SourceRunReport]) async {
         let owner = self.owner
         let runID = self.runID
-        await owner?.handleSearchProgress(items: items, completed: reports.count, runID: runID)
+        await owner?.handleSearchProgress(items: items, runID: runID)
     }
 
     func searchFinished(isEmpty: Bool, hasMore: Bool) async {}

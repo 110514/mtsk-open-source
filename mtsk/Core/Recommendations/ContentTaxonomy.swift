@@ -198,20 +198,64 @@ enum ContentTaxonomy {
         ("女频悬疑", [.mystery], .female)
     ]
 
-    /// 独立性向 / CP 识别规则。
-    private static let orientationRules: [(orientation: ContentOrientation, keywords: [String])] = [
-        (.pureLove, ["纯爱", "双男主", "耽美", "bl", "主攻", "主受", "现代纯恋", "古代纯恋", "幻想纯恋"]),
-        (.yuri, ["百合", "双女主", "gl", "百合之恋"]),
-        (.noCP, ["无cp"]),
-        (.matriarchy, ["女尊", "女尊王朝", "女尊女强"])
+    /// 独立性向 / CP 识别规则：严格区分「明确分类标签」与「简介文本」，
+    /// 避免简介中「培育百合花」等普通词义误判性向、串改频道或触发排序降权。
+    private struct OrientationRule: Sendable {
+        let orientation: ContentOrientation
+        /// 分类字段直接命中的明确标签。
+        let categoryKeywords: [String]
+        /// 简介中几乎无日常歧义的网文专有词。
+        let strongDescKeywords: [String]
+        /// 简介中有日常词义的模糊词（需剔除普通短语且存在协同信号才命中）。
+        let ambiguousDescKeywords: [String]
+        /// 模糊词在简介中的日常普通短语排除表。
+        let excludedDescPhrases: [String]
+        /// 模糊词在简介中生效所需的网文/情感协同信号。
+        let cooccurrenceCues: [String]
+    }
+
+    private static let orientationRules: [OrientationRule] = [
+        OrientationRule(
+            orientation: .pureLove,
+            categoryKeywords: ["纯爱", "双男主", "耽美", "bl", "主攻", "主受", "现代纯恋", "古代纯恋", "幻想纯恋"],
+            strongDescKeywords: ["双男主", "耽美", "bl", "主攻", "主受", "现代纯恋", "古代纯恋", "幻想纯恋"],
+            ambiguousDescKeywords: ["纯爱"],
+            excludedDescPhrases: ["单纯爱", "纯爱片", "纯爱电影"],
+            cooccurrenceCues: ["攻", "受", "甜宠", "cp", "强强", "年下", "年上", "情缘", "竹马", "言情", "1v1", "恋爱"]
+        ),
+        OrientationRule(
+            orientation: .yuri,
+            categoryKeywords: ["百合", "双女主", "gl", "百合之恋", "橘里橘气"],
+            strongDescKeywords: ["双女主", "gl", "百合之恋", "橘里橘气"],
+            ambiguousDescKeywords: ["百合"],
+            excludedDescPhrases: ["百合花", "野百合", "干百合", "鲜百合", "百合干", "百合粉", "百合粥", "百合汤", "百合莲子", "莲子百合", "百合园", "百合瓣", "百合香"],
+            cooccurrenceCues: ["甜宠", "恋爱", "暗恋", "cp", "互攻", "贴贴", "女友", "女朋友", "妻妻", "女主", "情缘", "言情", "1v1"]
+        ),
+        OrientationRule(
+            orientation: .noCP,
+            categoryKeywords: ["无cp", "无男主", "无女主"],
+            strongDescKeywords: ["无cp"],
+            ambiguousDescKeywords: [],
+            excludedDescPhrases: [],
+            cooccurrenceCues: []
+        ),
+        OrientationRule(
+            orientation: .matriarchy,
+            categoryKeywords: ["女尊", "女尊王朝", "女尊女强", "男生子"],
+            strongDescKeywords: ["女尊王朝", "女尊女强", "男生子"],
+            ambiguousDescKeywords: ["女尊"],
+            excludedDescPhrases: [],
+            cooccurrenceCues: ["夫郎", "妻主", "男卑", "女强", "女皇", "后宫", "男宠"]
+        )
     ]
 
-    /// 显式频道信号词（取消纯男频硬绑，男女双路协同判定）。
+    /// 显式频道信号词：性向类信号改由已消歧的 `orientations` 单一来源提供，避免绕过消歧逻辑；
+    /// 「女生/马甲」等易在普通简介出现的词仅检查分类字段。
+    private static let categoryOnlyFemaleChannelCues = ["女频", "女生", "马甲"]
     private static let femaleChannelCues = [
-        "女频", "女生", "言情", "古言", "现言", "宫斗", "宅斗", "甜宠", "大女主", "豪门总裁",
+        "言情", "古言", "现言", "宫斗", "宅斗", "甜宠", "大女主", "豪门总裁",
         "总裁豪门", "先婚后爱", "追妻", "奇缘", "浪漫青春", "幻想言情", "玄幻言情", "科幻空间",
-        "女尊", "纯爱", "百合", "双男主", "双女主", "团宠", "萌宝", "年代文", "年代重生", "知青",
-        "真假千金", "马甲", "晋江", "长佩"
+        "团宠", "萌宝", "年代文", "年代重生", "知青", "真假千金", "晋江", "长佩"
     ]
     private static let maleChannelCues = [
         "男频", "男生", "战神", "赘婿", "兵王", "多女主", "高武", "神豪", "王朝争霸", "无敌流", "苟道"
@@ -276,10 +320,6 @@ enum ContentTaxonomy {
         ("白月光替身", ["白月光", "替身"]),
         ("救赎病娇", ["救赎", "病娇", "偏执"]),
         ("强强万人迷", ["强强", "万人迷", "相爱相杀"]),
-        ("纯爱双男主", ["纯爱", "双男主", "耽美"]),
-        ("百合双女主", ["百合", "双女主"]),
-        ("无CP", ["无cp"]),
-        ("女尊", ["女尊"]),
         ("三国秦汉", ["三国", "秦末", "汉末", "大秦", "秦汉三国"]),
         ("两晋隋唐", ["大唐", "隋唐", "大明", "大宋", "两宋元明", "两晋隋唐"]),
         ("抗战谍战", ["抗战", "谍战", "特工", "潜伏"]),
@@ -355,6 +395,40 @@ enum ContentTaxonomy {
         return false
     }
 
+    /// 判断某条性向规则是否匹配：分类字段直接认标签；简介字段区分无歧义专有词与需协同信号验证的模糊词。
+    private static func matchesOrientation(
+        _ rule: OrientationRule,
+        categoryText: String,
+        descText: String,
+        combined: String
+    ) -> Bool {
+        if rule.categoryKeywords.contains(where: { containsKeyword(categoryText, keyword: $0) }) {
+            return true
+        }
+        guard !descText.isEmpty else { return false }
+        if rule.strongDescKeywords.contains(where: { containsKeyword(descText, keyword: $0) }) {
+            return true
+        }
+        guard !rule.ambiguousDescKeywords.isEmpty else { return false }
+        var scrubbedDesc = descText
+        for phrase in rule.excludedDescPhrases where scrubbedDesc.contains(phrase) {
+            scrubbedDesc = scrubbedDesc.replacingOccurrences(of: phrase, with: " ")
+        }
+        guard rule.ambiguousDescKeywords.contains(where: { containsKeyword(scrubbedDesc, keyword: $0) }) else {
+            return false
+        }
+        return rule.cooccurrenceCues.contains(where: { containsKeyword(combined, keyword: $0) })
+    }
+
+    private static func subtagName(for orientation: ContentOrientation) -> String {
+        switch orientation {
+        case .pureLove: return "纯爱双男主"
+        case .yuri: return "百合双女主"
+        case .noCP: return "无CP"
+        case .matriarchy: return "女尊"
+        }
+    }
+
     private static let cacheLock = NSLock()
     private static var cache: [String: ContentTaxonomyResult] = [:]
 
@@ -407,26 +481,28 @@ enum ContentTaxonomy {
             }
         }
 
-        // 3. 独立性向 / CP 维度识别
+        // 3. 独立性向 / CP 维度识别（明确分类标签与简介协同证据分离）
         var orientations: Set<ContentOrientation> = []
-        for rule in orientationRules where rule.keywords.contains(where: { containsKeyword(combined, keyword: $0) }) {
+        for rule in orientationRules where matchesOrientation(rule, categoryText: categoryText, descText: descText, combined: combined) {
             orientations.insert(rule.orientation)
         }
+        /// 仅情感专向（纯爱/百合/女尊）代表言情/女频强信号；`noCP` 为中性取向，不单独决定言情题材或女频频道。
+        let hasRomanticOrientation = orientations.contains(where: \.requiresExplicitPreference)
 
         // 4. 晋江 / 长佩时空分类补齐（如「近代现代」「古色古香」「幻想未来」）
         if categoryText.contains("近代现代") || categoryText.contains("现代/") {
             let target: StandardGenre = (categoryText.contains("青春") || descText.contains("校园"))
                 ? .youthRomance
-                : ((!orientations.isEmpty || categoryText.contains("言情")) ? .romance : .urban)
+                : ((hasRomanticOrientation || categoryText.contains("言情")) ? .romance : .urban)
             genreScores[target] = max(genreScores[target] ?? 0, 0.85)
         }
         if categoryText.contains("古色古香") || categoryText.contains("古代/") {
-            let target: StandardGenre = (!orientations.isEmpty || categoryText.contains("言情") || descText.contains("宫斗"))
+            let target: StandardGenre = (hasRomanticOrientation || categoryText.contains("言情") || descText.contains("宫斗"))
                 ? .ancientRomance : .history
             genreScores[target] = max(genreScores[target] ?? 0, 0.85)
         }
         if categoryText.contains("幻想未来") || categoryText.contains("幻想/") {
-            let target: StandardGenre = (!orientations.isEmpty || categoryText.contains("言情")) ? .fantasyRomance : .scifi
+            let target: StandardGenre = (hasRomanticOrientation || categoryText.contains("言情")) ? .fantasyRomance : .scifi
             genreScores[target] = max(genreScores[target] ?? 0, 0.85)
         }
 
@@ -446,7 +522,8 @@ enum ContentTaxonomy {
             genreScores[.comic] = max(genreScores[.comic] ?? 0, 1.0)
         }
 
-        let hasExplicitFemaleCue = !orientations.isEmpty
+        let hasExplicitFemaleCue = hasRomanticOrientation
+            || categoryOnlyFemaleChannelCues.contains(where: { categoryText.contains($0) })
             || femaleChannelCues.contains(where: { combined.contains($0) })
         let hasExplicitMaleCue = maleChannelCues.contains(where: { combined.contains($0) })
 
@@ -476,14 +553,17 @@ enum ContentTaxonomy {
             channels[.male] = max(channels[.male] ?? 0, categoryText.contains("男频") || categoryText.contains("男生") ? 1.0 : 0.8)
         }
         if hasExplicitFemaleCue {
-            channels[.female] = max(channels[.female] ?? 0, (categoryText.contains("女频") || categoryText.contains("女生") || !orientations.isEmpty) ? 1.0 : 0.8)
+            channels[.female] = max(channels[.female] ?? 0, (categoryText.contains("女频") || categoryText.contains("女生") || hasRomanticOrientation) ? 1.0 : 0.8)
         }
 
         var subtags: [String] = []
-        subtags.reserveCapacity(6)
+        subtags.reserveCapacity(8)
+        for orientation in ContentOrientation.allCases where orientations.contains(orientation) {
+            subtags.append(subtagName(for: orientation))
+        }
         for entry in subtagCatalog where entry.keywords.contains(where: { containsKeyword(combined, keyword: $0) }) {
-            subtags.append(entry.name)
             if subtags.count >= 8 { break }
+            subtags.append(entry.name)
         }
 
         let result = ContentTaxonomyResult(channels: channels, genres: matches, subtags: subtags, orientations: orientations)
