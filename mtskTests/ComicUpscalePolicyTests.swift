@@ -19,11 +19,18 @@ struct ComicUpscalePolicyTests {
     }
 
     @Test func sharpEnoughSourceIsLeftAlone() {
+        // 长边 1600 已经超过显示需求 1284，竖版与横版都保持原样。
         #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 1092, height: 1600), demand: 1284,
                                                   isNativeUnavailable: false))
-        #expect(ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 1090, height: 1600), demand: 1284,
-                                                 isNativeUnavailable: false))
         #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 1600, height: 1092), demand: 1284,
+                                                  isNativeUnavailable: false))
+    }
+
+    /// 门槛判的是长边：1284 × 0.85 ≈ 1091.4，1080 在它之下要增强，1100 到它之上就保持原样。
+    @Test func fastTierThresholdIsMeasuredOnTheLongestSide() {
+        #expect(ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 1000, height: 1080), demand: 1284,
+                                                 isNativeUnavailable: false))
+        #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 1000, height: 1100), demand: 1284,
                                                   isNativeUnavailable: false))
     }
 
