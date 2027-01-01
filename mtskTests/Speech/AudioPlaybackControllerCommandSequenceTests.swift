@@ -58,8 +58,9 @@ struct AudioPlaybackControllerCommandSequenceTests {
         return url
     }
 
-    /// 当前环境是否无法观测真实系统语音的 `willSpeakRange` 逐字回调。
-    /// 模拟器不提供系统语音输出，可能整场收不到回调；真机已验证通过，属于测试环境限制而非产品回归。
+    /// 当前环境是否可能整场收不到系统语音的 `willSpeakRange` 逐字回调。
+    /// 只用于「首个信号未出现」这一种证据；已收到首信号之后的续报断言不受它影响。
+    /// 模拟器不提供系统语音输出，真机已验证通过，属测试环境限制而非产品回归。
     /// 判据取编译期模拟器条件而不是 `CI` 环境变量：`xcodebuild test` 不把 `SIMCTL_CHILD_*`
     /// 透传给测试宿主进程，工作流的 `SIMCTL_CHILD_CI` 从未生效（run 53124246088 即落在非 CI 分支）。
     private var cannotObserveSystemSpeechCallbacks: Bool {
@@ -195,12 +196,14 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(states == [true])
 
         // 等到真实 utterance 已开始回调逐字范围，而不是只凭同步标志位判断"在播"。
-        // 基线能力记录：main run 52989920070（2026-12-31）CI 模拟器全程无真实 range 回调；
-        // 同版本真机已验证通过。因此 CI 全程观测不到首个真实信号时把该断言记为已知问题，
-        // 非 CI 环境等不到信号仍按真实失败处理。
-        // 注意：模拟器无实时音频输出，可能在极短时间内一次性回调完整段语音（run 53003109446 起播即
-        // 收到 7 个范围、暂停/恢复后不再续报）。CI 下真实续报降级为已知问题（覆盖缺口，不算通过）；
-        // 非 CI 保留真实续报硬断言；范围门线本身另由下方可控合成器用例确定性覆盖。
+        // 下面按证据分三类，豁免互不复用：
+        // 1) 全程未观测到首个真实信号：模拟器无系统语音输出（基线 run 52989920070），属环境限制，
+        //    记为已知问题；真机等不到信号仍按真实失败处理。
+        // 2) 已观测到首信号，但起播阶段就回调完整段语音：模拟器无实时音频输出，可能在极短时间内
+        //    一次性回调完（run 53003109446 起播即 7 个范围），暂停时已无残余语音，
+        //    恢复后本就不该有新范围——本次运行不构成续报验收，记为覆盖缺口。
+        // 3) 已观测到首信号且仍有未回调内容：恢复后必须继续回调，任何环境超时都是真实回归（硬门禁）。
+        // 范围门线与时序本身另由下方可控合成器用例确定性覆盖。
         let firstRangeObserved = await waitUntil(
             "系统语音开始回调范围",
             timeout: 20.0,
@@ -210,7 +213,7 @@ struct AudioPlaybackControllerCommandSequenceTests {
             #expect(!ranges.isEmpty)
             #expect(ranges.allSatisfy { $0.location >= 42 })
         } else if cannotObserveSystemSpeechCallbacks {
-            withKnownIssue("CI 模拟器无系统语音逐字回调（真机已验证通过）", isIntermittent: true) {
+            withKnownIssue("环境未能观测系统语音逐字回调（模拟器限制，真机已验证通过）", isIntermittent: true) {
                 #expect(!ranges.isEmpty)
             }
         } else {
@@ -232,29 +235,33 @@ struct AudioPlaybackControllerCommandSequenceTests {
         #expect(controller.isPlaying)
         #expect(states == [true, false, true])
         if firstRangeObserved {
-            // 非 CI：真实起播已观测到信号，恢复后必须继续收到逐字范围，超时即真实回归（硬门禁）。
-            // CI：模拟器无实时音频输出，整段语音可能瞬间回调完导致恢复后无新增范围
-            // （基线 run 53003109446：起播 7 个恢复仍 7）；此时记为已知问题并明确标记为覆盖缺口，
-            // 不等于真实续报通过；发布前须用当前签名候选真机验证实际朗读与暂停后恢复。
-            let resumedWithRanges = await waitUntil(
-                "恢复后继续收到后续范围",
-                recordTimeoutIssue: false
-            ) { ranges.count > rangesAtPause }
-            if resumedWithRanges {
-                #expect(ranges.count > rangesAtPause)
-            } else if cannotObserveSystemSpeechCallbacks {
+            // 用「已回调范围是否覆盖全文」区分无残余语音与有内容却收不到续报：
+            // 后者是真实回归，不再按环境降级，模拟器与真机同为硬断言。
+            // NSRange 以 UTF-16 计长，全文长度按 NSString 取，避免与 Character 计数混用。
+            let utteranceLength = (longText as NSString).length
+            let deliveredTail = ranges.last.map { $0.location + $0.length - 42 } ?? 0
+            if deliveredTail >= utteranceLength {
+                // 模拟器无实时音频输出，起播阶段就可能回调完整段（基线 run 53003109446 起播即 7 个范围），
+                // 暂停时已无残余语音，恢复后本不该有新范围。本次运行覆盖不到真实续报，记为覆盖缺口；
+                // 不等于续报通过，发布前须用当前签名候选真机验证实际朗读与暂停后恢复。
                 withKnownIssue(
-                    "CI 模拟器无法验证真实系统语音暂停恢复续报（覆盖缺口，需当前签名候选真机验证）",
+                    "起播阶段已回调完整段语音，本次运行无法覆盖暂停后真实续报（覆盖缺口，需真机验证）",
                     isIntermittent: true
                 ) {
                     #expect(ranges.count > rangesAtPause)
                 }
             } else {
-                Issue.record("等待超时：恢复后继续收到后续范围")
+                let resumedWithRanges = await waitUntil(
+                    "恢复后继续收到后续范围",
+                    recordTimeoutIssue: false
+                ) { ranges.count > rangesAtPause }
+                if !resumedWithRanges {
+                    Issue.record("等待超时：恢复后继续收到后续范围（仍有未回调内容，属真实回归）")
+                }
                 #expect(ranges.count > rangesAtPause)
             }
         } else if cannotObserveSystemSpeechCallbacks {
-            withKnownIssue("CI 模拟器全程无系统语音逐字回调（覆盖缺口，基线 run 52989920070；需真机验证）", isIntermittent: true) {
+            withKnownIssue("环境全程无系统语音逐字回调（覆盖缺口，需真机验证）", isIntermittent: true) {
                 #expect(ranges.count > rangesAtPause)
             }
         } else {
