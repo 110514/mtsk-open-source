@@ -94,24 +94,34 @@ enum BookTasteProfileBuilder {
         profile.version = BookRecommendationPreference.profileVersion
         profile.updatedAt = now
 
+        var channelWeights: [String: Double] = [:]
+        var subtagWeights: [String: Double] = [:]
         let ranked = books.values.sorted { $0.weight > $1.weight }
         for entry in ranked {
             guard entry.weight > 0.01 else { continue }
             // 本地分类优先（book_category 表回填，键为归一化书名+作者）；
             // 无本地分类的老数据回退候选池反查，不丢已有画像信号。
             let localKey = normalizeTitle(entry.title) + "\u{1F}" + normalizeTitle(entry.author)
+            let taxonomy: ContentTaxonomyResult
             let matches: [(name: String, confidence: Double)]
             if let localCategory = localCategories[localKey] {
-                matches = BookRecommendationGenre.match(category: localCategory)
+                taxonomy = ContentTaxonomy.classify(category: localCategory)
             } else {
                 var matched = candidateByTitle[normalizeTitle(entry.title)]
                 if matched == nil, !entry.author.isEmpty {
                     matched = candidateByAuthor[entry.author.lowercased()]
                 }
-                matches = BookRecommendationGenre.match(category: matched?.category, description: matched?.desc)
+                taxonomy = ContentTaxonomy.classify(category: matched?.category, description: matched?.desc, sourceType: matched?.sourceType)
             }
+            matches = ContentTaxonomy.legacyGenres(from: taxonomy)
             for match in matches {
                 profile.genreWeights[match.name, default: 0] += entry.weight * match.confidence
+            }
+            for (channel, confidence) in taxonomy.channels {
+                channelWeights[channel.rawValue, default: 0] += entry.weight * confidence
+            }
+            for tag in taxonomy.subtags {
+                subtagWeights[tag, default: 0] += entry.weight * 0.7
             }
             if !entry.author.isEmpty {
                 profile.authorWeights[entry.author, default: 0] += entry.weight * 0.8
@@ -124,6 +134,12 @@ enum BookTasteProfileBuilder {
 
         // 收敛到 Top N，避免画像无限膨胀。
         profile.genreWeights = Dictionary(uniqueKeysWithValues: profile.genreWeights.sorted { $0.value > $1.value }.prefix(8).map { ($0.key, $0.value) })
+        if !channelWeights.isEmpty {
+            profile.channelWeights = Dictionary(uniqueKeysWithValues: channelWeights.sorted { $0.value > $1.value }.prefix(6).map { ($0.key, $0.value) })
+        }
+        if !subtagWeights.isEmpty {
+            profile.subtagWeights = Dictionary(uniqueKeysWithValues: subtagWeights.sorted { $0.value > $1.value }.prefix(16).map { ($0.key, $0.value) })
+        }
         profile.authorWeights = Dictionary(uniqueKeysWithValues: profile.authorWeights.sorted { $0.value > $1.value }.prefix(12).map { ($0.key, $0.value) })
         profile.mediaWeights = Dictionary(uniqueKeysWithValues: profile.mediaWeights.sorted { $0.value > $1.value }.prefix(5).map { ($0.key, $0.value) })
         profile.representativeTitles = Array(ranked.prefix(6).map(\.title))

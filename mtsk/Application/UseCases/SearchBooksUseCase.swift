@@ -244,13 +244,15 @@ enum SearchSchedulingPolicy {
         return picked
     }
 
-    /// 排序：权重 → 用过的次数 → 名字；连续失败到阈值的源（站点管理里已标红）整体排到最后，
-    /// 只是晚点轮到，不跳过——要不要停用由用户决定。
+    /// 排序：连续失败到阈值的源（站点管理里已标红）整体排到最后，只是晚点轮到，不跳过。
+    /// 传入 `effectiveScores` 时由 `EffectiveSourceScore` 主导排队（客观测信誉 + 用户亲和 + 镜像折叠，
+    /// 写源人 weight 退化为 0...1 同分微调）；未传入时保持原比较器供纯逻辑单测使用。
     static func rank<Source: SearchRankable>(
         _ sources: [Source],
         usage: [String: Int],
         flagged: Set<String> = [],
-        latencies: [String: Int] = [:]
+        latencies: [String: Int] = [:],
+        effectiveScores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [:]
     ) -> [Source] {
         // Normalize once per source, rather than rematerializing a full source
         // (including its scripts) for every sort comparison.
@@ -260,10 +262,14 @@ enum SearchSchedulingPolicy {
                 alias: $0.searchRankAlias,
                 weight: $0.searchRankWeight,
                 flagged: flagged.contains($0.searchRankAlias),
-                speed: SourceLatencyPolicy.speed(for: latencies[$0.searchRankAlias]).rawValue
+                speed: SourceLatencyPolicy.speed(for: latencies[$0.searchRankAlias]).rawValue,
+                effective: effectiveScores[$0.searchRankAlias]
             )
         }.sorted {
             if $0.flagged != $1.flagged { return !$0.flagged }
+            if let lhsScore = $0.effective, let rhsScore = $1.effective {
+                return SourceIntelligenceScorer.isPreferred(lhsScore, over: rhsScore)
+            }
             // 慢源仍会跑，只是晚点排队：一个慢站不该长期占住前面的并发名额。
             if $0.speed != $1.speed { return $0.speed < $1.speed }
             if $0.weight != $1.weight { return $0.weight > $1.weight }
@@ -296,6 +302,7 @@ struct SearchBooksUseCase {
     /// Set by the container; per-search summaries land in exports when present.
     private let appLogger: AppLogger?
     private let progressRepository: (any ProgressRepositoryProtocol)?
+    private let readingStatsRepository: (any ReadingStatsRepositoryProtocol)?
     private let userDefaults: UserDefaults
     /// 累计每个源的连续失败次数，供站点管理页标出「搜索屡次失败」。nil 时不记账。
     private let healthStore: SourceSearchHealthStore?
@@ -314,6 +321,7 @@ struct SearchBooksUseCase {
         deduplicator: SearchResultDeduplicator,
         appLogger: AppLogger? = nil,
         progressRepository: (any ProgressRepositoryProtocol)? = nil,
+        readingStatsRepository: (any ReadingStatsRepositoryProtocol)? = nil,
         userDefaults: UserDefaults = .standard,
         healthStore: SourceSearchHealthStore? = nil,
         mirrorStore: SourceMirrorStore? = nil,
@@ -326,6 +334,7 @@ struct SearchBooksUseCase {
         self.deduplicator = deduplicator
         self.appLogger = appLogger
         self.progressRepository = progressRepository
+        self.readingStatsRepository = readingStatsRepository
         self.userDefaults = userDefaults
         self.healthStore = healthStore
         self.mirrorStore = mirrorStore
@@ -443,19 +452,47 @@ struct SearchBooksUseCase {
 
         let executionPool = try filterSources(enabledSources, for: scope)
         let isSingleSourceSearch = scope.isSingleSource
+        let prioritizeUsedSources = userDefaults.object(forKey: "search.prioritizeUsedSources") as? Bool != false
         var usage: [String: Int] = [:]
-        if userDefaults.object(forKey: "search.prioritizeUsedSources") as? Bool != false,
-           let history = try? await progressRepository?.fetchAll(limit: 2_000) {
-            for entry in history {
-                if let sourceID = entry.locator?.sourceID, !sourceID.isEmpty {
-                    usage[sourceID, default: 0] += 1
-                }
+        var usageByAlias: [String: RecentSourceUsage] = [:]
+        var durationByAlias: [String: SourceDurationTotal] = [:]
+        if prioritizeUsedSources {
+            if let recentUsage = try? await progressRepository?.fetchRecentSourceUsage(limit: 2_000) {
+                usageByAlias = recentUsage
+                usage = recentUsage.mapValues(\.usageCount)
+            }
+            if let readingStatsRepository {
+                let calendar = Calendar.current
+                let now = Date()
+                let dayKeys = (0..<90).compactMap { calendar.date(byAdding: .day, value: -$0, to: now) }
+                    .map { ReadingSessionTiming.dayKey(for: $0, calendar: calendar) }
+                durationByAlias = (try? await readingStatsRepository.fetchSourceDurationTotals(dayKeys: dayKeys)) ?? [:]
             }
         }
         try Task.checkCancellation()
         let latencies = latencyStore.latencies(for: executionPool.map(\.alias))
+        let effectiveScores = SourceIntelligenceLiveScores.scores(
+            for: executionPool.map {
+                SourceIntelligenceLiveScores.EntryInput(
+                    alias: $0.alias,
+                    rawWeight: $0.weight,
+                    latencyMsOverride: latencies[$0.alias]
+                )
+            },
+            usageByAlias: usageByAlias,
+            durationByAlias: durationByAlias,
+            affinityEnabled: prioritizeUsedSources,
+            defaults: userDefaults,
+            healthStore: healthStore ?? .shared,
+            latencyStore: latencyStore,
+            mirrorStore: mirrorStore ?? .shared
+        )
         let rankedAll = SearchSchedulingPolicy.rank(
-            executionPool, usage: usage, flagged: healthStore?.flaggedAliases() ?? [], latencies: latencies
+            executionPool,
+            usage: usage,
+            flagged: healthStore?.flaggedAliases() ?? [],
+            latencies: latencies,
+            effectiveScores: effectiveScores
         )
             .filter { !excludingSourceIDs.contains($0.alias) }
         // 推荐聚合传 maxTargetSources 时采样一窗源；普通搜索不传、行为不变。
@@ -488,6 +525,9 @@ struct SearchBooksUseCase {
                     )
                 },
                 healthScore: { candidate in
+                    if let effective = effectiveScores[candidate.alias] {
+                        return min(1.0, max(0.0, effective.totalScore / 130.0))
+                    }
                     let record = health[candidate.alias]
                     return SourceHealthScore.score(
                         consecutiveFailures: record?.consecutiveFailures ?? 0,
@@ -502,7 +542,8 @@ struct SearchBooksUseCase {
                     )
                 },
                 isWebView: { $0.usesWebViewForSearch },
-                lastFailureAt: { health[$0.alias]?.lastFailureAt }
+                lastFailureAt: { health[$0.alias]?.lastFailureAt },
+                sampleCount: { health[$0.alias]?.sampleCount ?? 0 }
             )
         } else {
             rankedSources = rankedAll
@@ -569,6 +610,7 @@ struct SearchBooksUseCase {
         var earlyStopReason: String?
         let earlyStopFlag = SearchEarlyStopFlag()
         var mirrorSignatures: [String: String] = [:]
+        var searchMetadataBatch: [String: [SearchBookItem]] = [:]
         /// 截止时仍在飞且已跑满大半个截止期的慢源（候选 + 已耗时）：
         /// 任务组 break 后子任务的 [skipped] 结果被丢弃，这里在 break 前
         /// 登记，组外合成 [slow] 报告记健康账 + 负缓存。候选够量早停
@@ -813,6 +855,10 @@ struct SearchBooksUseCase {
                 }
                 if !result.items.isEmpty {
                     hasAnySuccess = true
+                    let isCachedReport = (result.report.message ?? "").hasPrefix("[cached")
+                    if searchPage == 1, !isCachedReport, !isSkipped {
+                        searchMetadataBatch[result.report.sourceID] = result.items
+                    }
                 }
                 if !firstResultLogged, !filtered.isEmpty {
                     firstResultLogged = true
@@ -927,6 +973,14 @@ struct SearchBooksUseCase {
         if searchPage == 1, hasAnySuccess {
             healthStore?.record(reports: allReports)
             mirrorStore?.record(signatures: mirrorSignatures)
+            if !searchMetadataBatch.isEmpty {
+                SourceExecutionSignalsStore.shared.recordSearchMetadataBatch(searchMetadataBatch)
+                SourceTaxonomyStore.shared.recordRuntimeOutputsBatch(
+                    searchMetadataBatch.mapValues { items in
+                        items.prefix(20).map { (category: $0.category, desc: $0.desc, sourceType: $0.sourceType) }
+                    }
+                )
+            }
         }
 
         if let appLogger {

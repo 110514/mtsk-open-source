@@ -320,6 +320,12 @@ struct FetchChapterListUseCase {
             let result = try await workflow.catalog(source: source, url: chapterListURL, book: normalizedContext)
             let normalizedChapters = result.0
             trace?.mark("catalogRemoteReady", count: normalizedChapters.count)
+            SourceExecutionSignalsStore.shared.recordStageOutcome(
+                alias: sourceID,
+                stage: .catalog,
+                succeeded: result.1.success && !normalizedChapters.isEmpty,
+                message: result.1.message
+            )
             if let preservationReason = cachedCatalogPreservationReason(
                 cachedChapters: normalizedCachedChapters,
                 cachedLooksIncomplete: cachedLooksIncomplete,
@@ -380,6 +386,14 @@ struct FetchChapterListUseCase {
             }
             return (normalizedChapters, result.1)
         } catch {
+            if !(error is CancellationError), !Task.isCancelled {
+                SourceExecutionSignalsStore.shared.recordStageOutcome(
+                    alias: sourceID,
+                    stage: .catalog,
+                    succeeded: false,
+                    message: error.localizedDescription
+                )
+            }
             if let normalizedCachedChapters, !cachedLooksIncomplete, !normalizedCachedChapters.isEmpty {
                 return (
                     normalizedCachedChapters,

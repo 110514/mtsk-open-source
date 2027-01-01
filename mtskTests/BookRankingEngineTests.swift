@@ -75,23 +75,28 @@ final class BookRankingEngineTests: XCTestCase {
         }
     }
 
-    /// 无画像时退化为稳定的热度榜单排序。
+    /// 无画像时退化为基于真实榜单名次（rankingRanks）与独立站点数的稳定热度排序；假 weight 不再加分。
     func testNoProfileFallsBackToHotRanking() {
-        let candidates = [
-            makeItem(0, category: "玄幻", weight: 10),
-            makeItem(1, category: "科幻", weight: 99),
-            makeItem(2, category: "历史", weight: 50)
+        let lowRankFakeHeavy = makeItem(0, category: "玄幻", weight: 9_999)
+        let topRanked = makeItem(1, category: "科幻", weight: 0)
+        let midRanked = makeItem(2, category: "历史", weight: 10)
+        let ranks: [String: Int] = [
+            BookRankingEngine.feedbackKey(for: topRanked): 1,
+            BookRankingEngine.feedbackKey(for: midRanked): 5,
+            BookRankingEngine.feedbackKey(for: lowRankFakeHeavy): 30
         ]
         let result = BookRankingEngine.rank(
-            candidates: candidates,
+            candidates: [lowRankFakeHeavy, topRanked, midRanked],
             profile: nil,
             excludedTitles: [],
             dismissedIDs: [],
-            limit: 10
+            limit: 10,
+            rankingRanks: ranks
         )
         XCTAssertEqual(result.count, 3)
         XCTAssertEqual(result.first?.item.bookName, "测试书 1")
         XCTAssertEqual(result.last?.item.bookName, "测试书 0")
+        XCTAssertEqual(result.first?.scoreBreakdown?.listRank, 1)
     }
 
     /// 曝光多次未点击的书被衰减，点击过的不罚，冷却后恢复。
@@ -99,20 +104,24 @@ final class BookRankingEngineTests: XCTestCase {
         let now = Date()
         let stale = makeItem(0, category: "玄幻", weight: 60, bookName: "常曝光", author: "甲")
         let fresh = makeItem(1, category: "科幻", weight: 50, sourceID: "fresh-source", bookName: "新面孔", author: "乙")
+        let ranks: [String: Int] = [
+            BookRankingEngine.feedbackKey(for: stale): 2,
+            BookRankingEngine.feedbackKey(for: fresh): 4
+        ]
         var feedback = RecommendationFeedback.empty
         feedback.exposures[BookRankingEngine.feedbackKey(for: stale)] =
             RecommendationExposure(count: 5, lastExposedAt: now, clicked: false)
 
         let decayed = BookRankingEngine.rank(
             candidates: [stale, fresh], profile: nil, excludedTitles: [], dismissedIDs: [],
-            limit: 10, feedback: feedback, now: now
+            limit: 10, feedback: feedback, rankingRanks: ranks, now: now
         )
         XCTAssertEqual(decayed.first?.item.bookName, "新面孔")
 
         feedback.exposures[BookRankingEngine.feedbackKey(for: stale)]?.clicked = true
         let clicked = BookRankingEngine.rank(
             candidates: [stale, fresh], profile: nil, excludedTitles: [], dismissedIDs: [],
-            limit: 10, feedback: feedback, now: now
+            limit: 10, feedback: feedback, rankingRanks: ranks, now: now
         )
         XCTAssertEqual(clicked.first?.item.bookName, "常曝光")
 
@@ -120,11 +129,11 @@ final class BookRankingEngineTests: XCTestCase {
             RecommendationExposure(count: 5, lastExposedAt: now.addingTimeInterval(-60 * 86_400), clicked: false)
         let cooled = BookRankingEngine.rank(
             candidates: [stale, fresh], profile: nil, excludedTitles: [], dismissedIDs: [],
-            limit: 10, feedback: feedback, now: now
+            limit: 10, feedback: feedback, rankingRanks: ranks, now: now
         )
         let staleScore = cooled.first { $0.item.bookName == "常曝光" }?.score ?? 0
         let freshScore = cooled.first { $0.item.bookName == "新面孔" }?.score ?? 0
-        XCTAssertEqual(staleScore, freshScore, accuracy: 0.1)
+        XCTAssertGreaterThan(staleScore, freshScore - 0.1)
     }
 
     /// 不感兴趣产生作者 / 题材级负权重，30 天后疲劳消退。
@@ -189,8 +198,13 @@ final class BookRankingEngineTests: XCTestCase {
             makeItem($0, category: "玄幻", weight: 100 - $0, sourceID: "src-\($0)", bookName: "高产书 \($0)", author: "高产作者")
         }
         let other = makeItem(9, category: "科幻", weight: 60, sourceID: "src-x", bookName: "他人书", author: "其他作者")
+        var ranks: [String: Int] = [BookRankingEngine.feedbackKey(for: other): 5]
+        for (idx, item) in prolific.enumerated() {
+            ranks[BookRankingEngine.feedbackKey(for: item)] = idx + 1
+        }
         let result = BookRankingEngine.rank(
-            candidates: prolific + [other], profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10
+            candidates: prolific + [other], profile: nil, excludedTitles: [], dismissedIDs: [],
+            limit: 10, rankingRanks: ranks
         )
         XCTAssertEqual(result.count, 5)
         let otherIndex = result.firstIndex { $0.item.bookName == "他人书" } ?? 99
@@ -337,20 +351,22 @@ final class BookRankingEngineTests: XCTestCase {
             (.personalized, "玄幻"), (.popular, "玄幻"), (.personalized, "玄幻")
         ]
         var lanes: [String: RecommendationLane] = [:]
+        var ranks: [String: Int] = [:]
         let candidates = layout.enumerated().map { index, entry in
             let item = makeItem(
                 index, category: entry.category, weight: 200 - index * 10,
                 sourceID: "q-\(index)", bookName: "配额书 \(index)", author: "作者Q\(index)"
             )
             lanes[item.id] = entry.lane
+            ranks[BookRankingEngine.feedbackKey(for: item)] = index + 1
             return item
         }
-        // 只保留热度信号且无 jitter，排序顺序由权重固定。
+        // 只保留真榜单名次热度信号且无 jitter，排序顺序由 rankingRanks 严格递减固定。
         var weights = BookRankingWeights()
         weights.genre = 0
         weights.author = 0
         weights.media = 0
-        weights.heat = 1
+        weights.rankingHeat = 1
         weights.originCount = 0
         weights.jitterPersonalized = 0
         weights.jitterPlain = 0
@@ -358,7 +374,7 @@ final class BookRankingEngineTests: XCTestCase {
         weights.freshness = 0
         let result = BookRankingEngine.rank(
             candidates: candidates, profile: nil, excludedTitles: [], dismissedIDs: [],
-            limit: 12, weights: weights, lanes: lanes
+            limit: 12, weights: weights, lanes: lanes, rankingRanks: ranks
         )
         XCTAssertEqual(result.count, 12)
         XCTAssertEqual(Set(result.map(\.item.id)).count, 12)
@@ -684,5 +700,85 @@ final class BookRankingEngineTests: XCTestCase {
             limit: 10
         )
         XCTAssertEqual(normal.count, 10)
+    }
+
+    func testFakeWeightAddsZeroHeatAndUniqueOriginsCollapseMirrors() {
+        let a = makeItem(0, category: "玄幻", weight: 0, bookName: "低权重书", author: "作者甲")
+        let b = makeItem(1, category: "玄幻", weight: 99_999, bookName: "高权重假热书", author: "作者乙")
+        let ranked = BookRankingEngine.rank(
+            candidates: [a, b], profile: nil, excludedTitles: [], dismissedIDs: [], seed: 0, limit: 10
+        )
+        let scoreA = ranked.first { $0.item.bookName == "低权重书" }?.scoreBreakdown?.trueHeat ?? -1
+        let scoreB = ranked.first { $0.item.bookName == "高权重假热书" }?.scoreBreakdown?.trueHeat ?? -1
+        XCTAssertEqual(scoreA, scoreB, accuracy: 0.0001)
+
+        let mirrored = SearchBookItem(
+            sourceID: "m1", sourceName: "M1", sourceType: "text", weight: 0,
+            bookName: "镜像书", author: "作者丙", detailUrl: "https://m1.test/b",
+            url: nil, cover: nil, desc: nil, category: "玄幻", status: nil,
+            lastChapterTitle: nil, wordCount: nil, origins: ["m1", "m2", "m3", "real"]
+        )
+        let count = BookRankingEngine.uniqueOriginCount(
+            for: mirrored,
+            mirrorGroupByAlias: ["m1": "g1", "m2": "g1", "m3": "g1"]
+        )
+        XCTAssertEqual(count, 2)
+    }
+
+    func testQuickBouncePenaltyAndTopKAuthorRotation() {
+        let now = Date()
+        let bounced = makeItem(0, category: "玄幻", bookName: "秒退书", author: "甲")
+        let normal = makeItem(1, category: "玄幻", bookName: "正常书", author: "乙")
+        var feedback = RecommendationFeedback.empty
+        feedback.quickBounces[BookRankingEngine.feedbackKey(for: bounced)] = now
+        let ranked = BookRankingEngine.rank(
+            candidates: [bounced, normal], profile: nil, excludedTitles: [], dismissedIDs: [],
+            limit: 10, feedback: feedback, now: now
+        )
+        XCTAssertEqual(ranked.first?.item.bookName, "正常书")
+
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["玄幻": 5.0]
+        profile.authorWeights = ["作者A": 5.0, "作者B": 4.5, "作者C": 4.0]
+        profile.subtagWeights = ["克苏鲁": 5.0]
+        profile.representativeTitles = ["代表作"]
+        let r0 = RecommendationKeywordPlanner.planRoutes(profile: profile, historyKeywords: [], historyCount: 10, rotation: 0)
+        let r1 = RecommendationKeywordPlanner.planRoutes(profile: profile, historyKeywords: [], historyCount: 10, rotation: 1)
+        XCTAssertNotEqual(r0.map(\.keyword), r1.map(\.keyword))
+    }
+
+    func testScoreBreakdownDoesNotBreakDisplayEquality() {
+        let item = makeItem(0, category: "奇幻", bookName: "展示平等书", author: "甲")
+        let lhs = RecommendedBook(item: item, score: 1.0, reason: "热门 · 奇幻", genre: "奇幻", mediaKind: .text, scoreBreakdown: nil)
+        let rhs = RecommendedBook(
+            item: item, score: 2.5, reason: "热门 · 奇幻", genre: "奇幻", mediaKind: .text,
+            scoreBreakdown: BookScoreBreakdown(
+                taste: 1, trueHeat: 0.5, sourceExperience: 0.2, metadataFreshness: 0.8,
+                negativePenalty: 0, matchedSubtag: "克苏鲁", listRank: 2, uniqueOriginCount: 3, subtags: ["克苏鲁"]
+            )
+        )
+        XCTAssertTrue(lhs.isDisplayEqual(to: rhs))
+    }
+
+    func testChannelFilterAndExplorationPresetQuotas() {
+        let maleBook = makeItem(0, category: "玄幻", bookName: "男频书", author: "甲")
+        let femaleBook = makeItem(1, category: "古言宫斗", bookName: "女频书", author: "乙")
+        let rankingKey = BookRankingEngine.feedbackKey(for: maleBook)
+
+        let femaleOnly = BookRankingEngine.rank(
+            candidates: [maleBook, femaleBook], profile: nil, excludedTitles: [], dismissedIDs: [],
+            channelFilter: .female, limit: 10
+        )
+        XCTAssertEqual(femaleOnly.map(\.item.bookName), ["女频书"])
+
+        let rankingOnly = BookRankingEngine.rank(
+            candidates: [maleBook, femaleBook], profile: nil, excludedTitles: [], dismissedIDs: [],
+            channelFilter: .ranking, limit: 10, rankingKeys: [rankingKey]
+        )
+        XCTAssertEqual(rankingOnly.map(\.item.bookName), ["男频书"])
+
+        XCTAssertEqual(RecommendationExplorationPreset.focused.quota.personalized, 0.7, accuracy: 0.001)
+        XCTAssertEqual(RecommendationExplorationPreset.balanced.quota, .default)
+        XCTAssertEqual(RecommendationExplorationPreset.adventurous.quota.explore, 0.5, accuracy: 0.001)
     }
 }

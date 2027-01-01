@@ -348,18 +348,55 @@ func makeAlternativeSources(
         output.append(source)
     }
 
-    return sortedAlternativeSources(output)
+    let liveScores = SourceIntelligenceLiveScores.scores(
+        for: output.map {
+            SourceIntelligenceLiveScores.EntryInput(
+                alias: $0.sourceID,
+                rawWeight: $0.weight,
+                latencyMsOverride: $0.respondTimeMs,
+                manualSourceScoreOverride: $0.sourceScore
+            )
+        },
+        useConfirmedManualTier: true,
+        latencyStore: latencyStore,
+        scoreStore: scoreStore
+    )
+    return sortedAlternativeSources(output, effectiveScores: liveScores)
 }
 
-/// 换源候选排序（移植 Legado ChangeBookSourceViewModel 的比较器，并补上慢源适配）：
-/// 书评分 → 书源总分 → 匹配度 → 响应快慢 → 响应耗时 → 手动顺序 → 书源权重 → 书源名。
-/// 手动顺序只在权重一级生效，不压过书评分、源总分与匹配度。
-///
-/// 用户的「好源」评分仍然最高优先；同样好、同样匹配的候选之间，加载快的排前面。
-/// 没有耗时数据的源按「正常」处理，不会因为刚启动就被压到末尾。
-func sortedAlternativeSources(_ sources: [AlternativeSource]) -> [AlternativeSource] {
+/// 换源候选排序：
+/// 单书手动好差评（bookScore）→ 匹配度（matchScore）始终最高优先；
+/// 传入 `effectiveScores` 时（线上换源入口），后续按 `EffectiveSourceScore`（客观信誉 + 个人亲和 +
+/// 已确认手排层级 + 响应速度 + 换源净胜，写源人 weight 退化为 0...1 同分微调）排序；
+/// 未传入时保持既有确定性顺序（供纯逻辑单测使用）。
+func sortedAlternativeSources(
+    _ sources: [AlternativeSource],
+    effectiveScores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [:]
+) -> [AlternativeSource] {
     sources.sorted { lhs, rhs in
         if lhs.bookScore != rhs.bookScore { return lhs.bookScore > rhs.bookScore }
+        if !effectiveScores.isEmpty {
+            if lhs.matchScore != rhs.matchScore { return lhs.matchScore > rhs.matchScore }
+            if let ls = effectiveScores[lhs.sourceID], let rs = effectiveScores[rhs.sourceID] {
+                if ls.isDead != rs.isDead { return !ls.isDead }
+                if ls.priorityTier != rs.priorityTier { return ls.priorityTier > rs.priorityTier }
+                if ls.priorityTier == 1 {
+                    let lhsOrder = lhs.customOrder ?? Int.max
+                    let rhsOrder = rhs.customOrder ?? Int.max
+                    if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
+                }
+                if abs(ls.totalScore - rs.totalScore) > 0.001 { return ls.totalScore > rs.totalScore }
+                if ls.speedTier != rs.speedTier { return ls.speedTier.rawValue < rs.speedTier.rawValue }
+                if let lhsMs = lhs.respondTimeMs, let rhsMs = rhs.respondTimeMs, lhsMs != rhsMs {
+                    return lhsMs < rhsMs
+                }
+                let lhsOrder = lhs.customOrder ?? Int.max
+                let rhsOrder = rhs.customOrder ?? Int.max
+                if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
+                if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
+                return lhs.sourceName < rhs.sourceName
+            }
+        }
         if lhs.sourceScore != rhs.sourceScore { return lhs.sourceScore > rhs.sourceScore }
         if lhs.matchScore != rhs.matchScore { return lhs.matchScore > rhs.matchScore }
         let lhsSpeed = SourceLatencyPolicy.speed(for: lhs.respondTimeMs).rawValue
@@ -376,12 +413,24 @@ func sortedAlternativeSources(_ sources: [AlternativeSource]) -> [AlternativeSou
     }
 }
 
-/// 搜索结果里同一本书的多个来源排序：与换源列表同一套规则
-/// （书评分 → 书源总分 → 书源权重 → 书源名），评过"好源"的来源排在前面。
+/// 搜索结果里同一本书的多个来源排序：
+/// 单书手动好差评（bookScore）绝对优先，其后由 `EffectiveSourceScore` 主导排序
+/// （消除外部写源人假高 weight 霸占前排）。
 func sortedSearchOrigins(
     _ items: [SearchBookItem],
-    scoreStore: SourceScoreStore = .shared
+    scoreStore: SourceScoreStore = .shared,
+    effectiveScores: [String: SourceIntelligenceScorer.EffectiveSourceScore]? = nil
 ) -> [SearchBookItem] {
+    let resolvedScores = effectiveScores ?? SourceIntelligenceLiveScores.scores(
+        for: items.map {
+            SourceIntelligenceLiveScores.EntryInput(
+                alias: $0.sourceID,
+                rawWeight: $0.weight,
+                manualSourceScoreOverride: scoreStore.sourceScore(origin: $0.sourceID)
+            )
+        },
+        scoreStore: scoreStore
+    )
     func scores(_ item: SearchBookItem) -> (book: Int, source: Int) {
         (
             scoreStore.bookScore(origin: item.sourceID, name: item.bookName, author: item.author ?? ""),
@@ -389,9 +438,12 @@ func sortedSearchOrigins(
         )
     }
     return items
-        .map { (item: $0, scores: scores($0)) }
+        .map { (item: $0, scores: scores($0), effective: resolvedScores[$0.sourceID]) }
         .sorted { lhs, rhs in
             if lhs.scores.book != rhs.scores.book { return lhs.scores.book > rhs.scores.book }
+            if let ls = lhs.effective, let rs = rhs.effective {
+                return SourceIntelligenceScorer.isPreferred(ls, over: rs)
+            }
             if lhs.scores.source != rhs.scores.source { return lhs.scores.source > rhs.scores.source }
             if lhs.item.weight != rhs.item.weight { return lhs.item.weight > rhs.item.weight }
             return lhs.item.sourceName < rhs.item.sourceName
@@ -413,13 +465,26 @@ extension Array where Element == AlternativeSource {
             score: score
         )
         let newSourceScore = scoreStore.sourceScore(origin: source.sourceID)
-        return sortedAlternativeSources(map { candidate in
+        let updated = map { candidate in
             guard candidate.sourceID == source.sourceID else { return candidate }
             return candidate.withBookScore(
                 candidate.id == source.id ? score : candidate.bookScore,
                 sourceScore: newSourceScore
             )
-        })
+        }
+        let liveScores = SourceIntelligenceLiveScores.scores(
+            for: updated.map {
+                SourceIntelligenceLiveScores.EntryInput(
+                    alias: $0.sourceID,
+                    rawWeight: $0.weight,
+                    latencyMsOverride: $0.respondTimeMs,
+                    manualSourceScoreOverride: $0.sourceScore
+                )
+            },
+            useConfirmedManualTier: true,
+            scoreStore: scoreStore
+        )
+        return sortedAlternativeSources(updated, effectiveScores: liveScores)
     }
 }
 

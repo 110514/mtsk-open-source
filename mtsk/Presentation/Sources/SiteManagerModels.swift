@@ -102,3 +102,45 @@ enum SiteReplicaGroupFilter: Hashable {
         }
     }
 }
+
+/// 书源管理页排序模式：二选一（默认 `.manual` 保持老用户手动顺序，点「手动排序」同时可拖拽调整）。
+enum SiteManagerSortMode: String, CaseIterable, Identifiable, Sendable {
+    static let storageKey = "site_manager_sort_mode"
+
+    case quality
+    case manual
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .manual: return String(localized: "手动排序")
+        case .quality: return String(localized: "按质量排序")
+        }
+    }
+}
+
+/// 书源管理页「状态与类型」客观筛选项（精简为高价值维护维度，不与用户分组冲突）。
+enum SiteReplicaSmartFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case highQuality = "主力高分"
+    case discoverOnly = "仅发现"
+    case mirrorGroup = "同站镜像"
+    case failing = "屡次失败"
+
+    var id: String { rawValue }
+}
+
+/// 书源列表行第二行展示的结构化元数据（状态圆点 + 精简文本），避免 Cell 内重复拼装与字符串解析。
+struct SiteManagerRowMeta: Equatable, Sendable {
+    enum StatusTone: Equatable, Sendable {
+        case none
+        case healthy
+        case caution
+        case failing
+    }
+
+    let statusTone: StatusTone
+    let text: String
+    let isEmphasizedFailing: Bool
+}

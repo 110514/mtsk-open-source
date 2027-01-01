@@ -172,4 +172,124 @@ final class SiteManagerSourceCollectionTests: XCTestCase {
         XCTAssertEqual(sections[1].sources.map(\.alias), ["newImport", "oldHeavy"])
         XCTAssertEqual(sections[2].sources.map(\.alias), ["newComic"])
     }
+
+    func testSmartFiltersAndQualitySortModeInsideSections() {
+        var disabledHigh = makeSummary(alias: "disabledHigh", sourceType: "text", weight: 100)
+        disabledHigh.isEnabled = false
+        let sources = [
+            makeSummary(alias: "low", sourceType: "text", weight: 999),
+            disabledHigh,
+            makeSummary(alias: "high", sourceType: "text", weight: 0),
+            makeSummary(alias: "mirror", sourceType: "text", weight: 50)
+        ]
+        let scores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [
+            "disabledHigh": SourceIntelligenceScorer.effectiveScore(
+                credInput: .init(alias: "disabledHigh", rawWeight: 100, searchSuccessCount: 20, searchFailureCount: 0, contentSuccess: 10, contentFailure: 0, latencyMs: 120)
+            ),
+            "low": SourceIntelligenceScorer.effectiveScore(
+                credInput: .init(alias: "low", rawWeight: 999, searchConsecutiveFailures: 0, searchSuccessCount: 1, searchFailureCount: 4, latencyMs: 6_000)
+            ),
+            "high": SourceIntelligenceScorer.effectiveScore(
+                credInput: .init(alias: "high", rawWeight: 0, searchSuccessCount: 10, searchFailureCount: 0, contentSuccess: 5, contentFailure: 0, latencyMs: 400)
+            ),
+            "mirror": SourceIntelligenceScorer.effectiveScore(
+                credInput: .init(alias: "mirror", rawWeight: 50, searchSuccessCount: 2, searchFailureCount: 0)
+            )
+        ]
+        let collection = SiteManagerSourceCollection(sources)
+        let qualityOrdered = collection.sectionModels(pinnedTopIDs: [], sortMode: .quality, qualityScores: scores)
+        XCTAssertEqual(qualityOrdered[1].sources.map(\.alias), ["high", "mirror", "low", "disabledHigh"])
+
+        let highOnly = collection.filtering(state: .all, smartFilter: .highQuality, query: "", qualityScores: scores)
+        XCTAssertEqual(highOnly.map(\.alias), ["high"])
+
+        let mirrorsOnly = collection.filtering(
+            state: .all,
+            smartFilter: .mirrorGroup,
+            query: "",
+            mirrorAliases: ["mirror"]
+        )
+        XCTAssertEqual(mirrorsOnly.map(\.alias), ["mirror"])
+    }
+
+    @MainActor
+    func testStyleARowMetaIncludesStatusDotFormatGroupLatencyAndQualityScore() {
+        let discoverOnly = SourceSummary(
+            alias: "rank",
+            name: "榜单发现源",
+            sourceURL: "https://example.com/rank",
+            group: nil,
+            isEnabled: true,
+            weight: 0,
+            customOrder: 0,
+            importedAt: Date(timeIntervalSince1970: 0),
+            updatedAt: Date(timeIntervalSince1970: 0),
+            metadata: .init(
+                sourceType: "text",
+                format: "legado",
+                lastModifyTime: nil,
+                hasCopyrightNotice: false,
+                supportsDiscover: true,
+                supportsContent: false
+            )
+        )
+        let healthy = makeSummary(alias: "fast", group: "正版", ruleEngine: "xiangse-adapter")
+        let untested = makeSummary(alias: "plain")
+        let failing = makeSummary(alias: "bad")
+
+        let scores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [
+            "fast": SourceIntelligenceScorer.effectiveScore(
+                credInput: .init(
+                    alias: "fast",
+                    rawWeight: 0,
+                    staticMetadataScore: 8,
+                    searchSuccessCount: 8,
+                    searchFailureCount: 0,
+                    detailSuccess: 4,
+                    detailFailure: 0,
+                    catalogSuccess: 4,
+                    catalogFailure: 0,
+                    contentSuccess: 6,
+                    contentFailure: 0,
+                    latencyMs: 180
+                )
+            )
+        ]
+
+        let collection = SiteManagerSourceCollection([discoverOnly, healthy, untested, failing])
+        XCTAssertEqual(collection.filtering(state: .all, smartFilter: .discoverOnly, query: "").map(\.alias), ["rank"])
+
+        let cache = SiteManagerProjectionCache()
+        let manualSnap = cache.snapshot(
+            owner: ObjectIdentifier(cache),
+            revision: 1,
+            sources: [discoverOnly, healthy, untested, failing],
+            state: .all,
+            sortMode: .manual,
+            intelligenceRevision: 1,
+            qualityScores: scores,
+            searchFailingAliases: ["bad"],
+            query: "",
+            pinned: []
+        )
+        XCTAssertEqual(manualSnap.rowMeta["rank"], SiteManagerRowMeta(statusTone: .none, text: "阅读 · 仅发现", isEmphasizedFailing: false))
+        XCTAssertEqual(manualSnap.rowMeta["fast"], SiteManagerRowMeta(statusTone: .healthy, text: "香色 · 正版 · 180ms", isEmphasizedFailing: false))
+        XCTAssertEqual(manualSnap.rowMeta["plain"], SiteManagerRowMeta(statusTone: .none, text: "阅读", isEmphasizedFailing: false))
+        XCTAssertEqual(manualSnap.rowMeta["bad"], SiteManagerRowMeta(statusTone: .failing, text: "搜索屡次失败 · 阅读", isEmphasizedFailing: true))
+
+        // 切至按质量排序时缓存应失效并在副标题首位带出评分。
+        let qualitySnap = cache.snapshot(
+            owner: ObjectIdentifier(cache),
+            revision: 1,
+            sources: [discoverOnly, healthy, untested, failing],
+            state: .all,
+            sortMode: .quality,
+            intelligenceRevision: 1,
+            qualityScores: scores,
+            searchFailingAliases: ["bad"],
+            query: "",
+            pinned: []
+        )
+        XCTAssertTrue(qualitySnap.rowMeta["fast"]?.text.hasPrefix("\(scores["fast"]!.roundedCred) · 香色 · 正版 · 180ms") == true)
+    }
 }

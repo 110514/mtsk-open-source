@@ -515,22 +515,12 @@ enum SourceHealthScore {
         sampleCount: Int,
         latencyMs: Int?
     ) -> Double {
-        var value: Double
-        if let successRate, sampleCount >= 3 {
-            // 样本够多时以成功率为主，样本越少越向中性收缩。
-            let confidence = min(1.0, Double(sampleCount) / 10.0)
-            value = neutral + (successRate - neutral) * confidence
-        } else {
-            value = neutral
-        }
-        // 连续失败是最新证据，权重高于历史成功率。
-        value -= min(0.5, Double(max(consecutiveFailures, 0)) * 0.12)
-        switch SourceLatencyPolicy.speed(for: latencyMs) {
-        case .fast: value += 0.1
-        case .normal: break
-        case .slow: value -= 0.15
-        }
-        return min(1.0, max(0.0, value))
+        SourceIntelligenceScorer.healthScore01(
+            consecutiveFailures: consecutiveFailures,
+            successRate: successRate,
+            sampleCount: sampleCount,
+            latencyMs: latencyMs
+        )
     }
 
     static func isDead(consecutiveFailures: Int) -> Bool {
@@ -664,6 +654,38 @@ enum RecommendationSourceSampling {
         return Array(rotated.prefix(limit))
     }
 
+    /// UCB 新源探索名额（低样本新导入启用源的冷启动测活，计入采样窗口内，不额外扩并发）。
+    static let ucbExplorationLimit = 2
+
+    /// UCB 探索奖励选源（纯函数）：`score + c * sqrt(ln(total + 1) / (samples + 1))`。
+    static func ucbExplorationPicks<Source>(
+        _ candidates: [Source],
+        excluding aliases: Set<String>,
+        limit: Int = ucbExplorationLimit,
+        explorationWeight: Double = 0.35,
+        alias: (Source) -> String,
+        healthScore: (Source) -> Double,
+        sampleCount: (Source) -> Int
+    ) -> [Source] {
+        guard limit > 0, !candidates.isEmpty else { return [] }
+        let eligible = candidates.filter { !aliases.contains(alias($0)) && sampleCount($0) < 3 }
+        guard !eligible.isEmpty else { return [] }
+        let totalSamples = max(1, candidates.reduce(0) { $0 + max(0, sampleCount($1)) })
+        let logTotal = log(Double(totalSamples + 1))
+        return eligible
+            .map { source -> (source: Source, ucb: Double, alias: String) in
+                let n = Double(max(0, sampleCount(source)))
+                let bonus = explorationWeight * sqrt(logTotal / (n + 1.0))
+                return (source, healthScore(source) + bonus, alias(source))
+            }
+            .sorted { lhs, rhs in
+                if abs(lhs.ucb - rhs.ucb) > 0.0001 { return lhs.ucb > rhs.ucb }
+                return lhs.alias < rhs.alias
+            }
+            .prefix(limit)
+            .map(\.source)
+    }
+
     /// 完整选择：镜像去重 → 健康分桶排序（桶内保持既有排序）→ 分组交错 →
     /// 采样窗口。死源一律只走半开探测名额（见 halfOpenProbes），
     /// 小源池（≤120 或 ≤limit）同样跳过死源、不再全跑照打；
@@ -680,7 +702,8 @@ enum RecommendationSourceSampling {
         healthScore: (Source) -> Double,
         isDead: (Source) -> Bool,
         isWebView: (Source) -> Bool,
-        lastFailureAt: (Source) -> Date? = { _ in nil }
+        lastFailureAt: (Source) -> Date? = { _ in nil },
+        sampleCount: ((Source) -> Int)? = nil
     ) -> [Source] {
         let deduped = dedupeMirrors(
             ranked, alias: alias, mirrorKey: mirrorKey, mirrorGroups: mirrorGroups
@@ -712,14 +735,27 @@ enum RecommendationSourceSampling {
         }
 
         let interleavedAlive = interleaveByGroup(alive, groupKey: groupKey)
-        // 全跑阈值压到窗口：总数已超阈值时活源子集不能再触发全跑超窗；
-        // 窗口先扣探测名额，活源 + 探测合计不超 limit。
-        let aliveLimit = max(1, limit - probes.count)
+        // UCB 低样本新源探索：在活源窗口内预留 2 个名额，不扩大总请求量。
+        let ucbBudget = sampleCount != nil ? min(Self.ucbExplorationLimit, max(0, limit - probes.count - 1)) : 0
+        let aliveLimit = max(1, limit - probes.count - ucbBudget)
         let picked = SearchSchedulingPolicy.sampleWindow(
             interleavedAlive, limit: aliveLimit, offset: offset, isWebView: isWebView,
             fullRunThreshold: aliveLimit
         )
-        return picked + probes
+        let ucbPicks: [Source]
+        if let sampleCount, ucbBudget > 0 {
+            ucbPicks = ucbExplorationPicks(
+                alive,
+                excluding: Set(picked.map(alias)),
+                limit: ucbBudget,
+                alias: alias,
+                healthScore: healthScore,
+                sampleCount: sampleCount
+            )
+        } else {
+            ucbPicks = []
+        }
+        return picked + ucbPicks + probes
     }
 }
 
@@ -746,7 +782,7 @@ enum RecommendationProfileFingerprint {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
-        var parts: [String] = []
+        var parts: [String] = ["schema:v2"]
         let day = calendar.dateComponents([.year, .month, .day], from: now)
         parts.append("day:\(day.year ?? 0)-\(day.month ?? 0)-\(day.day ?? 0)")
         for entry in history.sorted(by: { $0.title < $1.title }) {
@@ -894,6 +930,8 @@ enum RecommendationRankingRecall {
         var isDead: Bool = false
         /// 镜像键（同域名同类型，见 ViewModel 组装）；nil 不合并。
         var mirrorKey: String? = nil
+        /// 是否命中用户偏好的垂类频道/题材（垂类发现流主力召回优先）。
+        var isVerticalMatch: Bool = false
     }
 
     static func select(
@@ -903,11 +941,11 @@ enum RecommendationRankingRecall {
         mirrorGroups: [[String]] = []
     ) -> [Candidate] {
         guard limit > 0 else { return [] }
-        // 健康分桶（0.1）→ 权重降序 → alias 稳定排序，避免每轮选源抖动；
-        // 桶内权重语义与旧实现一致，快稳源整体靠前。
+        // 垂类命中优先 → 健康分桶（0.1）→ 权重降序 → alias 稳定排序。
         let eligible = candidates
             .filter { $0.isDiscoverEligible && !$0.requiresWebView && !$0.isDead }
             .sorted { lhs, rhs in
+                if lhs.isVerticalMatch != rhs.isVerticalMatch { return lhs.isVerticalMatch }
                 let lhsBucket = Int(lhs.healthScore * 10)
                 let rhsBucket = Int(rhs.healthScore * 10)
                 if lhsBucket != rhsBucket { return lhsBucket > rhsBucket }
@@ -963,5 +1001,93 @@ enum RecommendationFeedPublishMerge {
     static func shouldPublish(current: [RecommendedBook], next: [RecommendedBook]) -> Bool {
         guard current.count == next.count else { return true }
         return zip(current, next).contains { !$0.isDisplayEqual(to: $1) }
+    }
+}
+
+/// 推荐页轻量书架身份索引（纯值类型）：复用 `SearchBookIdentity`、`BookRankingEngine.normalized` 与
+/// `TextMatchNormalizer.canonical`，保留精确 `bookID`、`detailURL`、自定义书名、原书名与作者；
+/// 保证同名不同作者可独立入架，同名同作者跨源 / 改名原书名 / 精确 ID 或 URL 保持匹配；
+/// 配合视图层「已确认索引 + 在途待提交项」分离重建，彻底避免并发入架失败或书架刷新时的回滚误删。
+struct RecommendationBookshelfIndex: Equatable, Sendable {
+    private(set) var bookIDs: Set<String> = []
+    private(set) var detailURLs: Set<String> = []
+    private(set) var titleAuthorKeys: Set<String> = []
+    private(set) var authorlessTitleKeys: Set<String> = []
+    private(set) var allTitleKeys: Set<String> = []
+
+    mutating func insert(
+        bookID: String,
+        title: String,
+        originalTitle: String? = nil,
+        author rawAuthor: String?,
+        detailURL: String?
+    ) {
+        if !bookID.isEmpty { bookIDs.insert(bookID) }
+        let trimmedURL = detailURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedURL.isEmpty { detailURLs.insert(trimmedURL) }
+
+        let canonicalAuthor = Self.canonicalAuthor(rawAuthor)
+        var candidateTitles = Set<String>()
+        let primary = Self.canonicalTitle(title)
+        if !primary.isEmpty { candidateTitles.insert(primary) }
+        if let originalTitle {
+            let original = Self.canonicalTitle(originalTitle)
+            if !original.isEmpty { candidateTitles.insert(original) }
+        }
+
+        for canonicalTitle in candidateTitles {
+            allTitleKeys.insert(canonicalTitle)
+            if let canonicalAuthor {
+                titleAuthorKeys.insert(Self.titleAuthorKey(title: canonicalTitle, author: canonicalAuthor))
+            } else {
+                authorlessTitleKeys.insert(canonicalTitle)
+            }
+        }
+    }
+
+    mutating func insert(_ item: SearchBookItem) {
+        insert(
+            bookID: item.id,
+            title: item.bookName,
+            originalTitle: nil,
+            author: item.author,
+            detailURL: item.detailUrl
+        )
+    }
+
+    func merging<S: Sequence>(_ items: S) -> RecommendationBookshelfIndex where S.Element == SearchBookItem {
+        var copy = self
+        for item in items {
+            copy.insert(item)
+        }
+        return copy
+    }
+
+    func contains(_ item: SearchBookItem) -> Bool {
+        if !item.id.isEmpty, bookIDs.contains(item.id) { return true }
+        let trimmedURL = item.detailUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty, detailURLs.contains(trimmedURL) { return true }
+        let canonicalTitle = Self.canonicalTitle(item.bookName)
+        guard !canonicalTitle.isEmpty else { return false }
+        if let canonicalAuthor = Self.canonicalAuthor(item.author) {
+            return titleAuthorKeys.contains(Self.titleAuthorKey(title: canonicalTitle, author: canonicalAuthor))
+                || authorlessTitleKeys.contains(canonicalTitle)
+        }
+        return allTitleKeys.contains(canonicalTitle)
+    }
+
+    private static func canonicalTitle(_ raw: String) -> String {
+        TextMatchNormalizer.canonical(BookRankingEngine.normalized(raw))
+    }
+
+    private static func canonicalAuthor(_ raw: String?) -> String? {
+        let stripped = String(SearchBookIdentity.key(name: "", author: raw).dropFirst())
+        guard !stripped.isEmpty, stripped != "未知作者" else { return nil }
+        let normalized = TextMatchNormalizer.canonical(BookRankingEngine.normalized(stripped))
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func titleAuthorKey(title: String, author: String) -> String {
+        "\(title)\u{1F}\(author)"
     }
 }

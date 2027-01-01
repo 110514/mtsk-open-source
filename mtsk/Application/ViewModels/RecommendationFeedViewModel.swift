@@ -84,11 +84,41 @@ final class RecommendationFeedViewModel: ObservableObject {
     @Published var enabled: Bool = BookRecommendationPreference.isEnabled
     @Published var hasSeenConsent: Bool = BookRecommendationPreference.hasSeenConsent
     @Published private(set) var dismissedIDs: Set<String> = BookRecommendationPreference.dismissedBookIDs
+    @Published private(set) var feedbackSnapshot: RecommendationFeedback = RecommendationFeedbackStore.load()
+    @Published private(set) var bookshelfIndex = RecommendationBookshelfIndex()
+
+    private var confirmedBookshelfIndex = RecommendationBookshelfIndex()
+    private var pendingBookshelfAdds: [UUID: SearchBookItem] = [:]
+    private var suppressesFilterPublish = false
 
     @Published var mediaFilter: RecommendationMediaFilter = .all {
         didSet {
             guard oldValue != mediaFilter else { return }
+            if mediaFilter != .all && mediaFilter != .text && channelFilter != .all && channelFilter != .ranking {
+                suppressesFilterPublish = true
+                channelFilter = .all
+                suppressesFilterPublish = false
+            }
+            guard !suppressesFilterPublish else { return }
             // 筛选变化重置分页回首屏，新结果从第一页看起。
+            paging.reset()
+            publishFeed()
+        }
+    }
+
+    @Published var channelFilter: RecommendationChannelFilter = .all {
+        didSet {
+            guard oldValue != channelFilter, !suppressesFilterPublish else { return }
+            paging.reset()
+            publishFeed()
+        }
+    }
+
+    @Published var explorationPreset: RecommendationExplorationPreset = BookRecommendationPreference.explorationPreset {
+        didSet {
+            guard oldValue != explorationPreset else { return }
+            BookRecommendationPreference.explorationPreset = explorationPreset
+            guard !suppressesFilterPublish else { return }
             paging.reset()
             publishFeed()
         }
@@ -123,6 +153,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 未注入时整路跳过，关键词召回语义不变；普通发现页行为不受影响。
     private let fetchSourceBookWorldUseCase: FetchSourceBookWorldUseCase?
     private let discoverEntryResolver: DiscoverEntryResolver?
+    private let promoteBookToBookshelfUseCase: PromoteBookToBookshelfUseCase?
 
     /// 每路召回采样的书源数上限：书源不多时全跑（见 sampleWindow 阈值），
     /// 书源很多时只跑排序靠前的一窗并随「换一批」轮换，避免全源 × 多路
@@ -155,6 +186,16 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var primaryLane: RecommendationLane = .popular
     /// 榜单召回命中的书（feedbackKey）：计入热门通道，理由标注榜单来源。
     private var rankingKeys: Set<String> = []
+    /// 榜单召回原始名次（feedbackKey → 1-based rank，取最优名次）。
+    private var rankingRanks: [String: Int] = [:]
+    /// 纯会话内存态：从推荐页进入详情的计时上下文（严禁触碰 reading_progress / LastActualReadingStore）。
+    private struct PendingDetailSession {
+        let entry: RecommendedBook
+        let openedAt: Date
+        let baselineSignals: SourceExecutionSignalsStore.Signals
+        var hadPositiveAction: Bool = false
+    }
+    private var pendingDetailSession: PendingDetailSession?
     /// 后台排序发布闸门与在途任务：新发布取消旧计算，过期结果不回主线程上屏。
     private var publishGate = RecommendationPublishGate()
     private var publishTask: Task<Void, Never>?
@@ -186,7 +227,8 @@ final class RecommendationFeedViewModel: ObservableObject {
         annotationRepository: (any BookAnnotationRepositoryProtocol)? = nil,
         categoryRepository: (any BookCategoryRepositoryProtocol)? = nil,
         fetchSourceBookWorldUseCase: FetchSourceBookWorldUseCase? = nil,
-        discoverEntryResolver: DiscoverEntryResolver? = nil
+        discoverEntryResolver: DiscoverEntryResolver? = nil,
+        promoteBookToBookshelfUseCase: PromoteBookToBookshelfUseCase? = nil
     ) {
         self.searchBooksUseCase = searchBooksUseCase
         self.fetchSearchHistoryUseCase = fetchSearchHistoryUseCase
@@ -198,6 +240,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         self.categoryRepository = categoryRepository
         self.fetchSourceBookWorldUseCase = fetchSourceBookWorldUseCase
         self.discoverEntryResolver = discoverEntryResolver
+        self.promoteBookToBookshelfUseCase = promoteBookToBookshelfUseCase
         self.historyViewModel = ReadingHistoryViewModel(
             progressRepository: progressRepository,
             sourceRepository: sourceRepository,
@@ -421,6 +464,7 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 保存当前 feed 为下次进页快照；空 feed 默认不清旧快照（搜索失败时保留占位），
     /// 用户主动清空（如不感兴趣到空）时传 clearIfEmpty 同步删除。
     private func saveFeedSnapshot(clearIfEmpty: Bool = false) {
+        guard channelFilter == .all else { return }
         guard !feed.isEmpty else {
             if clearIfEmpty { RecommendationFeedSnapshotStore.clear() }
             return
@@ -468,46 +512,193 @@ final class RecommendationFeedViewModel: ObservableObject {
         enabled = false
         profile = nil
         dismissedIDs = []
+        feedbackSnapshot = .empty
+        suppressesFilterPublish = true
+        channelFilter = .all
+        explorationPreset = .balanced
+        suppressesFilterPublish = false
         showingSnapshot = false
         keywordRotation = 0
+        cachedFeedback = nil
+        exposedKeysThisSession = []
+        rankingRanks = [:]
+        pendingDetailSession = nil
         reload(advanceKeyword: false)
     }
 
-    func dismiss(_ entry: RecommendedBook) {
+    private func rebuildBookshelfIndex() {
+        bookshelfIndex = pendingBookshelfAdds.isEmpty
+            ? confirmedBookshelfIndex
+            : confirmedBookshelfIndex.merging(pendingBookshelfAdds.values)
+    }
+
+    func updateBookshelfStatus(from books: [BookshelfItemViewData]) {
+        var index = RecommendationBookshelfIndex()
+        for book in books {
+            index.insert(
+                bookID: book.bookID,
+                title: book.title,
+                originalTitle: book.originalTitle,
+                author: book.author,
+                detailURL: book.detailURL
+            )
+        }
+        confirmedBookshelfIndex = index
+        rebuildBookshelfIndex()
+    }
+
+    func isInBookshelf(_ item: SearchBookItem) -> Bool {
+        bookshelfIndex.contains(item)
+    }
+
+    /// 快捷加入书架：复用 `PromoteBookToBookshelfUseCase`（绝不写 `LastActualReadingStore`，不覆盖已有阅读进度）。
+    /// 已确认索引与在途写入分离，按操作身份重建，确保并发失败或期间书架刷新都不会误删其他书的身份键。
+    @discardableResult
+    func addToBookshelf(_ entry: RecommendedBook) async -> Bool {
+        let item = entry.item
+        guard !isInBookshelf(item), let promoteBookToBookshelfUseCase else { return false }
+        let operationID = UUID()
+        pendingBookshelfAdds[operationID] = item
+        rebuildBookshelfIndex()
+        do {
+            _ = try await promoteBookToBookshelfUseCase.execute(
+                bookID: item.id,
+                bookTitle: item.bookName,
+                author: item.author ?? "",
+                coverURL: item.cover ?? "",
+                coverLocalPath: nil,
+                listenChapterURL: "",
+                listenChapterTitle: "",
+                sourceID: item.sourceID
+            )
+            pendingBookshelfAdds.removeValue(forKey: operationID)
+            confirmedBookshelfIndex.insert(item)
+            rebuildBookshelfIndex()
+            if enabled {
+                RecommendationFeedbackStore.recordClick(key: BookRankingEngine.feedbackKey(for: item))
+                feedbackSnapshot = RecommendationFeedbackStore.load()
+                cachedFeedback = nil
+            }
+            return true
+        } catch {
+            pendingBookshelfAdds.removeValue(forKey: operationID)
+            rebuildBookshelfIndex()
+            logger.log("[recommend] quick add to bookshelf failed: \(error.localizedDescription)", category: "bookshelf", level: .warning)
+            return false
+        }
+    }
+
+    /// 分级负反馈：区分「已读过 / 不看本书」与「少推此类题材流派 / 少推此作者」，避免一刀切误伤。
+    func dismiss(_ entry: RecommendedBook, reason: RecommendationDismissReason = .notThisBook) {
         BookRecommendationPreference.dismiss(entry.item.id)
         BookRecommendationPreference.dismiss(entry.item.searchResultID)
         BookRecommendationPreference.dismiss(BookRankingEngine.normalized(entry.item.bookName))
         dismissedIDs = BookRecommendationPreference.dismissedBookIDs
-        // 负反馈升级：同作者 / 同题材 30 天疲劳降权（与画像同一授权，未开启不记录）。
         if enabled {
-            RecommendationFeedbackStore.recordNegative(author: entry.item.author, genre: entry.genre)
+            switch reason {
+            case .alreadyRead, .notThisBook:
+                break
+            case .lessLikeGenre:
+                RecommendationFeedbackStore.recordNegative(
+                    author: nil,
+                    genre: entry.genre,
+                    subtags: entry.scoreBreakdown?.subtags ?? []
+                )
+            case .lessLikeAuthor:
+                RecommendationFeedbackStore.recordNegative(
+                    author: entry.item.author,
+                    genre: nil,
+                    subtags: []
+                )
+            }
+            feedbackSnapshot = RecommendationFeedbackStore.load()
         }
         cachedFeedback = nil
         // 分页不重置：可见条数保持，后续条目补位进当前页。
-        // 快照与负反馈保持一致：后台重排上屏后再落快照，被否的书下次进页不再出现；
-        // 若本次发布被更新的发布取代，取代者的输入已含最新 dismissedIDs 并负责落快照。
         publishFeed { [weak self] in
             self?.saveFeedSnapshot(clearIfEmpty: true)
         }
     }
 
+    /// 在「口味偏好」面板手动屏蔽某个作者 / 题材 / 细分流派。
+    func muteTaste(author: String? = nil, genre: String? = nil, subtag: String? = nil) {
+        guard enabled else { return }
+        RecommendationFeedbackStore.recordNegative(
+            author: author,
+            genre: genre,
+            subtags: subtag.map { [$0] } ?? []
+        )
+        feedbackSnapshot = RecommendationFeedbackStore.load()
+        cachedFeedback = nil
+        paging.reset()
+        publishFeed()
+    }
+
+    /// 在「口味偏好」面板恢复已屏蔽的作者 / 题材 / 细分流派。
+    func unmuteTaste(author: String? = nil, genre: String? = nil, subtag: String? = nil) {
+        RecommendationFeedbackStore.removeNegative(author: author, genre: genre, subtag: subtag)
+        feedbackSnapshot = RecommendationFeedbackStore.load()
+        cachedFeedback = nil
+        paging.reset()
+        publishFeed()
+    }
+
     /// 本次会话已计曝光的书，避免流式重排反复计数；换一批 / 刷新后重新计。
     private var exposedKeysThisSession: Set<String> = []
 
-    /// 页面曝光回流：仅授权个性化时记录，曝光多次未点将在后续排序中衰减。
-    func recordExposures(_ entries: [RecommendedBook]) {
+    /// 单条视口停留曝光回流（可见停留 ≥ 0.8s 且前台激活时调用）：
+    /// 仅授权个性化时记录，不触发 `@Published feed` 重算或隐式动画。
+    func recordExposure(_ entry: RecommendedBook) {
         guard enabled else { return }
-        let keys = entries.map { BookRankingEngine.feedbackKey(for: $0.item) }
-            .filter { !exposedKeysThisSession.contains($0) }
-        guard !keys.isEmpty else { return }
-        exposedKeysThisSession.formUnion(keys)
-        RecommendationFeedbackStore.recordExposures(keys: keys)
+        let key = BookRankingEngine.feedbackKey(for: entry.item)
+        guard exposedKeysThisSession.insert(key).inserted else { return }
+        RecommendationFeedbackStore.recordExposures(keys: [key])
     }
 
-    /// 点击回流：点过的书不再受曝光衰减惩罚。
+    /// 点击回流：点过的书不再受曝光衰减惩罚，并记录纯内存详情会话用于秒退检测（不碰阅读进度）。
     func recordClick(_ entry: RecommendedBook) {
         guard enabled else { return }
         RecommendationFeedbackStore.recordClick(key: BookRankingEngine.feedbackKey(for: entry.item))
+        pendingDetailSession = PendingDetailSession(
+            entry: entry,
+            openedAt: Date(),
+            baselineSignals: SourceExecutionSignalsStore.shared.signals(for: entry.item.sourceID)
+        )
+    }
+
+    /// 详情页发生正向交互（入架、打开阅读器、查看目录、换源、分享）时标记，避免误判秒退。
+    func noteDetailPositiveAction() {
+        pendingDetailSession?.hadPositiveAction = true
+    }
+
+    /// 详情弹层关闭返回推荐页时结算详情秒退（< 5s 且无任何正向交互、且非落点源详情报错才记轻度冷却）。
+    func noteDetailReturned(now: Date = Date()) {
+        guard let session = pendingDetailSession else { return }
+        pendingDetailSession = nil
+        guard enabled, !session.hadPositiveAction else { return }
+        let currentSignals = SourceExecutionSignalsStore.shared.signals(for: session.entry.item.sourceID)
+        // S3-3：若打开详情直接报错失败，仅记落点 sourceID 的详情失败账，不误杀该书本身。
+        if currentSignals.detailFailure > session.baselineSignals.detailFailure {
+            return
+        }
+        // 已拉取目录、正文或执行换源均属正向阅读探索，不判秒退。
+        let hadCatalogOrContentOrSwitch =
+            (currentSignals.catalogSuccess + currentSignals.catalogFailure)
+                > (session.baselineSignals.catalogSuccess + session.baselineSignals.catalogFailure)
+            || (currentSignals.contentSuccess + currentSignals.contentFailure)
+                > (session.baselineSignals.contentSuccess + session.baselineSignals.contentFailure)
+            || (currentSignals.switchWins + currentSignals.switchLosses)
+                > (session.baselineSignals.switchWins + session.baselineSignals.switchLosses)
+        guard !hadCatalogOrContentOrSwitch else { return }
+        let dwell = now.timeIntervalSince(session.openedAt)
+        guard dwell >= 0, dwell < 5.0 else { return }
+        let key = BookRankingEngine.feedbackKey(for: session.entry.item)
+        RecommendationFeedbackStore.recordQuickBounce(
+            key: key,
+            subtags: session.entry.scoreBreakdown?.subtags ?? [],
+            now: now
+        )
+        cachedFeedback = nil
     }
 
     /// 推荐页视口日志：用于定位宽度溢出类布局问题。
@@ -711,10 +902,16 @@ final class RecommendationFeedViewModel: ObservableObject {
         let ranking = await rankingItems
         guard id == runID, !Task.isCancelled else { return }
         if !ranking.isEmpty {
-            for item in ranking {
-                rankingKeys.insert(BookRankingEngine.feedbackKey(for: item))
+            for ranked in ranking {
+                let key = BookRankingEngine.feedbackKey(for: ranked.item)
+                rankingKeys.insert(key)
+                if let existing = rankingRanks[key] {
+                    rankingRanks[key] = min(existing, ranked.rank)
+                } else {
+                    rankingRanks[key] = ranked.rank
+                }
             }
-            merge(ranking, lane: .popular)
+            merge(ranking.map(\.item), lane: .popular)
             await publishFeedAndWait()
             guard id == runID, !Task.isCancelled else { return }
             logger.log("[recommend] ranking recall items=\(ranking.count) feed=\(feed.count)", category: "diagnostic")
@@ -762,17 +959,21 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 链路解析入口、取第一个榜单入口请求第一页；无榜单入口的源自动
     /// 跳过，单源失败不影响其余源，整批有截止时间，超时保留已到结果。
     /// priority 用 .prefetch，不与用户在发现页的操作抢同源队列。
-    private func fetchRankingCandidates(rotation: Int) async -> [SearchBookItem] {
+    private func fetchRankingCandidates(rotation: Int) async -> [(item: SearchBookItem, rank: Int)] {
         guard let fetchSourceBookWorldUseCase, let discoverEntryResolver else { return [] }
         guard let summaries = try? await sourceRepository.fetchSummaries() else { return [] }
-        // 健康/延迟/镜像复用既有共享 store（与 SearchBooksUseCase 同一份
-        // 记账），不另建统计；镜像键用同域名+同类型（摘要无搜索动作 id，
-        // 榜单入口同站同类型视为同一站重复导入，实测镜像组另行传入）。
         let health = SourceSearchHealthStore.shared.healthByAlias()
         let latencies = SourceLatencyStore.shared.latencies(for: summaries.map(\.alias))
+        let taxonomyProfiles = SourceTaxonomyStore.shared.allProfiles()
+        let preferredChannels: Set<ContentChannel> = Set(
+            (enabled ? (profile?.channelWeights?.keys.compactMap { ContentChannel(rawValue: $0) } ?? []) : [])
+        )
         let selected = RecommendationRankingRecall.select(
             summaries.map { summary in
                 let record = health[summary.alias]
+                let sourceProfile = taxonomyProfiles[summary.alias]
+                let isVertical = !preferredChannels.isEmpty
+                    && (sourceProfile.map { prof in preferredChannels.contains { prof.matches(channel: $0) } } ?? false)
                 return RecommendationRankingRecall.Candidate(
                     alias: summary.alias,
                     weight: summary.weight,
@@ -792,7 +993,8 @@ final class RecommendationFeedViewModel: ObservableObject {
                         searchActionID: "ranking",
                         ruleEngine: nil,
                         sourceType: summary.sourceType
-                    )
+                    ),
+                    isVerticalMatch: isVertical
                 )
             },
             rotation: rotation,
@@ -802,7 +1004,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         let repository = sourceRepository
         let useCase = fetchSourceBookWorldUseCase
         let resolver = discoverEntryResolver
-        return await withTaskGroup(of: [SearchBookItem]?.self) { group in
+        return await withTaskGroup(of: [(item: SearchBookItem, rank: Int)]?.self) { group in
             for candidate in selected {
                 group.addTask {
                     guard let source = try? await repository.fetchSource(alias: candidate.alias)
@@ -825,6 +1027,8 @@ final class RecommendationFeedViewModel: ObservableObject {
                         priority: .prefetch
                     ) else { return [] }
                     return Array(output.items.prefix(RecommendationRankingRecall.maxItemsPerSource))
+                        .enumerated()
+                        .map { (item: $0.element, rank: $0.offset + 1) }
                 }
             }
             // 截止哨兵：到点取消未完成源，保留已收集结果，不拖住管线收尾。
@@ -834,7 +1038,7 @@ final class RecommendationFeedViewModel: ObservableObject {
                 )
                 return nil
             }
-            var collected: [SearchBookItem] = []
+            var collected: [(item: SearchBookItem, rank: Int)] = []
             var finishedSources = 0
             for await batch in group {
                 guard let batch else {
@@ -982,6 +1186,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         mergedSignatures = mergedSignatures.filter { keep.contains($0.key) }
         let keepKeys = Set(candidates.values.map { BookRankingEngine.feedbackKey(for: $0) })
         rankingKeys = rankingKeys.intersection(keepKeys)
+        rankingRanks = rankingRanks.filter { keepKeys.contains($0.key) }
     }
 
     /// 进度期发布节流：流式结果 0.35 秒一报，整池重排不必同频；
@@ -1047,10 +1252,24 @@ final class RecommendationFeedViewModel: ObservableObject {
         let inputProfile = enabled ? profile : nil
         let inputDismissed = dismissedIDs
         let inputFilter = mediaFilter
+        let inputChannelFilter = channelFilter
+        let inputQuota = explorationPreset.quota
         let inputSeed = batchSeed
         let inputRuntimeKinds = runtimeKinds
         let inputLanes = candidateLanes
         let inputRankingKeys = rankingKeys
+        let inputRankingRanks = rankingRanks
+        let candidateAliases = Array(Set(inputCandidates.map(\.sourceID)))
+        let liveScores = SourceIntelligenceLiveScores.scores(
+            for: candidateAliases.map { SourceIntelligenceLiveScores.EntryInput(alias: $0, rawWeight: 0) },
+            affinityEnabled: false
+        )
+        let inputSourceCred = liveScores.mapValues(\.sourceCred)
+        var inputMirrorMap: [String: String] = [:]
+        for (groupIndex, group) in SourceMirrorStore.shared.groups(among: candidateAliases).enumerated() {
+            let gid = "m\(groupIndex)"
+            for alias in group { inputMirrorMap[alias] = gid }
+        }
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             let ranked = BookRankingEngine.rank(
                 candidates: inputCandidates,
@@ -1058,12 +1277,17 @@ final class RecommendationFeedViewModel: ObservableObject {
                 excludedTitles: excluded,
                 dismissedIDs: inputDismissed,
                 mediaFilter: inputFilter,
+                channelFilter: inputChannelFilter,
                 seed: inputSeed,
                 limit: 60,
                 runtimeKinds: inputRuntimeKinds,
                 feedback: feedback,
                 lanes: inputLanes,
-                rankingKeys: inputRankingKeys
+                quota: inputQuota,
+                rankingKeys: inputRankingKeys,
+                rankingRanks: inputRankingRanks,
+                sourceCredScores: inputSourceCred,
+                mirrorGroupByAlias: inputMirrorMap
             )
             guard !Task.isCancelled else { return }
             await MainActor.run {

@@ -26,6 +26,7 @@ struct PromoteBookToBookshelfUseCase {
         coverLocalPath: String?,
         listenChapterURL: String,
         listenChapterTitle: String,
+        sourceID: String? = nil,
         updatedAt: Date = Date()
     ) async throws -> ReadingProgressEntry {
         if let existing = try await progressRepository.fetch(bookID: bookID) {
@@ -53,6 +54,17 @@ struct PromoteBookToBookshelfUseCase {
             return promoted
         }
 
+        let trimmedSourceID = sourceID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initialLocator: ReaderLocator? = trimmedSourceID.isEmpty ? nil : ReaderLocator.legacy(
+            bookID: bookID,
+            sourceID: trimmedSourceID,
+            chapterID: "",
+            chapterURL: listenChapterURL,
+            chapterTitle: listenChapterTitle,
+            chapterIndex: 0,
+            offset: 0,
+            updatedAt: updatedAt
+        )
         let entry = ReadingProgressEntry(
             bookID: bookID,
             bookTitle: bookTitle,
@@ -64,7 +76,7 @@ struct PromoteBookToBookshelfUseCase {
             offset: 0,
             createdAt: updatedAt,
             updatedAt: updatedAt,
-            locator: nil,
+            locator: initialLocator,
             isInBookshelf: true
         )
         try await progressRepository.save(entry)

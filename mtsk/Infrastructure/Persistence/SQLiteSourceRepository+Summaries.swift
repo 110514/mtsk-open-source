@@ -199,4 +199,49 @@ extension SQLiteSourceRepository {
             invalidateExecutionIndex()
         }
     }
+
+    /// 针对升级前已写入 `list_metadata`、但尚未含 `supportsContent` 键的发现源，内部分批补写一次元数据。
+    /// 全部批次完成后统一返回更新数，避免大书源库触发多次整表重载；补齐后持久落库，不改表结构。
+    @discardableResult
+    func backfillMissingSupportsContent(aliases: [String], batchSize: Int = 32) async throws -> Int {
+        let unique = Array(Set(aliases))
+        guard !unique.isEmpty else { return 0 }
+        let strideSize = max(1, batchSize)
+        var totalUpdated = 0
+
+        for start in stride(from: 0, to: unique.count, by: strideSize) {
+            if Task.isCancelled { break }
+            let chunk = Array(unique[start..<min(start + strideSize, unique.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let rows = try await database.query(
+                "SELECT * FROM sources WHERE alias IN (\(placeholders));",
+                bindings: chunk.map { .text($0) }
+            )
+            guard !rows.isEmpty else { continue }
+            let statements = await Task.detached(priority: .utility) {
+                let encoder = JSONEncoder()
+                return rows.compactMap { row -> SQLiteStatement? in
+                    guard let stored = try? Self.decodeStoredSourceRow(row),
+                          let encoded = try? encoder.encode(SourceSummary.Metadata(stored)) else {
+                        return nil
+                    }
+                    let json = String(decoding: encoded, as: UTF8.self)
+                    return SQLiteStatement("""
+                        UPDATE sources SET list_metadata = ?
+                        WHERE id = ? AND updated_at = ?;
+                        """, bindings: [
+                            .text(json),
+                            .text(row.string("id")),
+                            .double(row.double("updated_at"))
+                        ])
+                }
+            }.value
+            guard !statements.isEmpty else { continue }
+            invalidateExecutionIndex()
+            try await database.executeTransaction(statements)
+            invalidateExecutionIndex()
+            totalUpdated += statements.count
+        }
+        return totalUpdated
+    }
 }

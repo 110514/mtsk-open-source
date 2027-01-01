@@ -333,6 +333,7 @@ struct RootView: View {
     @State private var pendingBookshelfDeletion: BookshelfItemViewData?
     /// 发现页各入口共用的详情面板；支持右滑和下拉收起，关闭后回到发现页当前浏览位置。
     @State private var discoverDetailBook: SearchBookItem?
+    @State private var recommendAuthorSearch: RootAuthorSearchPresentation?
     /// 过滤规则被自动停用的提示。多半发生在阅读页里：主页那条 toast 在导航栈内容里，
     /// 会被推入的阅读页盖住，所以单独挂在导航栈外层。
     @State private var filterRuleToast: String?
@@ -490,7 +491,8 @@ struct RootView: View {
                 annotationRepository: container.bookAnnotationRepository,
                 categoryRepository: container.bookCategoryRepository,
                 fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
-                discoverEntryResolver: container.discoverEntryResolver
+                discoverEntryResolver: container.discoverEntryResolver,
+                promoteBookToBookshelfUseCase: container.promoteBookToBookshelfUseCase
             )
         )
         _homeMeViewModel = StateObject(
@@ -938,9 +940,25 @@ struct RootView: View {
     .fullScreenCover(item: $historyLocalReader, onDismiss: { historyRefreshRevision += 1 }) { presentation in
         localReader(for: presentation)
     }
-    .sheet(item: $discoverDetailBook) { item in
+    .sheet(item: $discoverDetailBook, onDismiss: {
+        recommendationViewModel.noteDetailReturned()
+    }) { item in
         CompatibleNavigationRoot {
             makeBookDetailView(item, allowsRootFullScreenBack: true, presentsReadersFullScreen: true)
+        }
+        .appContainerEnvironment(container)
+        .environmentObject(container.sourceAuthCoordinator)
+    }
+    .sheet(item: $recommendAuthorSearch) { presentation in
+        CompatibleNavigationRoot {
+            makeAuthorSearchView(author: presentation.author)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button(String(localized: "关闭")) {
+                            recommendAuthorSearch = nil
+                        }
+                    }
+                }
         }
         .appContainerEnvironment(container)
         .environmentObject(container.sourceAuthCoordinator)
@@ -953,6 +971,7 @@ struct RootView: View {
             isFullPlayerPresented: presented,
             hasDiscoverDetail: discoverDetailBook != nil
         ) {
+            recommendationViewModel.noteDetailPositiveAction()
             discoverDetailBook = nil
         }
     }
@@ -998,6 +1017,7 @@ struct RootView: View {
             }
             // 对标安卓 SearchViewModel.init：从书架加载匹配键集合
             searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
+            recommendationViewModel.updateBookshelfStatus(from: bookshelfViewModel.books)
             if isUITesting {
                 if usesDiscoverUITestFixture {
                     await loadDiscoverUITestFixture()
@@ -1071,6 +1091,7 @@ struct RootView: View {
         // 对标安卓：书架成员或书名/作者键变化时同步更新搜索页的 bookshelf 匹配集合
         .onChangeCompat(of: bookshelfViewModel.identityRevision) { _ in
             searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
+            recommendationViewModel.updateBookshelfStatus(from: bookshelfViewModel.books)
         }
         // 书源库变化（删除/导入/启用）后同步刷新发现页书源列表，
         // 否则切换书源里还留着已删除的书源
@@ -1204,6 +1225,7 @@ struct RootView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
+            recommendationViewModel.noteDetailPositiveAction()
             let event = BookshelfChangeEvent.decode(from: notification)
             container.readingWidgets?.refresh()
             bookshelfViewModel.requestChange(event) { _ in
@@ -1312,6 +1334,7 @@ struct RootView: View {
                 RecommendedBooksPage(
                     viewModel: recommendationViewModel,
                     onSelectBook: { discoverDetailBook = $0 },
+                    onSearchAuthor: { recommendAuthorSearch = RootAuthorSearchPresentation(author: $0) },
                     onExit: recommendExitAction,
                     bottomSafeAreaInset: insets.bottom,
                     topContentInset: topInset
@@ -1352,6 +1375,7 @@ struct RootView: View {
                     RecommendedBooksPage(
                         viewModel: recommendationViewModel,
                         onSelectBook: { discoverDetailBook = $0 },
+                        onSearchAuthor: { recommendAuthorSearch = RootAuthorSearchPresentation(author: $0) },
                         onExit: recommendExitAction,
                         bottomSafeAreaInset: bottomInset,
                         topContentInset: insets.top
@@ -1441,6 +1465,7 @@ struct RootView: View {
                             RecommendedBooksPage(
                                 viewModel: recommendationViewModel,
                                 onSelectBook: { discoverDetailBook = $0 },
+                                onSearchAuthor: { recommendAuthorSearch = RootAuthorSearchPresentation(author: $0) },
                                 onExit: recommendExitAction,
                                 bottomSafeAreaInset: bottomInset,
                                 topContentInset: 0
@@ -4396,4 +4421,9 @@ private struct RootSkinStateDiagnosticProbe: View {
 struct PendingConfigurationImport: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+private struct RootAuthorSearchPresentation: Identifiable {
+    let id = UUID()
+    let author: String
 }

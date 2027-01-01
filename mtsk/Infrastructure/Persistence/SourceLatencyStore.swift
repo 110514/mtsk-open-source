@@ -36,12 +36,14 @@ enum SourceLatencyPolicy {
 }
 
 /// 轻量的耗时记忆。线程安全，默认写 UserDefaults，重启后仍能把慢源排在后面。
+/// 写盘在释放 `stateLock` 后于 `writeLock` 保护下执行，避免后台持读锁触发 SwiftUI 通知形成互锁。
 final class SourceLatencyStore: @unchecked Sendable {
     static let shared = SourceLatencyStore()
 
     private let prefix = "sourceLatency.v1."
     private let defaults: UserDefaults
-    private let lock = NSLock()
+    private let writeLock = NSLock()
+    private let stateLock = NSLock()
     private var cache: [String: Int]?
 
     init(defaults: UserDefaults = .standard) {
@@ -51,16 +53,16 @@ final class SourceLatencyStore: @unchecked Sendable {
     func latencyMs(for alias: String) -> Int? {
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        loadIfNeeded()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        loadIfNeededLocked()
         return cache?[trimmed]
     }
 
     func latencies(for aliases: [String]) -> [String: Int] {
-        lock.lock()
-        defer { lock.unlock() }
-        loadIfNeeded()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        loadIfNeededLocked()
         var result: [String: Int] = [:]
         for alias in aliases {
             let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -76,33 +78,53 @@ final class SourceLatencyStore: @unchecked Sendable {
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, elapsedMs > 0 else { return }
         let sample = min(max(elapsedMs, 1), 60_000)
-        lock.lock()
-        loadIfNeeded()
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        stateLock.lock()
+        loadIfNeededLocked()
+        let previous = cache?[trimmed]
         let next: Int
-        if let previous = cache?[trimmed] {
+        if let previous {
             next = max(1, Int((Double(previous) * 0.7 + Double(sample) * 0.3).rounded()))
         } else {
             next = sample
         }
+        if previous == next {
+            stateLock.unlock()
+            return
+        }
         cache?[trimmed] = next
+        stateLock.unlock()
+
         defaults.set(next, forKey: prefix + trimmed)
-        lock.unlock()
     }
 
     func reset(aliases: [String]) {
-        lock.lock()
-        loadIfNeeded()
+        guard !aliases.isEmpty else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        stateLock.lock()
+        loadIfNeededLocked()
+        var removedKeys: [String] = []
         for alias in aliases {
             let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            cache?.removeValue(forKey: trimmed)
-            defaults.removeObject(forKey: prefix + trimmed)
+            if cache?.removeValue(forKey: trimmed) != nil {
+                removedKeys.append(prefix + trimmed)
+            }
         }
-        lock.unlock()
+        stateLock.unlock()
+
+        for key in removedKeys {
+            defaults.removeObjectIfPresent(forKey: key)
+        }
     }
 
-    /// 只在锁内调用。
-    private func loadIfNeeded() {
+    /// 只在 `stateLock` 内调用。
+    private func loadIfNeededLocked() {
         guard cache == nil else { return }
         var loaded: [String: Int] = [:]
         for (key, value) in defaults.dictionaryRepresentation() {

@@ -474,6 +474,10 @@ final class DependencyContainer: ObservableObject {
             ),
             onSourceMutated: { [weak self] stored in
                 self?.invalidateXBSResponseCache(for: [stored])
+                SourceTaxonomyStore.shared.invalidateIfFingerprintChanged(
+                    alias: stored.alias,
+                    fingerprint: FetchChapterListUseCase.ruleFingerprint(stored)
+                )
             }
         )
     }()
@@ -491,6 +495,7 @@ final class DependencyContainer: ObservableObject {
             deduplicator: deduplicator,
             appLogger: logger,
             progressRepository: progressRepository,
+            readingStatsRepository: readingStatsRepository,
             healthStore: .shared,
             mirrorStore: .shared
         )

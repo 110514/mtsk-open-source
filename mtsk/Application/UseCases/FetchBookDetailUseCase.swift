@@ -26,8 +26,29 @@ struct FetchBookDetailUseCase {
         guard let source = try await sourceRepository.resolveBookSource(alias: sourceID) else {
             throw ReaderError.sourceNotFound(sourceID)
         }
-        return try await workflow.detail(source: source, sourceID: sourceID, url: detailURL, book: book,
-                                         purpose: persistsRuntimeState ? .reading : .preview)
+        do {
+            let result = try await workflow.detail(source: source, sourceID: sourceID, url: detailURL, book: book,
+                                                   purpose: persistsRuntimeState ? .reading : .preview)
+            if persistsRuntimeState {
+                SourceExecutionSignalsStore.shared.recordStageOutcome(
+                    alias: sourceID,
+                    stage: .detail,
+                    succeeded: result.1.success,
+                    message: result.1.message
+                )
+            }
+            return result
+        } catch {
+            if persistsRuntimeState, !(error is CancellationError), !Task.isCancelled {
+                SourceExecutionSignalsStore.shared.recordStageOutcome(
+                    alias: sourceID,
+                    stage: .detail,
+                    succeeded: false,
+                    message: error.localizedDescription
+                )
+            }
+            throw error
+        }
     }
 }
 

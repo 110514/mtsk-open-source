@@ -875,6 +875,333 @@ final class RecommendationDataLayerTests: XCTestCase {
             lastAttemptAt: nil, network: .wifiOrWired, now: now)
         XCTAssertEqual(decision, .prefetch, "未来快照时间不算太新")
     }
+
+    // MARK: - Stage 3: UCB 新源探索与垂类发现流优先
+
+    func testUCBExplorationPicksLowSampleSource() {
+        struct MockSource { let alias: String; let health: Double; let samples: Int }
+        let pool = [
+            MockSource(alias: "mature", health: 0.65, samples: 50),
+            MockSource(alias: "brandNew", health: 0.5, samples: 0),
+            MockSource(alias: "nearlyNew", health: 0.5, samples: 1)
+        ]
+        let picks = RecommendationSourceSampling.ucbExplorationPicks(
+            pool,
+            excluding: ["mature"],
+            limit: 2,
+            alias: { $0.alias },
+            healthScore: { $0.health },
+            sampleCount: { $0.samples }
+        )
+        XCTAssertEqual(picks.map(\.alias), ["brandNew", "nearlyNew"])
+    }
+
+    func testRankingRecallPrioritizesVerticalMatchedSources() {
+        let candidates = [
+            RecommendationRankingRecall.Candidate(alias: "generic", weight: 100, isDiscoverEligible: true, requiresWebView: false, healthScore: 0.8, isVerticalMatch: false),
+            RecommendationRankingRecall.Candidate(alias: "vertical", weight: 10, isDiscoverEligible: true, requiresWebView: false, healthScore: 0.6, isVerticalMatch: true)
+        ]
+        let selected = RecommendationRankingRecall.select(candidates, rotation: 0, limit: 1)
+        XCTAssertEqual(selected.map(\.alias), ["vertical"])
+    }
+
+    // MARK: - 推荐页快捷入架轻量身份匹配与精准回滚
+
+    private func makeBookshelfCandidate(
+        sourceID: String,
+        name: String,
+        author: String?,
+        detailURL: String
+    ) -> SearchBookItem {
+        SearchBookItem(
+            sourceID: sourceID, sourceName: sourceID, sourceType: "text", weight: 0,
+            bookName: name, author: author, detailUrl: detailURL,
+            detailRequestUrl: nil, url: detailURL, cover: nil, desc: nil,
+            category: nil, status: nil, lastChapterTitle: nil, wordCount: nil,
+            origins: [sourceID], infoHtml: nil
+        )
+    }
+
+    func testBookshelfIndexDistinguishesSameTitleDifferentAuthorsAndPreservesCrossSourceMatches() {
+        var index = RecommendationBookshelfIndex()
+        index.insert(
+            bookID: "src-a::https://a.example/book/1",
+            title: "自定义书名",
+            originalTitle: "同名书",
+            author: "作者甲",
+            detailURL: "https://a.example/book/1"
+        )
+
+        // 同名不同作者：独立识别为未在书架，允许单独入架。
+        let sameTitleDiffAuthor = makeBookshelfCandidate(
+            sourceID: "src-b", name: "同名书", author: "作者乙", detailURL: "https://b.example/book/2"
+        )
+        XCTAssertFalse(index.contains(sameTitleDiffAuthor))
+
+        // 同名同作者跨源（命中原书名 & 繁简/前缀归一）：判定已在书架。
+        let sameTitleSameAuthorCrossSource = makeBookshelfCandidate(
+            sourceID: "src-c", name: "同名書", author: "作者：作者甲", detailURL: "https://c.example/book/3"
+        )
+        XCTAssertTrue(index.contains(sameTitleSameAuthorCrossSource))
+
+        // 精确 detailURL 命中（即使书名/作者略有变化）：判定已在书架。
+        let exactURLMatch = makeBookshelfCandidate(
+            sourceID: "src-other", name: "另一显示名", author: "其他", detailURL: "https://a.example/book/1"
+        )
+        XCTAssertTrue(index.contains(exactURLMatch))
+
+        // 精确 bookID 命中：判定已在书架。
+        let exactIDMatch = makeBookshelfCandidate(
+            sourceID: "src-a", name: "完全不同的名", author: "完全不同的作者", detailURL: "https://a.example/book/1"
+        )
+        XCTAssertTrue(index.contains(exactIDMatch))
+
+        // merging 产生独立副本，不污染已确认基线索引。
+        let merged = index.merging([sameTitleDiffAuthor])
+        XCTAssertTrue(merged.contains(sameTitleDiffAuthor))
+        XCTAssertFalse(index.contains(sameTitleDiffAuthor))
+        let authorlessCandidate = makeBookshelfCandidate(
+            sourceID: "src-d", name: "同名书", author: nil, detailURL: "https://d.example/book/4"
+        )
+        XCTAssertTrue(index.contains(authorlessCandidate))
+    }
+
+    @MainActor
+    func testRecommendationViewModelQuickAddConcurrentFailureAndMidFlightRefreshPreserveOtherBookKeys() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let progressRepo = ScriptedRecommendationProgressRepo()
+        let sourceRepo = ControllableSourceRepository(aliases: [])
+        let logger = AppLogger(persistentDirectory: root)
+        let searchUseCase = SearchBooksUseCase(
+            environment: .current,
+            sourceRepository: sourceRepo,
+            runner: NoOpRecommendationRunner(),
+            deduplicator: SearchResultDeduplicator()
+        )
+        let historySuite = "RecommendationQuickAdd.\(UUID().uuidString)"
+        let historyDefaults = UserDefaults(suiteName: historySuite)!
+        defer { historyDefaults.removePersistentDomain(forName: historySuite) }
+        let statsRepo = EmptyRecommendationReadingStatsRepo()
+        let localLibrary = LocalBookLibrary(rootURL: root)
+        let vm = RecommendationFeedViewModel(
+            searchBooksUseCase: searchUseCase,
+            fetchSearchHistoryUseCase: FetchSearchHistoryUseCase(defaults: historyDefaults),
+            readingStatsRepository: statsRepo,
+            logger: logger,
+            sourceRepository: sourceRepo,
+            progressRepository: progressRepo,
+            localBookLibrary: localLibrary,
+            promoteBookToBookshelfUseCase: PromoteBookToBookshelfUseCase(progressRepository: progressRepo)
+        )
+
+        func makeEntry(sourceID: String, name: String, author: String?, url: String) -> RecommendedBook {
+            let item = makeBookshelfCandidate(sourceID: sourceID, name: name, author: author, detailURL: url)
+            return RecommendedBook(item: item, score: 1, reason: "测试", genre: "玄幻", mediaKind: .text)
+        }
+
+        func makeBookshelfItem(
+            bookID: String,
+            sourceID: String,
+            title: String,
+            originalTitle: String? = nil,
+            author: String,
+            detailURL: String
+        ) -> BookshelfItemViewData {
+            BookshelfItemViewData(
+                bookID: bookID, sourceID: sourceID, sourceType: "text", detailURL: detailURL,
+                title: title, originalTitle: originalTitle, author: author,
+                coverURL: nil, localCoverPath: nil, progressText: "", chapterURL: "",
+                chapterTitle: "", chapterIndex: 0, cachedChapters: nil, isUpdatePaused: false,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        let entryA = makeEntry(sourceID: "src-a", name: "同名书", author: "作者甲", url: "https://a.example/same")
+        let entryB = makeEntry(sourceID: "src-b", name: "同名书", author: "作者乙", url: "https://b.example/same")
+        let sameAuthorACrossSource = makeEntry(sourceID: "src-c", name: "同名书", author: "作者甲", url: "https://c.example/same")
+        let authorlessSameTitle = makeBookshelfCandidate(
+            sourceID: "src-d", name: "同名书", author: nil, detailURL: "https://d.example/same"
+        )
+
+        // 1. 从空索引出发：A（作者甲）与 B（作者乙）并发快捷入架；A 挂起、B 成功、随后 A 失败。
+        //    B 与无作者同名候选仍须保持命中，A 精准撤回且可再次入架。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+        XCTAssertTrue(vm.isInBookshelf(entryA.item))
+        XCTAssertFalse(vm.isInBookshelf(entryB.item), "A 在途时，同名不同作者的 B 不得被拦截")
+
+        let addedB = await vm.addToBookshelf(entryB)
+        XCTAssertTrue(addedB)
+        XCTAssertTrue(vm.isInBookshelf(entryB.item))
+
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        let addedA = await taskA.value
+        XCTAssertFalse(addedA)
+        XCTAssertFalse(vm.isInBookshelf(entryA.item), "A 失败后应仅撤销自身待提交状态")
+        XCTAssertTrue(vm.isInBookshelf(entryB.item), "A 失败不得误删已成功的 B")
+        XCTAssertTrue(vm.isInBookshelf(authorlessSameTitle), "A 失败不得误删 B 共享的无作者书名键")
+        let savedIDs = await progressRepo.savedBookIDs()
+        XCTAssertEqual(savedIDs, [entryB.item.id])
+
+        // 2. 写入挂起期间触发书架刷新（updateBookshelfStatus）：
+        //    刷新带入改名后的 C（原书名《同名书》、作者丙），随后在途 A 失败不得破坏刷新后的已确认索引。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA2 = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+
+        let refreshedC = makeBookshelfItem(
+            bookID: "src-e::https://e.example/same",
+            sourceID: "src-e",
+            title: "自定义显示名",
+            originalTitle: "同名书",
+            author: "作者丙",
+            detailURL: "https://e.example/same"
+        )
+        vm.updateBookshelfStatus(from: [refreshedC])
+        XCTAssertTrue(vm.isInBookshelf(entryA.item), "刷新期间在途 A 仍保持待提交防重复点击")
+        let sameAuthorCCrossSource = makeBookshelfCandidate(
+            sourceID: "src-f", name: "同名书", author: "作者丙", detailURL: "https://f.example/same"
+        )
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCCrossSource))
+
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        let addedA2 = await taskA2.value
+        XCTAssertFalse(addedA2)
+        XCTAssertFalse(vm.isInBookshelf(entryA.item))
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorCCrossSource), "A 失败回滚不得破坏期间刷新写入的 C")
+        XCTAssertTrue(vm.isInBookshelf(authorlessSameTitle), "A 失败回滚不得破坏 C 共享的无作者书名键")
+
+        // 3. 挂起期间书架刷新已包含 A 本身，即使在途写入抛错也不得把已确认在架的 A 抹掉，且跨源同作者拦截生效。
+        await progressRepo.gateSave(forBookID: entryA.item.id)
+        let taskA3 = Task { await vm.addToBookshelf(entryA) }
+        await progressRepo.waitUntilSuspended(bookID: entryA.item.id)
+        let refreshedA = makeBookshelfItem(
+            bookID: entryA.item.id,
+            sourceID: entryA.item.sourceID,
+            title: "自定义甲书",
+            originalTitle: "同名书",
+            author: "作者甲",
+            detailURL: entryA.item.detailUrl
+        )
+        vm.updateBookshelfStatus(from: [refreshedA])
+        await progressRepo.releaseSave(forBookID: entryA.item.id, shouldFail: true)
+        _ = await taskA3.value
+        XCTAssertTrue(vm.isInBookshelf(entryA.item))
+        XCTAssertTrue(vm.isInBookshelf(sameAuthorACrossSource.item))
+        let duplicateAdded = await vm.addToBookshelf(sameAuthorACrossSource)
+        XCTAssertFalse(duplicateAdded, "同名同作者跨源应保持已在书架，不重复入架")
+    }
+}
+
+private actor ScriptedRecommendationProgressRepo: ReadingHistoryRepositoryProtocol {
+    private var entries: [String: ReadingProgressEntry] = [:]
+    private var gatedBookIDs: Set<String> = []
+    private var pendingSaves: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var suspendedWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+
+    func gateSave(forBookID bookID: String) {
+        gatedBookIDs.insert(bookID)
+    }
+
+    func waitUntilSuspended(bookID: String) async {
+        if pendingSaves[bookID] != nil { return }
+        await withCheckedContinuation { continuation in
+            suspendedWaiters[bookID] = continuation
+        }
+    }
+
+    func releaseSave(forBookID bookID: String, shouldFail: Bool) {
+        gatedBookIDs.remove(bookID)
+        if let continuation = pendingSaves.removeValue(forKey: bookID) {
+            continuation.resume(returning: shouldFail)
+        }
+    }
+
+    func savedBookIDs() -> [String] { Array(entries.keys) }
+
+    func fetch(bookID: String) async throws -> ReadingProgressEntry? {
+        entries[bookID]
+    }
+
+    func fetchAll(limit: Int) async throws -> [ReadingProgressEntry] {
+        Array(entries.values.prefix(limit))
+    }
+
+    func fetchAllProgress(limit: Int) async throws -> [BookshelfProgressSnapshot] {
+        Array(entries.values.prefix(limit)).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
+    }
+
+    func save(_ entry: ReadingProgressEntry) async throws {
+        if gatedBookIDs.contains(entry.bookID) {
+            let shouldFail = await withCheckedContinuation { continuation in
+                pendingSaves[entry.bookID] = continuation
+                if let waiter = suspendedWaiters.removeValue(forKey: entry.bookID) {
+                    waiter.resume()
+                }
+            }
+            if shouldFail { throw ReaderError.storageFailure("simulated save failure") }
+        }
+        entries[entry.bookID] = entry
+    }
+
+    func remove(bookID: String) async throws {
+        entries.removeValue(forKey: bookID)
+    }
+
+    func removeTrialFootprints(bookIDs: [String]) async throws -> Int {
+        0
+    }
+
+    func count() async throws -> Int {
+        entries.count
+    }
+}
+
+private struct EmptyRecommendationReadingStatsRepo: ReadingStatsRepositoryProtocol {
+    func addSeconds(_ seconds: Int, bookID: String, bookTitle: String, mediaType: ReadingMediaType, dayKey: String) async throws {}
+    func fetchDailyTotals(dayKeys: [String]) async throws -> [String: Int] { [:] }
+    func fetchBookTotals(dayKeys: [String], limit: Int) async throws -> [ReadingStatsBookTotal] { [] }
+    func fetchMediaTotals(dayKeys: [String]) async throws -> [ReadingMediaType: Int] { [:] }
+    func fetchActiveDayKeys(sinceDayKey: String) async throws -> Set<String> { [] }
+}
+
+private struct NoOpRecommendationRunner: SourceActionRunning {
+    func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookWorld(
+        source: NormalizedBookSource,
+        category: String,
+        filterKey: String?,
+        filterValue: String?,
+        extraFilters: [String: String],
+        actionOverride: NormalizedSourceAction?,
+        pageIndex: Int
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runBookDetail(source: NormalizedBookSource, inputURL: String, book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String], runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?, nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        throw ReaderError.storageFailure("unused")
+    }
 }
 
 /// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。
