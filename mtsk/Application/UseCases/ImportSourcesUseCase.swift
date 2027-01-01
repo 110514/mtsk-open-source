@@ -17,6 +17,8 @@ struct ImportSourcesUseCase {
     private let jsSourceExtractor: JSSourceConfigExtractor?
     /// 导入的 Legado 替换规则写进「内容过滤」：持久保存、可在设置里查看启停删除。为 nil 时用共享实例。
     private let contentFilterStore: ReaderContentFilterStore?
+    /// 书源新增或覆盖写入落库后触发的缓存失效回调（由装配处清理对应 XBS 磁盘响应缓存）。
+    private let onSourceMutated: (@MainActor (StoredSource) -> Void)?
 
     init(
         validator: SourceValidator,
@@ -25,7 +27,8 @@ struct ImportSourcesUseCase {
         logger: AppLogger,
         xbsDecoder: XBSDecoder,
         jsSourceExtractor: JSSourceConfigExtractor? = nil,
-        contentFilterStore: ReaderContentFilterStore? = nil
+        contentFilterStore: ReaderContentFilterStore? = nil,
+        onSourceMutated: (@MainActor (StoredSource) -> Void)? = nil
     ) {
         self.validator = validator
         self.normalizer = normalizer
@@ -34,6 +37,7 @@ struct ImportSourcesUseCase {
         self.xbsDecoder = xbsDecoder
         self.jsSourceExtractor = jsSourceExtractor
         self.contentFilterStore = contentFilterStore
+        self.onSourceMutated = onSourceMutated
     }
 
     @MainActor
@@ -140,6 +144,7 @@ struct ImportSourcesUseCase {
                 )
 
                 let inserted = try await repository.upsert(stored)
+                onSourceMutated?(stored)
                 if inserted {
                     imported += 1
                 } else {

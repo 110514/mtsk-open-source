@@ -68,18 +68,8 @@ struct SourceAuthenticationHost: View {
     @MainActor
     private func runResume(_ resumed: (token: SourceAuthResumeToken, action: AuthResumeAction)) async {
         guard coordinator.notifyResuming(token: resumed.token) else { return }
-        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
-        // 老系统跳过 bypassRead 标记：登录恢复走默认缓存策略，功能降级不崩。
-        let runResumeAction: () async -> AuthResumeOutcome = {
+        let outcome = await XBSRequestCacheContext.withBypassRead {
             await resumed.action.run(resumed.token)
-        }
-        let outcome: AuthResumeOutcome
-        if #available(iOS 17.0, *) {
-            outcome = await XBSRequestCacheContext.$bypassRead.withValue(true) {
-                await runResumeAction()
-            }
-        } else {
-            outcome = await runResumeAction()
         }
         coordinator.notifyResumeCompleted(
             token: resumed.token,

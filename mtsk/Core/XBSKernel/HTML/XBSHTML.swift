@@ -74,6 +74,15 @@ final class XBSHTMLElement: NSObject, @unchecked Sendable {
 
     var isAttribute: Bool { node.pointee.type == XML_ATTRIBUTE_NODE }
 
+    /// CDATA 节点或 libxml2 以 CDATA 存正文的原始文本元素（`<script>` / `<style>`）。
+    /// `xmlNodeDump` 会把它们包进 `<![CDATA[...]]>`，交给正文去标签正则 `<[^>]*>` 会整段清零。
+    var isRawTextNode: Bool {
+        if node.pointee.type == XML_CDATA_SECTION_NODE { return true }
+        guard node.pointee.type == XML_ELEMENT_NODE else { return false }
+        let tag = tagName.lowercased()
+        return tag == "script" || tag == "style"
+    }
+
     /// `xmlNodeGetContent`：后代文本递归拼接；属性值去首尾空白。
     var content: String {
         guard let raw = xmlNodeGetContent(node) else { return "" }

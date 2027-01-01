@@ -125,17 +125,7 @@ final class SourceDetailViewModel: ObservableObject {
 
     @discardableResult
     func reloadSelectedEntry() async -> Bool {
-        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
-        // 老系统跳过 bypassRead 标记：reload 走默认缓存策略，功能降级不崩。
-        if #available(iOS 17.0, *) {
-            return await XBSRequestCacheContext.$bypassRead.withValue(true) {
-                guard let selectedEntry else {
-                    await loadInitial()
-                    return errorMessage == nil && !items.isEmpty
-                }
-                return await selectEntry(selectedEntry)
-            }
-        } else {
+        await XBSRequestCacheContext.withBypassRead {
             guard let selectedEntry else {
                 await loadInitial()
                 return errorMessage == nil && !items.isEmpty

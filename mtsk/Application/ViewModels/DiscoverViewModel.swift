@@ -996,9 +996,7 @@ final class DiscoverViewModel: ObservableObject {
         persistHiddenEmptyEntryTimes()
         structuralFailureCountsBySource[source.alias] = 0
         let previous = selectedEntry
-        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
-        // 老系统跳过 bypassRead 标记：发现页刷新走默认缓存策略，功能降级不崩。
-        let runReload: () async -> Void = { [self] in
+        await XBSRequestCacheContext.withBypassRead {
             let refreshed = await applySource(
                 source, preferredGroup: currentDiscoverMode.filterGroup,
                 preferredLabel: previous?.label, retainingEntriesOnFailure: true, expectedLoadToken: token
@@ -1020,13 +1018,6 @@ final class DiscoverViewModel: ObservableObject {
                 entry = defaultEntry
             }
             await loadEntry(entry, allowAutoFallback: false, autoAdvanceFromEmpty: false)
-        }
-        if #available(iOS 17.0, *) {
-            await XBSRequestCacheContext.$bypassRead.withValue(true) {
-                await runReload()
-            }
-        } else {
-            await runReload()
         }
     }
 

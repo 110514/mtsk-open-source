@@ -140,12 +140,16 @@ struct XBSRequest: Sendable, Equatable {
     var acceptsHTTPErrorResponses = false
 
     /// 各动作的默认缓存时长（`_dicCacheTime`，§4.1）。
-    static func defaultCacheTime(for actionID: XBSActionID) -> TimeInterval {
+    /// 有声与视频源的正文多为带时效签名的媒体流地址，默认不落 1000 天长效盘缓存；
+    /// 若书源在配置中显式声明 `cacheTime`，调用方仍优先采用其声明值。
+    static func defaultCacheTime(for actionID: XBSActionID, sourceType: String? = nil) -> TimeInterval {
         switch actionID {
         case .searchBook: return 604_800
         case .bookDetail, .searchShudan, .shudanDetail, .relatedWord: return 864_000
         case .chapterList: return 600
-        case .chapterContent: return 86_400_000
+        case .chapterContent:
+            if sourceType == "audio" || sourceType == "video" { return 0 }
+            return 86_400_000
         case .paraCount: return 0
         case .bookWorld, .shudanList: return 86_400
         case .shupingList: return 3_600
@@ -216,7 +220,8 @@ struct XBSRequest: Sendable, Equatable {
             return XBSHTTPParams(value: value)
         }
         let tryCount = XBSValue.int(layers.value("tryCount")) ?? 1
-        let cacheTime = XBSValue.double(layers.value("cacheTime")) ?? defaultCacheTime(for: config.actionID)
+        let cacheTime = XBSValue.double(layers.value("cacheTime"))
+            ?? defaultCacheTime(for: config.actionID, sourceType: source.sourceType)
         let cacheKeySource = layers.value("cacheKey").flatMap(XBSValue.string).flatMap { $0.isEmpty ? nil : $0 }
             ?? url + (canonicalJSONCachePart ?? params?.unescapedString ?? "")
 
