@@ -9,18 +9,22 @@ struct LocalBookDetailRoute: View {
     let book: LocalBook
     var authorSearchFactory: ((String) -> AnyView)? = nil
     var onOpenReader: ((LocalBook, ChapterItem?) -> Void)? = nil
+    /// 呈现方自己接管阅读方式切换（阅读器内的详情面板就地换阅读器）；为空时按默认方式打开。
+    var onChooseReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)? = nil
     @StateObject private var reader = LocalBookReaderController(opensFromDetail: true)
 
     init(
         book: LocalBook,
         library: LocalBookLibrary,
         authorSearchFactory: ((String) -> AnyView)? = nil,
-        onOpenReader: ((LocalBook, ChapterItem?) -> Void)? = nil
+        onOpenReader: ((LocalBook, ChapterItem?) -> Void)? = nil,
+        onChooseReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)? = nil
     ) {
         self.book = book
         self.library = library
         self.authorSearchFactory = authorSearchFactory
         self.onOpenReader = onOpenReader
+        self.onChooseReadingMode = onChooseReadingMode
     }
 
     var body: some View {
@@ -28,7 +32,11 @@ struct LocalBookDetailRoute: View {
             container: container,
             book: book,
             library: library,
-            authorSearchFactory: authorSearchFactory
+            authorSearchFactory: authorSearchFactory,
+            onChooseReadingMode: onChooseReadingMode ?? (onOpenReader == nil ? { openedBook, mode in
+                LocalBookReadingMode.store(mode, bookID: openedBook.id)
+                reader.open(openedBook, in: library)
+            } : nil)
         ) { openedBook, chapter in
             if let onOpenReader {
                 onOpenReader(openedBook, chapter)
@@ -46,6 +54,7 @@ private struct LocalBookDetailHost: View {
     @StateObject private var viewModel: BookDetailViewModel
     @ObservedObject var library: LocalBookLibrary
     let authorSearchFactory: ((String) -> AnyView)?
+    let onChooseReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)?
     let onOpenReader: (LocalBook, ChapterItem?) -> Void
 
     init(
@@ -53,10 +62,12 @@ private struct LocalBookDetailHost: View {
         book: LocalBook,
         library: LocalBookLibrary,
         authorSearchFactory: ((String) -> AnyView)? = nil,
+        onChooseReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)?,
         onOpenReader: @escaping (LocalBook, ChapterItem?) -> Void
     ) {
         self.library = library
         self.authorSearchFactory = authorSearchFactory
+        self.onChooseReadingMode = onChooseReadingMode
         self.onOpenReader = onOpenReader
         _viewModel = StateObject(wrappedValue: BookDetailViewModel(
             item: SearchBookItem.localBook(book),
@@ -82,7 +93,8 @@ private struct LocalBookDetailHost: View {
         BookDetailView(
             viewModel: viewModel,
             authorSearchFactory: authorSearchFactory,
-            onOpenLocalReader: onOpenReader
+            onOpenLocalReader: onOpenReader,
+            onChooseLocalReadingMode: onChooseReadingMode
         )
             .task {
                 guard let book = viewModel.localBook else { return }

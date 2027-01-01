@@ -215,6 +215,13 @@ final class ComicReaderViewModel: ObservableObject {
     private let provider: ChapterProvider
     private let refreshProvider: ChapterProvider?
     private let imagePipeline: ComicImagePipeline
+    /// 本地页面来源（如本地 PDF）：按引擎请求的目标像素现渲染页面，不走网络图片管线与磁盘预取。
+    private let localPageImageLoader: ((ComicPage, CGFloat, ComicReadingMode) async throws -> UIImage)?
+    /// 本地书阅读：实际阅读记录按本地漫画写入（isLocal、不带书源）。
+    private let recordsLocalReading: Bool
+    /// 本地页面来源是否叠加超分：按目标像素现渲染的来源（PDF）不叠加，
+    /// 文件页来源（本地 EPUB 漫画）与在线漫画同一套逐页判断。
+    private let supportsUpscaling: Bool
     private let settings: ComicReaderSettings
     private let logger: AppLogger?
     /// 目录顺序的章节 index（卷已过滤，序号可能不连续；上下章按此顺序走）。
@@ -237,6 +244,8 @@ final class ComicReaderViewModel: ObservableObject {
     private var pendingNavigation: (id: UUID, chapterIndex: Int)?
     /// 已测量的页显示尺寸（pageID → size），滚动容器据此定行高。
     private var measuredSizes: [String: CGSize] = [:]
+    /// 分页模式最近一次真正出图的源页位置；程序化跳转在图片显示前不提交。
+    private var confirmedPageLocator: ComicReaderLocator?
     /// 显式刷新同章时的代次（即使正文 revision/页数未变，也能强制引擎重建并重拉图片）。
     private var chapterRefreshGenerations: [Int: Int] = [:]
     private var displayPreheatTask: (chapter: Int, page: Int, id: UUID, task: Task<Void, Never>)?
@@ -278,12 +287,13 @@ final class ComicReaderViewModel: ObservableObject {
         guard let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return false }
         LastActualReadingStore.shared.record(
             bookID: manifest.bookID,
-            sourceID: manifest.sourceID,
+            sourceID: recordsLocalReading ? "" : manifest.sourceID,
             mediaKind: "comic",
-            isLocal: false,
+            isLocal: recordsLocalReading,
             lastReadAt: confirmedTime,
             source: .actualReading
         )
+        confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: pageIndex, progressInPage: 0)
         if !wasConfirmed {
             publishProgress()
         }
@@ -298,6 +308,9 @@ final class ComicReaderViewModel: ObservableObject {
         imagePipeline: ComicImagePipeline,
         settings: ComicReaderSettings,
         logger: AppLogger? = nil,
+        localPageImageLoader: ((ComicPage, CGFloat, ComicReadingMode) async throws -> UIImage)? = nil,
+        supportsUpscaling: Bool? = nil,
+        recordsLocalReading: Bool = false,
         allowsAutomaticPrefetch: @escaping () -> Bool = { ReaderEnergyPolicy.allowsAutomaticPrefetch() },
         allowsExpandedPrefetch: @escaping () -> Bool = { ReaderEnergyPolicy.allowsExpandedPrefetch() },
         onProgressUpdate: ((ComicReaderLocator) -> Void)? = nil
@@ -308,6 +321,10 @@ final class ComicReaderViewModel: ObservableObject {
         self.provider = provider
         self.refreshProvider = refreshProvider
         self.imagePipeline = imagePipeline
+        self.localPageImageLoader = localPageImageLoader
+        // 默认与旧行为一致：自带页面来源的宿主（PDF）不开超分，在线漫画照旧。
+        self.supportsUpscaling = supportsUpscaling ?? (localPageImageLoader == nil)
+        self.recordsLocalReading = recordsLocalReading
         self.settings = settings
         self.logger = logger
         self.allowsAutomaticPrefetchProvider = allowsAutomaticPrefetch
@@ -316,6 +333,13 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     var isPrefetchingEnabled: Bool { settings.prefetchingEnabled }
+    /// 超分档位的只读镜像；写入在 ComicReaderSettings，引擎按页决定是否增强。
+    /// 由 supportsUpscaling 决定：按目标像素现渲染的来源（PDF）不叠加超分。
+    var upscalingMode: ComicUpscaleMode { supportsUpscaling ? settings.upscaleMode : .off }
+    /// 当前生效的模型：与档位同一处判定，PDF 这类按目标像素现渲染的来源不叠加超分。
+    var upscalingModel: ComicUpscaleModelSpec? {
+        supportsUpscaling ? settings.resolvedUpscaleModel : nil
+    }
 
     func refreshGeneration(for chapterIndex: Int) -> Int {
         chapterRefreshGenerations[chapterIndex] ?? 0
@@ -344,7 +368,11 @@ final class ComicReaderViewModel: ObservableObject {
     func isLastChapter(_ chapterIndex: Int) -> Bool { orderedIndices.last == chapterIndex }
 
     /// 全书百分比（按目录逻辑位置计；序号不连续时按序号算会超过 100%）。
+    /// 单章读物（如本地 PDF 整本作为一个章节）按页进度计。
     var chapterProgressPercent: Int {
+        if orderedIndices.count == 1, let manifest = currentManifest, manifest.pages.count > 1 {
+            return Int(Double(currentPageIndex + 1) / Double(manifest.pages.count) * 100)
+        }
         guard let position = chapterPosition, !orderedIndices.isEmpty else { return 0 }
         return Int(Double(position + 1) / Double(orderedIndices.count) * 100)
     }
@@ -651,6 +679,11 @@ final class ComicReaderViewModel: ObservableObject {
         if pageChanged { currentPageIndex = visiblePage }
         let visibleProgress = min(max(progressInPage, 0), 1)
         if self.progressInPage != visibleProgress { self.progressInPage = visibleProgress }
+        // 分页引擎只在锚点图真正显示后上报；记下这一页，供 publishProgress 放行。
+        if mode != .scroll {
+            confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: visiblePage,
+                                               progressInPage: visibleProgress)
+        }
         // 只有真正进入新章节内容区才推进章节（预加载不算进度，见 PR-4 交互）。
         if chapterChanged {
             updateScrollBuffer(around: chapterIndex, reset: mode != .scroll)
@@ -673,6 +706,10 @@ final class ComicReaderViewModel: ObservableObject {
               let source = sources[chapterIndex] else {
             throw ComicImageError.chapterNotLoaded
         }
+        if let localPageImageLoader {
+            let image = try await localPageImageLoader(page, maxPixelDimension, mode)
+            return (image, page.pageID)
+        }
         let request = ComicImageLoadRequest.make(
             page: page,
             manifest: manifest,
@@ -689,6 +726,11 @@ final class ComicReaderViewModel: ObservableObject {
     /// 2) 本章后续页渐进落盘（顺序推至本章末尾）：仅落盘不占解码内存，正常翻页不中断在途下载，跳页越界才重建；
     /// 3) 本章临近末尾或完成落盘后衔接下一章前几页。
     func scheduleReadAhead() {
+        // 本地页面来源现渲染：近邻预取由引擎经 loadImage 触发，不做落盘与下一章预取。
+        guard localPageImageLoader == nil else {
+            cancelImagePrefetch()
+            return
+        }
         guard settings.prefetchingEnabled else {
             cancelImagePrefetch()
             return
@@ -885,6 +927,9 @@ final class ComicReaderViewModel: ObservableObject {
               let source = sources[chapterIndex] else {
             throw ComicImageError.chapterNotLoaded
         }
+        if localPageImageLoader != nil {
+            return try await loadImage(chapterIndex: chapterIndex, page: page, maxPixelDimension: maxPixelDimension, priority: .userInitiated)
+        }
         await imagePipeline.evict(
             bookID: manifest.bookID,
             sourceID: manifest.sourceID,
@@ -898,6 +943,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 记录实测显示尺寸（容器图片加载完成后回调），供行高计算。
+    func measuredSize(forPageID pageID: String) -> CGSize? { measuredSizes[pageID] }
+
     func noteMeasuredSize(_ size: CGSize, forPageID pageID: String) {
         guard size.width > 0, size.height > 0 else { return }
         measuredSizes[pageID] = size
@@ -1055,21 +1102,37 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     private func publishProgress() {
+        // 分页模式：只有已确认出图的源页才能写入；目录跳转、换章和刷新在图片到达前不抢占位置。
+        if mode != .scroll {
+            guard let confirmed = confirmedPageLocator,
+                  confirmed.chapterIndex == currentChapterIndex,
+                  confirmed.pageIndex == currentPageIndex else { return }
+        }
         guard let locator = currentLocator() else { return }
         onProgressUpdate?(locator)
     }
 
     /// 当前阅读位置快照（清单未就绪时为 nil）。
     func currentLocator() -> ComicReaderLocator? {
-        guard let manifest = currentManifest else { return nil }
+        makeLocator(chapterIndex: currentChapterIndex, pageIndex: currentPageIndex, progressInPage: progressInPage)
+    }
+
+    /// 保存与加书架使用的位置：分页模式取最近真正出图的一页，避免未显示的跳转目标覆盖进度。
+    func locatorForSave() -> ComicReaderLocator? {
+        if mode != .scroll, let confirmedPageLocator { return confirmedPageLocator }
+        return currentLocator()
+    }
+
+    private func makeLocator(chapterIndex: Int, pageIndex: Int, progressInPage: Float) -> ComicReaderLocator? {
+        guard let manifest = manifests[chapterIndex] else { return nil }
         return ComicReaderLocator(
             bookID: manifest.bookID,
             sourceID: manifest.sourceID,
             chapterID: manifest.chapterID,
             chapterURL: manifest.chapterURL,
             chapterTitle: manifest.title,
-            chapterIndex: currentChapterIndex,
-            pageIndex: min(currentPageIndex, max(manifest.pages.count - 1, 0)),
+            chapterIndex: chapterIndex,
+            pageIndex: min(max(pageIndex, 0), max(manifest.pages.count - 1, 0)),
             pageCount: manifest.pages.count,
             progressInPage: progressInPage,
             mode: mode.rawValue,

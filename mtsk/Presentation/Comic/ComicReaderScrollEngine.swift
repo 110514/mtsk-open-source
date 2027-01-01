@@ -171,6 +171,8 @@ enum ComicScrollRow: Equatable {
 @MainActor
 protocol ComicReaderScrollEngineDelegate: AnyObject {
     func scrollEngineDidTapCenter(_ engine: ComicReaderScrollEngine)
+    /// 菜单显示时用户开始滑动：先收起菜单，滚动照常进行。
+    func scrollEngineDidBeginSwipe(_ engine: ComicReaderScrollEngine)
     func scrollEngine(_ engine: ComicReaderScrollEngine, didRequestChapter index: Int)
     func scrollEngine(_ engine: ComicReaderScrollEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?)
     func scrollEngine(
@@ -194,6 +196,8 @@ final class ComicScrollImageCell: UITableViewCell {
     /// 当前绑定的稳定页身份；异步结果返回时核对，不一致直接丢弃。
     private(set) var boundPageID: String?
     var hasDisplayedImage: Bool { pageImageView.image != nil && errorView.isHidden }
+    /// 当前显示的图片；增强替换时判断是否仍是同一张。
+    var displayedImage: UIImage? { hasDisplayedImage ? pageImageView.image : nil }
 
     /// 页面图片在整行第 `fraction` 高度处的明暗；还没出图时 nil。
     func pageIsDark(atVerticalFraction fraction: CGFloat) -> Bool? {
@@ -373,6 +377,15 @@ final class ComicScrollImageCell: UITableViewCell {
             }
             self.setNeedsLayout()
         }
+    }
+
+    /// 原位替换同一页的图片（增强结果）；页身份不符或正在加载新页时丢弃。
+    func show(image: UIImage, pageID: String, enhanced: Bool = false) {
+        guard boundPageID == pageID, loadTask == nil, errorView.isHidden else { return }
+        pageImageView.display(image, renderAtNativeWidth: usesNativeRaster, isEnhanced: enhanced)
+        placeholderLabel.isHidden = !usesNativeRaster
+        markImageLoaded(true, pageIndex: boundPage?.pageIndex)
+        setNeedsLayout()
     }
 
     func cancelLoading() {
@@ -1345,6 +1358,9 @@ extension ComicReaderScrollEngine: UITableViewDelegate {
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if isChromeVisible {
+            delegate?.scrollEngineDidBeginSwipe(self)
+        }
         requestedNextChapter = nil
         requestedPreviousChapter = nil
         triggeredFooterThisDrag = false
@@ -1489,12 +1505,43 @@ private extension ComicReaderScrollEngine {
         session.confirmDisplayedImage(chapterIndex: chapterIndex, pageIndex: page.pageIndex)
     }
 
+    /// 普通图已上屏；增强图就绪后只替换仍在窗口内、页身份未变的 cell。
+    /// 原生 XBS 行有自己的栅格显示规则，不参与增强。
+    private func enhanceInPlace(_ cell: ComicScrollImageCell, chapterIndex: Int, page: ComicPage) {
+        guard let session, let tier = session.upscalingMode.tier,
+              let model = session.upscalingModel,
+              ComicUpscaleCoordinator.shared.isAvailable,
+              cell.window != nil,
+              let image = cell.displayedImage,
+              session.sourceBundle(chapterIndex: chapterIndex)?.usesNativeXBS != true,
+              ComicUpscalePolicy.shouldEnhance(source: ComicImageDecoder.sourceSize(of: image),
+                                               demand: imagePixelDimension,
+                                               isNativeUnavailable: page.resource.isNativeUnavailablePage,
+                                               tier: tier)
+        else { return }
+        let pageID = page.pageID
+        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: pageID, image: image,
+                                                                   tier: tier, spec: model) {
+            cell.show(image: cached, pageID: pageID, enhanced: true)
+            return
+        }
+        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: pageID, tier: tier,
+                                               spec: model) { [weak self, weak cell] enhanced in
+            guard let cell, cell.window != nil,
+                  // 中途关掉超分、换档或换模型：晚到的上一轮结果不再上屏。
+                  self?.session?.upscalingMode.tier == tier,
+                  self?.session?.upscalingModel == model else { return }
+            cell.show(image: enhanced, pageID: pageID, enhanced: true)
+        }
+    }
+
     func configure(_ cell: ComicScrollImageCell, chapterIndex: Int, page: ComicPage, retry: Bool = false) {
         imageCells.add(cell)
         cell.onImageDisplayed = { [weak self] displayedCell in
             self?.confirmDisplayedImageIfVisible(for: displayedCell, at: nil)
             // 新页出图会改变状态行背后的明暗，原地刷新一次（不动行、不重排）。
             self?.reportStatusBackdrop()
+            self?.enhanceInPlace(displayedCell, chapterIndex: chapterIndex, page: page)
         }
         let total = session?.pageCount(chapterIndex: chapterIndex) ?? 0
         let pageText = total > 0 ? "\(page.pageIndex + 1) / \(total)" : "\(page.pageIndex + 1)"

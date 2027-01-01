@@ -15,6 +15,7 @@
 //  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
 //  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
 //  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/深灰/黑色），default 跟随系统
+//  - comic.upscale.mode / comic.upscale.model：超分档位与模型，默认关闭、动画模型
 //  - comic.swipeGesture.{up,down,left,right}：漫画四向拉动手势，default 均保持默认翻页/滚动
 //
 
@@ -35,6 +36,10 @@ import UIKit
         static let showScrollIndicator = "cr_showSI"
         static let prefetchingEnabled = "comic_prefetchingEnabled"
         static let pageTurn = "cr_pageType"
+        static let spreadMode = "comic.spreadMode"
+        static let spreadAlignsChapterFirstPage = "comic.spread.alignChapterFirstPage"
+        static let upscaleMode = "comic.upscale.mode"
+        static let upscaleModel = "comic.upscale.model"
         static let reversePageTurnDirection = "comic.pageTurn.reverseDirection"
         static let comicBackground = "comic.background"
     }
@@ -81,6 +86,40 @@ import UIKit
 
     /// 翻页方式（参考漫画阅读页底栏「翻页」菜单）。
     @Published var pageTurn: ComicPageTurnMode { didSet { defaults.set(pageTurn.rawValue, forKey: Key.pageTurn) } }
+    @Published var spreadMode: ComicSpreadMode { didSet { defaults.set(spreadMode.rawValue, forKey: Key.spreadMode) } }
+
+    /// 双页开关：开 = 横屏且屏幕够宽时自动并排两页，关 = 一次一页。
+    /// 键与取值沿用 `comic.spreadMode`，旧的 `dual` 读进来同样算开启，只是阈值更宽松。
+    var isSpreadEnabled: Bool {
+        get { spreadMode != .single }
+        set { spreadMode = newValue ? .auto : .single }
+    }
+
+    /// 封面对齐：每章第一页单独占一屏，并页从下一对开始。默认关闭，保持既有配对。
+    @Published var spreadAlignsChapterFirstPage: Bool {
+        didSet { defaults.set(spreadAlignsChapterFirstPage, forKey: Key.spreadAlignsChapterFirstPage) }
+    }
+
+    /// 超分档位：默认关闭。模型未打进包时阅读器不显示入口，读取到档位也按普通图处理。
+    @Published var upscaleMode: ComicUpscaleMode { didSet { defaults.set(upscaleMode.rawValue, forKey: Key.upscaleMode) } }
+
+    /// 超分模型：默认空。包内没有这一条时按随包提供的模型回落，缓存指纹跟着模型走。
+    @Published var upscaleModelID: String {
+        didSet { defaults.set(upscaleModelID, forKey: Key.upscaleModel) }
+    }
+
+    /// 实际生效的模型：设置里选的那条不在包里时，回落到第一个随包提供的模型；
+    /// 包内一条都没有时为空，超分入口也不显示。
+    var resolvedUpscaleModel: ComicUpscaleModelSpec? {
+        let bundled = ComicUpscaleModelSpec.bundled()
+        if let chosen = ComicUpscaleModelSpec.spec(id: upscaleModelID), bundled.contains(chosen) {
+            return chosen
+        }
+        return bundled.first
+    }
+
+    /// 面板里可选的模型：只列随包提供的那些。
+    var availableUpscaleModels: [ComicUpscaleModelSpec] { ComicUpscaleModelSpec.bundled() }
 
     /// 反转翻页方向：对平移与卡片生效，开启后下一页从左侧进入。
     @Published var reversePageTurnDirection: Bool {
@@ -127,8 +166,119 @@ import UIKit
             defaults.set(comicBackground.rawValue, forKey: Key.comicBackground)
         }
         self.pageTurn = pageTurnPreference.mode
+        self.spreadMode = defaults.string(forKey: Key.spreadMode).flatMap(ComicSpreadMode.init(rawValue:)) ?? .single
+        self.spreadAlignsChapterFirstPage = defaults.bool(forKey: Key.spreadAlignsChapterFirstPage)
+        self.upscaleMode = defaults.string(forKey: Key.upscaleMode).flatMap(ComicUpscaleMode.init(rawValue:)) ?? .off
+        // 未知或已下架的模型 id 读入后落回空值，避免面板停在一个没法用的选项上。
+        let storedUpscaleModel = defaults.string(forKey: Key.upscaleModel)
+        let upscaleModelID = storedUpscaleModel.flatMap(ComicUpscaleModelSpec.spec(id:))?.id ?? ""
+        if let storedUpscaleModel, storedUpscaleModel != upscaleModelID {
+            defaults.set(upscaleModelID, forKey: Key.upscaleModel)
+        }
+        self.upscaleModelID = upscaleModelID
         self.reversePageTurnDirection = pageTurnPreference.reversesDirection
         self.comicBackground = comicBackground
+    }
+}
+
+struct ComicUpscalePicker: View {
+    @Binding var selection: ComicUpscaleMode
+    @Binding var modelID: String
+    /// 随包提供的模型；只有一条时只讲取向，不给选择。
+    let models: [ComicUpscaleModelSpec]
+
+    private var modelSummary: String {
+        (models.first { $0.id == modelID } ?? models.first)?.summary ?? ""
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("超分")
+                    .appChromeFont(size: 15, weight: .medium)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                Text(selection.explanation)
+                    .appChromeFont(size: 12)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            AppSegmentedControl(
+                options: ComicUpscaleMode.allCases.map { (value: $0, title: $0.title) },
+                selection: $selection,
+                accessibilityIdentifier: "comic.upscale.mode"
+            )
+            if models.count > 1 {
+                AppSegmentedControl(
+                    options: models.map { (value: $0.id, title: $0.title) },
+                    selection: $modelID,
+                    accessibilityIdentifier: "comic.upscale.model"
+                )
+                Text(modelSummary)
+                    .appChromeFont(size: 12)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 10)
+    }
+}
+
+/// 双页阅读：一个开关 + 封面对齐。
+/// 开关只表达「要不要并页」；真的并排还要求横屏且宽度够，条件不满足时按单页显示。
+struct ComicSpreadPicker: View {
+    @Binding var isEnabled: Bool
+    @Binding var alignsChapterFirstPage: Bool
+
+    private var explanation: String {
+        isEnabled
+            ? "横屏且宽度足够时自动并排两页；竖屏或屏幕太窄仍按单页显示。"
+            : "一次显示一页。打开后横屏会自动尝试并排两页。"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("双页阅读")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    Text(explanation)
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("双页阅读", isOn: $isEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(ReaderSettingsStyle.accent)
+                    .accessibilityIdentifier("comic.spreadMode")
+            }
+            .frame(minHeight: 44)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("封面对齐")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(isEnabled ? 0.9 : 0.48))
+                    Text("每章第一页（章节封面、卷首彩页）单独占一屏，并页从下一对开始。第一章封面始终单独。")
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(isEnabled ? 0.4 : 0.3))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("封面对齐", isOn: $alignsChapterFirstPage)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(ReaderSettingsStyle.accent)
+                    .disabled(!isEnabled)
+                    .accessibilityIdentifier("comic.spread.alignChapterFirstPage")
+            }
+            .frame(minHeight: 44)
+        }
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 10)
     }
 }
 
@@ -171,6 +321,12 @@ enum ComicSettingsPage: String, Hashable {
     var followsSystemBrightness: Bool = true
     var onBrightnessChange: (Double) -> Void = { _ in }
     var onFollowsSystemBrightnessChange: (Bool) -> Void = { _ in }
+
+    /// 四向手势可选动作与支持集；在线漫画含换源，本地 PDF 不含。
+    var swipeAvailableActions: [ReaderSwipeGestureAction] = ComicReaderSettings.onlineSwipeActions
+    var swipeSupportedActions: Set<ReaderSwipeGestureAction> = ReaderSwipeGestureConfiguration.comicOnlineSupportedActions
+    /// 是否展示「边读边自动缓存」开关（本地页面来源不走网络缓存）。
+    var showsPrefetchingToggle = true
 
     private var accent: Color { ReaderSettingsStyle.accent }
     private var primaryText: Color { ReadingChromeStyle.onChrome(0.9) }
@@ -428,18 +584,20 @@ enum ComicSettingsPage: String, Hashable {
                 scope: .comic,
                 style: .readerChrome,
                 title: "四向手势",
-                availableActions: ComicReaderSettings.onlineSwipeActions,
+                availableActions: swipeAvailableActions,
                 conflictNotice: { config in
                     ReaderSwipeGesturePolicy.comicPagingConflictNotice(
                         configuration: config,
-                        supportedActions: ReaderSwipeGestureConfiguration.comicOnlineSupportedActions,
+                        supportedActions: swipeSupportedActions,
                         isScrollMode: settings.pageTurn.isScroll
                     )
                 }
             )
 
-            toggleRow(ComicReaderSettings.Key.prefetchingEnabled, isOn: $settings.prefetchingEnabled)
-            note(ComicReaderSettings.prefetchingDescription)
+            if showsPrefetchingToggle {
+                toggleRow(ComicReaderSettings.Key.prefetchingEnabled, isOn: $settings.prefetchingEnabled)
+                note(ComicReaderSettings.prefetchingDescription)
+            }
         }
     }
 

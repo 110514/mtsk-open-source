@@ -59,17 +59,6 @@ enum PDFPageMarginTrimmer {
         }
     }
 
-    /// Scans a low-resolution thumbnail of `page` to find the normalized content box with a comfortable breathing margin.
-    static func detectNormalizedCropRect(
-        for page: PDFPage,
-        paddingFraction: CGFloat = 0.025,
-        whiteThreshold: UInt8 = 244
-    ) -> NormalizedCropRect {
-        let probe = page.thumbnail(of: CGSize(width: 240, height: 320), for: .cropBox)
-        guard let cgImage = probe.cgImage else { return .full }
-        return detectNormalizedCropRect(in: cgImage, paddingFraction: paddingFraction, whiteThreshold: whiteThreshold)
-    }
-
     /// Scans a `CGImage` into an 8-bit grayscale buffer and returns the normalized non-white ink bounding box.
     static func detectNormalizedCropRect(
         in cgImage: CGImage,
@@ -78,24 +67,9 @@ enum PDFPageMarginTrimmer {
     ) -> NormalizedCropRect {
         let width = cgImage.width
         let height = cgImage.height
-        guard width >= 16, height >= 16 else { return .full }
-
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ), let storage = context.data else {
-            return .full
-        }
-        context.setFillColor(gray: 1.0, alpha: 1.0)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let pixels = storage.assumingMemoryBound(to: UInt8.self)
-        defer { withExtendedLifetime(context) {} }
+        guard width >= 16, height >= 16,
+              let probe = LocalPDFPageBitmap.grayscalePixels(of: cgImage) else { return .full }
+        let pixels = probe.pixels
 
         // Require a minimal number of dark pixels per row/column to ignore 1px scan dust.
         let minDarkPerRow = max(1, width / 200)
@@ -152,30 +126,26 @@ enum PDFPageMarginTrimmer {
     }
 
     /// Renders a high-resolution JPEG-ready `UIImage` cropped to the detected ink bounds.
+    /// 走和漫画阅读器同一套页面绘制，扫描页因此也能用上内嵌图直取。
     static func renderTrimmedImage(
         for page: PDFPage,
         baseSize: CGSize = CGSize(width: 2200, height: 2900),
         cropRect: NormalizedCropRect? = nil
     ) -> UIImage {
-        let normalized = cropRect ?? detectNormalizedCropRect(for: page)
-        let fullImage = page.thumbnail(of: baseSize, for: .cropBox)
-        guard normalized != .full, let cgImage = fullImage.cgImage else {
-            return fullImage
+        guard let pageRef = page.pageRef,
+              let pageSize = LocalPDFPageBitmap.pageSize(pageRef) else {
+            return page.thumbnail(of: baseSize, for: .cropBox)
         }
-        let imgW = CGFloat(cgImage.width)
-        let imgH = CGFloat(cgImage.height)
-        let pixelRect = CGRect(
-            x: floor(normalized.minX * imgW),
-            y: floor(normalized.minY * imgH),
-            width: ceil(normalized.width * imgW),
-            height: ceil(normalized.height * imgH)
-        ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
-
-        guard pixelRect.width >= 64, pixelRect.height >= 64,
-              let cropped = cgImage.cropping(to: pixelRect) else {
-            return fullImage
+        let normalized = cropRect ?? LocalPDFPageBitmap.detectCrop(page: pageRef)
+        // Keep the pixel size the previous thumbnail-then-crop path produced, so downstream layout is unchanged.
+        let full = LocalPDFPageBitmap.fit(pageSize, into: baseSize)
+        let cropped = CGSize(width: max(1, (full.width * normalized.width).rounded(.down)),
+                             height: max(1, (full.height * normalized.height).rounded(.down)))
+        guard normalized != .full, cropped.width >= 64, cropped.height >= 64,
+              let bitmap = LocalPDFPageBitmap.render(page: pageRef, size: cropped, crop: normalized) else {
+            return page.thumbnail(of: baseSize, for: .cropBox)
         }
-        return UIImage(cgImage: cropped, scale: fullImage.scale, orientation: fullImage.imageOrientation)
+        return UIImage(cgImage: bitmap)
     }
 }
 #endif

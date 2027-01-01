@@ -17,7 +17,10 @@ import UIKit
     /// 底栏状态行所在高度（自屏幕底边起算，含安全区）：引擎据此判断浮层文字该用亮字还是暗字。
     var statusProbeBottomInset: CGFloat = 0
     var allowsCustomSwipeGestures: Bool = false
+    var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = ReaderSwipeGestureConfiguration.comicOnlineSupportedActions
     var onTapCenter: () -> Void
+    /// 菜单显示时开始滑动：收起菜单，滚动照常进行。
+    var onSwipeWhileChromeVisible: () -> Void = {}
     var onRequestChapter: (Int) -> Void
     var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void = { _ in }
     var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void = { _, _ in }
@@ -46,6 +49,7 @@ import UIKit
         engine.session = session
         engine.isChromeVisible = isChromeVisible
         engine.allowsCustomSwipeGestures = allowsCustomSwipeGestures
+        engine.supportedCustomSwipeActions = supportedCustomSwipeActions
         engine.showsDividers = settings.showDividers
         engine.prefetchingEnabled = settings.prefetchingEnabled
         engine.fastScrollEnabled = settings.fastScroll
@@ -58,6 +62,7 @@ import UIKit
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onTapCenter: onTapCenter,
+            onSwipeWhileChromeVisible: onSwipeWhileChromeVisible,
             onRequestChapter: onRequestChapter,
             onSwipeHintChange: onSwipeHintChange,
             onCustomSwipeGesture: onCustomSwipeGesture
@@ -68,17 +73,20 @@ import UIKit
         weak var engine: ComicReaderScrollEngine?
         private var loadedChapterKey = ""
         let onTapCenter: () -> Void
+        let onSwipeWhileChromeVisible: () -> Void
         let onRequestChapter: (Int) -> Void
         var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void
         var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void
 
         init(
             onTapCenter: @escaping () -> Void,
+            onSwipeWhileChromeVisible: @escaping () -> Void,
             onRequestChapter: @escaping (Int) -> Void,
             onSwipeHintChange: @escaping (ReaderSwipeGestureHintState?) -> Void,
             onCustomSwipeGesture: @escaping (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void
         ) {
             self.onTapCenter = onTapCenter
+            self.onSwipeWhileChromeVisible = onSwipeWhileChromeVisible
             self.onRequestChapter = onRequestChapter
             self.onSwipeHintChange = onSwipeHintChange
             self.onCustomSwipeGesture = onCustomSwipeGesture
@@ -142,6 +150,7 @@ import UIKit
         }
 
         func scrollEngineDidTapCenter(_ engine: ComicReaderScrollEngine) { onTapCenter() }
+        func scrollEngineDidBeginSwipe(_ engine: ComicReaderScrollEngine) { onSwipeWhileChromeVisible() }
         func scrollEngine(_ engine: ComicReaderScrollEngine, didRequestChapter index: Int) { onRequestChapter(index) }
         func scrollEngine(_ engine: ComicReaderScrollEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?) {
             onSwipeHintChange(state)
@@ -163,12 +172,19 @@ import UIKit
     /// 反转翻页方向与卡片模式来自漫画设置，变更由上层 `.id` 重建引擎；背景色原地刷新。
     var isRightToLeft: Bool = false
     var isCardMode: Bool = false
+    var spreadMode: ComicSpreadMode = .single
+    /// 封面对齐：每章第一页单独占屏。变更由引擎重新分组，不需要重建引擎。
+    var spreadAlignsChapterFirstPage: Bool = false
+    var viewportInsets = EdgeInsets()
     var comicBackground: ComicBackgroundColor = .system
     var comicBackgroundSystemIsDark: Bool = false
     /// 底栏状态行所在高度（自屏幕底边起算，含安全区）：引擎据此判断浮层文字该用亮字还是暗字。
     var statusProbeBottomInset: CGFloat = 0
     var allowsCustomSwipeGestures: Bool = false
+    var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = ReaderSwipeGestureConfiguration.comicOnlineSupportedActions
     var onTapCenter: () -> Void
+    /// 菜单显示时开始滑动翻页：收起菜单，翻页照常进行。
+    var onSwipeWhileChromeVisible: () -> Void = {}
     var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void = { _ in }
     var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void = { _, _ in }
 
@@ -191,8 +207,12 @@ import UIKit
         engine.session = session
         engine.isChromeVisible = isChromeVisible
         engine.allowsCustomSwipeGestures = allowsCustomSwipeGestures
+        engine.supportedCustomSwipeActions = supportedCustomSwipeActions
         engine.isRightToLeft = isRightToLeft
         engine.isCardMode = isCardMode
+        engine.spreadMode = spreadMode
+        engine.spreadAlignsChapterFirstPage = spreadAlignsChapterFirstPage
+        engine.horizontalViewportInsets = UIEdgeInsets(top: 0, left: viewportInsets.leading, bottom: 0, right: viewportInsets.trailing)
         engine.comicBackground = comicBackground
         engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
         engine.statusProbeBottomInset = statusProbeBottomInset
@@ -201,6 +221,7 @@ import UIKit
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onTapCenter: onTapCenter,
+            onSwipeWhileChromeVisible: onSwipeWhileChromeVisible,
             onSwipeHintChange: onSwipeHintChange,
             onCustomSwipeGesture: onCustomSwipeGesture
         )
@@ -210,15 +231,18 @@ import UIKit
         weak var engine: ComicReaderPageEngine?
         private var loadedKey = ""
         let onTapCenter: () -> Void
+        let onSwipeWhileChromeVisible: () -> Void
         var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void
         var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void
 
         init(
             onTapCenter: @escaping () -> Void,
+            onSwipeWhileChromeVisible: @escaping () -> Void,
             onSwipeHintChange: @escaping (ReaderSwipeGestureHintState?) -> Void,
             onCustomSwipeGesture: @escaping (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void
         ) {
             self.onTapCenter = onTapCenter
+            self.onSwipeWhileChromeVisible = onSwipeWhileChromeVisible
             self.onSwipeHintChange = onSwipeHintChange
             self.onCustomSwipeGesture = onCustomSwipeGesture
         }
@@ -241,6 +265,7 @@ import UIKit
         }
 
         func pageEngineDidTapCenter(_ engine: ComicReaderPageEngine) { onTapCenter() }
+        func pageEngineDidBeginSwipe(_ engine: ComicReaderPageEngine) { onSwipeWhileChromeVisible() }
         func pageEngine(_ engine: ComicReaderPageEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?) {
             onSwipeHintChange(state)
         }

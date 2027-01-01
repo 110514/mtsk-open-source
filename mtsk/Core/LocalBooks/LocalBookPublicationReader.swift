@@ -156,7 +156,7 @@ actor LocalBookPublicationReader: LocalBookChapterReading {
                                pdfDisplayMode: pdfDisplayMode)
             } else {
                 let image = pdfDisplayMode == .original
-                    ? page.thumbnail(of: CGSize(width: 1800, height: 2400), for: .cropBox)
+                    ? LocalPDFPageBitmap.pageImage(page, box: CGSize(width: 1800, height: 2400))
                     : PDFPageMarginTrimmer.renderTrimmedImage(for: page)
                 guard let data = image.jpegData(compressionQuality: 0.88) else {
                     throw LocalBookImportError.invalid("PDF 页面无法展示。")

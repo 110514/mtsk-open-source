@@ -31,12 +31,73 @@ final class ComicPageImageView: UIImageView {
     /// 纵向切成这么多条横带采样：跟得上页面明暗变化，又不至于每行现算。
     private static let toneBucketCount = 20
 
-    func display(_ decoded: UIImage?, renderAtNativeWidth: Bool) {
+    /// 增强替换前的那一版位图，供长按对比；None 表示当前显示的就是原图。
+    private var comparisonOriginal: UIImage?
+    /// 增强结果本身，松开长按后换回来。
+    private var comparisonEnhanced: UIImage?
+    private var isComparingOriginal = false
+    private var didInstallComparison = false
+    private let compareBadge = UILabel()
+
+    /// 增强结果走 `isEnhanced: true`，普通图与原图走默认值：
+    /// 前者留下替换前的位图，后者清掉对比状态，换页或重载时不会拿上一页的原图对比。
+    func display(_ decoded: UIImage?, renderAtNativeWidth: Bool, isEnhanced: Bool = false) {
+        if isEnhanced, let current = image, current !== decoded {
+            comparisonOriginal = current
+        } else if !isEnhanced {
+            comparisonOriginal = nil
+        }
+        comparisonEnhanced = isEnhanced ? decoded : nil
+        isComparingOriginal = false
+        compareBadge.isHidden = true
         nativeSourceImage = renderAtNativeWidth ? decoded : nil
         renderedWidth = 0
         toneBuckets.removeAll()
         image = decoded
         if nativeSourceImage != nil { setNeedsLayout() }
+    }
+
+    /// 长按对比：按住看增强前的原图，松开回到增强图。没有可对比的两份时什么也不做。
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, !didInstallComparison else { return }
+        didInstallComparison = true
+        // UIImageView 默认不接收触摸；长按识别器挂在自己身上，必须先打开交互。
+        isUserInteractionEnabled = true
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleComparisonPress(_:)))
+        press.minimumPressDuration = 0.35
+        // 与双击缩放、翻页手势并存：长按本身不吞掉其它识别器的触摸。
+        press.cancelsTouchesInView = false
+        press.delegate = self
+        addGestureRecognizer(press)
+
+        compareBadge.text = "原图"
+        compareBadge.font = .systemFont(ofSize: 12, weight: .semibold)
+        compareBadge.textColor = .white
+        compareBadge.textAlignment = .center
+        compareBadge.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        compareBadge.layer.cornerRadius = 9
+        compareBadge.layer.masksToBounds = true
+        compareBadge.isHidden = true
+        compareBadge.isUserInteractionEnabled = false
+        addSubview(compareBadge)
+    }
+
+    @objc private func handleComparisonPress(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            guard !isComparingOriginal, let original = comparisonOriginal else { return }
+            isComparingOriginal = true
+            image = original
+            compareBadge.isHidden = false
+        case .ended, .cancelled, .failed:
+            guard isComparingOriginal else { return }
+            isComparingOriginal = false
+            image = comparisonEnhanced
+            compareBadge.isHidden = true
+        default:
+            break
+        }
     }
 
     /// 图片第 `fraction` 条横带是否偏暗（0 顶边、1 底边）；取不到像素时 nil。
@@ -53,6 +114,9 @@ final class ComicPageImageView: UIImageView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let badgeSize = CGSize(width: 44, height: 22)
+        compareBadge.frame = CGRect(x: (bounds.width - badgeSize.width) / 2, y: 12,
+                                    width: badgeSize.width, height: badgeSize.height)
         guard let source = nativeSourceImage else { return }
         let originalSize = ComicImageDecoder.sourceSize(of: source)
         guard originalSize.width > 0 else { return }
@@ -83,8 +147,15 @@ final class ComicPageImageView: UIImageView {
     }
 }
 
+extension ComicPageImageView: UIGestureRecognizerDelegate {
+    /// 长按对比与双击缩放、滚动平移同时存在：谁先识别都不用让另一个失败。
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+
 protocol ComicZoomPageViewDelegate: AnyObject {
-    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView)
+    /// - Parameter point: 双击位置（被点的页视图坐标）。双页合成后用它决定放大到哪一侧。
+    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView, at point: CGPoint)
     func zoomPageViewDidRequestRetry(_ view: ComicZoomPageView)
 }
 
@@ -98,10 +169,16 @@ final class ComicZoomPageView: UIView {
     private let errorView = UIStackView()
     private let retryButton = UIButton(type: .system)
     private var nativeUnavailable = false
+    private var lastFitSize = CGSize.zero
+    private var lastViewportSize = CGSize.zero
+    var horizontalAlignment: CGFloat = 0.5
+    /// 双页把两页合成一块，整块才是缩放单元：子页不再自己缩放，避免两页各自放大、中缝错开。
+    var allowsStandaloneZoom = true
 
     /// 当前绑定的稳定页身份；异步结果核对后显示。
     private(set) var boundPageID: String?
-    var hasDisplayedImage: Bool { imageView.image != nil && errorView.isHidden }
+    var displayedImage: UIImage? { errorView.isHidden ? imageView.image : nil }
+    var hasDisplayedImage: Bool { displayedImage != nil }
     /// 底栏状态行所在高度（自页面底边起算）：由引擎按外壳布局写入。
     var statusProbeBottomInset: CGFloat = 0
 
@@ -169,7 +246,7 @@ final class ComicZoomPageView: UIView {
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        delegate?.zoomPageViewDidDoubleTap(self)
+        delegate?.zoomPageViewDidDoubleTap(self, at: gesture.location(in: self))
     }
 
     override func layoutSubviews() {
@@ -187,12 +264,14 @@ final class ComicZoomPageView: UIView {
             return
         }
         let boundsSize = scrollView.bounds.size
-        guard boundsSize.width > 0, image.size.width > 0 else { return }
-        // aspectFit 尺寸：完整显示整图。
-        let scale = min(boundsSize.width / image.size.width, boundsSize.height / image.size.height)
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        guard let size = ComicReadingGeometry.aspectFit(image.size, in: boundsSize) else { return }
+        if abs(lastFitSize.width - size.width) < 0.5, abs(lastFitSize.height - size.height) < 0.5,
+           lastViewportSize == boundsSize { return }
+        lastFitSize = size
+        lastViewportSize = boundsSize
+        if scrollView.zoomScale > 1 { scrollView.setZoomScale(1, animated: false) }
         imageView.frame = CGRect(
-            x: max((boundsSize.width - size.width) / 2, 0),
+            x: max((boundsSize.width - size.width) * horizontalAlignment, 0),
             y: max((boundsSize.height - size.height) / 2, 0),
             width: size.width,
             height: size.height
@@ -219,14 +298,16 @@ final class ComicZoomPageView: UIView {
         placeholderLabel.isHidden = false
         errorView.isHidden = true
         imageView.display(nil, renderAtNativeWidth: false)
+        lastFitSize = .zero
+        lastViewportSize = .zero
         scrollView.zoomScale = 1.0
         markImageLoaded(false, pageText: pageText)
         setNeedsLayout()
     }
 
-    func show(image: UIImage, pageID: String) {
+    func show(image: UIImage, pageID: String, enhanced: Bool = false) {
         guard boundPageID == pageID else { return }
-        imageView.display(image, renderAtNativeWidth: nativeUnavailable)
+        imageView.display(image, renderAtNativeWidth: nativeUnavailable, isEnhanced: enhanced)
         placeholderLabel.isHidden = !nativeUnavailable
         errorView.isHidden = true
         markImageLoaded(true, pageText: placeholderLabel.text)
@@ -247,6 +328,7 @@ final class ComicZoomPageView: UIView {
     }
 
     func toggleZoom() {
+        guard allowsStandaloneZoom else { return }
         if scrollView.zoomScale > 1.05 {
             scrollView.setZoomScale(1.0, animated: true)
         } else {
@@ -375,49 +457,172 @@ final class ComicPageSurfaceView: UIView {
     }
 }
 
-/// 单页容器页（UIPageViewController 的 page）。
-final class ComicReaderPageContentViewController: UIViewController {
-    let chapterIndex: Int
+@MainActor final class ComicPageSlot {
     let page: ComicPage
-    let zoomView = ComicZoomPageView()
-    private var comicBackgroundColor: UIColor = .systemBackground
+    let view = ComicZoomPageView()
+    var imageRequest: Task<Void, Never>?
+    var requestedDimension: CGFloat?
+    var requestID = UUID()
 
-    init(chapterIndex: Int, page: ComicPage) {
+    init(_ page: ComicPage) { self.page = page }
+    deinit { imageRequest?.cancel() }
+}
+
+/// One controller represents one screen. Its anchor can be either source page in that screen.
+final class ComicReaderPageContentViewController: UIViewController, UIScrollViewDelegate {
+    let chapterIndex: Int
+    let refreshGeneration: Int
+    let slots: [ComicPageSlot]
+    private(set) var anchor: ComicPageSlot
+    private let orderedSlots: [ComicPageSlot]
+    private let spreadScroll: UIScrollView?
+    private let spreadCanvas = UIView()
+    private var comicBackgroundColor: UIColor = .systemBackground
+    /// 合成后页与页之间的间隔。0 表示两张图直接相接，整块作为一页；只有双页用到。
+    private static let spineSeam: CGFloat = 0
+
+    var page: ComicPage { anchor.page }
+    var zoomView: ComicZoomPageView { anchor.view }
+    var zoomScroll: UIScrollView { spreadScroll ?? zoomView.scrollView }
+
+    init(chapterIndex: Int, refreshGeneration: Int, pages: [ComicPage], anchorIndex: Int, isRightToLeft: Bool) {
         self.chapterIndex = chapterIndex
-        self.page = page
+        self.refreshGeneration = refreshGeneration
+        let slots = pages.map(ComicPageSlot.init)
+        self.slots = slots
+        anchor = slots[anchorIndex]
+        orderedSlots = isRightToLeft ? Array(slots.reversed()) : slots
+        spreadScroll = slots.count == 2 ? UIScrollView() : nil
         super.init(nibName: nil, bundle: nil)
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func selectAnchor(at index: Int) {
+        anchor = slots[index]
     }
 
-    /// 应用漫画背景；圆角裁切和卡片阴影都覆盖在这层颜色之上。
     func applyComicBackgroundColor(_ color: UIColor) {
         comicBackgroundColor = color
-        if let surface = viewIfLoaded as? ComicPageSurfaceView {
-            surface.backgroundColor = color
-        }
+        viewIfLoaded?.backgroundColor = color
     }
 
     override func loadView() {
-        // 外层容器承载漫画背景与卡片翻页阴影；zoomView 始终铺满页面。
         let container = ComicPageSurfaceView(frame: .zero)
         container.backgroundColor = comicBackgroundColor
-        container.contentView.addSubview(zoomView)
+        if let scroll = spreadScroll {
+            scroll.delegate = self
+            scroll.contentInsetAdjustmentBehavior = .never
+            scroll.minimumZoomScale = 1
+            scroll.maximumZoomScale = 4
+            scroll.showsVerticalScrollIndicator = false
+            scroll.showsHorizontalScrollIndicator = false
+            container.contentView.addSubview(scroll)
+            scroll.addSubview(spreadCanvas)
+            // 占位、失败重试与图片标识留在各自的子页；缩放只给合成后的整块。
+            for (index, slot) in orderedSlots.enumerated() {
+                slot.view.horizontalAlignment = index == 0 ? 1 : 0
+                slot.view.scrollView.isScrollEnabled = false
+                slot.view.scrollView.pinchGestureRecognizer?.isEnabled = false
+                slot.view.allowsStandaloneZoom = false
+                spreadCanvas.addSubview(slot.view)
+            }
+        } else {
+            container.contentView.addSubview(zoomView)
+        }
         view = container
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard let surface = view as? ComicPageSurfaceView else { return }
-        zoomView.frame = surface.bounds
+        guard let scroll = spreadScroll else { zoomView.frame = view.bounds; return }
+        // 旋转或分屏改变视口：先回到原比例，再按新视口重排，免得缩放态下的旧画布被拉变形。
+        if scroll.frame.size != view.bounds.size, scroll.zoomScale > 1.001 {
+            scroll.setZoomScale(1, animated: false)
+        }
+        scroll.frame = view.bounds
+        layoutSpread(in: view.bounds)
+    }
+
+    /// 两页同高、边缘相接，画布就是这一整块：缩放、平移与双击都以它为单位，不再各页各放大。
+    /// 任一侧还没出图时退回等宽半格，占位与图片标识先落在各自那一侧，出图后再合成。
+    private func layoutSpread(in bounds: CGRect) {
+        guard let scroll = spreadScroll, bounds.width > 0, bounds.height > 0 else { return }
+        // 缩放中改画布会打断手势：松手回到原比例后由下一轮布局补上。
+        guard !scroll.isZooming, scroll.zoomScale <= 1.001 else { return }
+        let scale = view.window?.windowScene?.screen.scale ?? traitCollection.displayScale
+        let sizes = orderedSlots.map { $0.view.displayedImage?.size ?? .zero }
+        if let layout = ComicSpreadLayout.layout(pageSizes: sizes, in: bounds.size,
+                                                 seam: Self.spineSeam, scale: scale) {
+            spreadCanvas.frame = CGRect(origin: .zero, size: layout.groupFrame.size)
+            for (slot, frame) in zip(orderedSlots, layout.pageFrames) {
+                slot.view.frame = frame.offsetBy(dx: -layout.groupFrame.minX, dy: -layout.groupFrame.minY)
+            }
+        } else {
+            let half = Self.slotViewport(bounds.size, paired: true)
+            spreadCanvas.frame = CGRect(origin: .zero, size: bounds.size)
+            for (index, slot) in orderedSlots.enumerated() {
+                slot.view.frame = CGRect(x: CGFloat(index) * half.width, y: 0, width: half.width, height: half.height)
+            }
+        }
+        scroll.contentSize = spreadCanvas.bounds.size
+        centerSpreadCanvas(in: scroll)
+    }
+
+    /// 画布小于视口时手动居中：UIScrollView 只在缩放回调里帮忙居中，静止时要自己放。
+    private func centerSpreadCanvas(in scroll: UIScrollView) {
+        var frame = spreadCanvas.frame
+        frame.origin.x = max((scroll.bounds.width - frame.width) / 2, 0)
+        frame.origin.y = max((scroll.bounds.height - frame.height) / 2, 0)
+        spreadCanvas.frame = frame
+    }
+
+    static func slotViewport(_ size: CGSize, paired: Bool) -> CGSize {
+        paired ? CGSize(width: max(0, (size.width - spineSeam) / 2), height: size.height) : size
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { spreadCanvas }
+
+    /// 合成块整体缩放时把画布居中；单页由各自滚动视图处理。
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard scrollView === spreadScroll else { return }
+        centerSpreadCanvas(in: scrollView)
+        // 缩回原比例后补齐缩放期间跳过的那次重排。
+        if scrollView.zoomScale <= 1.001 { view.setNeedsLayout() }
+    }
+
+    /// 双页只缩放合成后的整块；双击落在哪一侧就放大到那一侧附近。单页仍缩放自己。
+    func toggleZoom(at pointInCanvas: CGPoint? = nil) {
+        guard let scroll = spreadScroll else { zoomView.toggleZoom(); return }
+        guard scroll.zoomScale <= 1.05 else { scroll.setZoomScale(1, animated: true); return }
+        let target: CGFloat = 2.5
+        if let point = pointInCanvas, spreadCanvas.bounds.width > 0, spreadCanvas.bounds.height > 0 {
+            let size = CGSize(width: scroll.bounds.width / target, height: scroll.bounds.height / target)
+            scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                                   width: size.width, height: size.height), animated: true)
+            return
+        }
+        scroll.setZoomScale(target, animated: true)
+    }
+
+    /// 子页里的坐标换到合成块上：双击位置决定放大到哪一页。
+    func canvasPoint(from point: CGPoint, in slotView: UIView) -> CGPoint? {
+        guard spreadScroll != nil, slotView.isDescendant(of: spreadCanvas) else { return nil }
+        return slotView.convert(point, to: spreadCanvas)
+    }
+
+    /// 出图或换图之后重排：图片尺寸决定两页的宽度与合成分界。
+    func refreshSpreadLayout() {
+        guard spreadScroll != nil else { return }
+        viewIfLoaded?.setNeedsLayout()
     }
 }
 
 @MainActor
 protocol ComicReaderPageEngineDelegate: AnyObject {
     func pageEngineDidTapCenter(_ engine: ComicReaderPageEngine)
+    /// 菜单显示时用户滑动翻页：先收起菜单，翻页照常由分页容器完成。
+    func pageEngineDidBeginSwipe(_ engine: ComicReaderPageEngine)
     func pageEngine(_ engine: ComicReaderPageEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?)
     func pageEngine(
         _ engine: ComicReaderPageEngine,
@@ -476,6 +681,16 @@ final class ComicReaderPageEngine: UIViewController {
 
     /// 卡片翻页：复用系统分页手势与回弹，仅按滚动进度调整前后两页的图层。变更由上层重建引擎。
     var isCardMode = false
+    var spreadMode: ComicSpreadMode = .single {
+        didSet { if oldValue != spreadMode { scheduleRegroup() } }
+    }
+    /// 封面对齐：每章第一页单独占屏，并页从下一对开始；第一章封面本来就单独。
+    var spreadAlignsChapterFirstPage = false {
+        didSet { if oldValue != spreadAlignsChapterFirstPage { scheduleRegroup() } }
+    }
+    var horizontalViewportInsets: UIEdgeInsets = .zero {
+        didSet { if oldValue != horizontalViewportInsets { viewIfLoaded?.setNeedsLayout() } }
+    }
 
     private var cardScrollObservation: NSKeyValueObservation?
     private weak var observedCardScrollView: UIScrollView?
@@ -502,6 +717,9 @@ final class ComicReaderPageEngine: UIViewController {
     )
     /// 线性页表（与会话缓冲章节一致）。
     private var linearPages: [(chapterIndex: Int, page: ComicPage)] = []
+    private var grouping = ComicSpreadIndex(chapters: [Int](), solo: { _ in false }, enabled: false)
+    private var groupsArePaired = false
+    private var regroupScheduled = false
     private var pendingPages: [(chapterIndex: Int, page: ComicPage)]?
     private struct PageRequest {
         let chapterIndex: Int
@@ -541,7 +759,7 @@ final class ComicReaderPageEngine: UIViewController {
         guard let current = pager.viewControllers?.first as? ComicReaderPageContentViewController else {
             return false
         }
-        return current.zoomView.scrollView.zoomScale > 1.01
+        return current.zoomScroll.zoomScale > 1.01
     }
 
     private func setupCustomSwipeGesture() {
@@ -583,7 +801,16 @@ final class ComicReaderPageEngine: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        pager.view.frame = view.bounds
+        let frame = view.bounds.inset(by: horizontalViewportInsets)
+        if pager.view.frame != frame, !frame.isEmpty {
+            pager.view.frame = frame
+            if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController {
+                loadPageContent(current)
+            }
+        }
+        if groupsArePaired != spreadMode.usesSpreads(viewport: pager.view.bounds.size) {
+            scheduleRegroup()
+        }
         if isCardMode || observedCardScrollView != nil {
             refreshCardEffect()
         }
@@ -594,6 +821,8 @@ final class ComicReaderPageEngine: UIViewController {
         super.didMove(toParent: parent)
         guard parent == nil else { return }
         cancelNeighborPrefetches()
+        // 离开阅读器后不再需要增强结果；回看同一页时按缓存重建。
+        ComicUpscaleCoordinator.shared.cancelAll()
         cardScrollObservation = nil
         observedCardScrollView = nil
         if isCardMode { resetCardEffect() }
@@ -622,14 +851,45 @@ final class ComicReaderPageEngine: UIViewController {
             pendingPages = pages
             return
         }
+        let previousGroups = grouping.groups
+        let samePages = linearPages.elementsEqual(pages) { $0.chapterIndex == $1.chapterIndex && $0.page == $1.page }
         linearPages = pages
-        if (pager.viewControllers?.isEmpty ?? true) && !linearPages.isEmpty {
-            if let session {
-                showPage(chapterIndex: session.currentChapterIndex, pageIndex: session.currentPageIndex, animated: false)
-            } else {
-                let first = linearPages[0]
-                showPage(chapterIndex: first.chapterIndex, pageIndex: first.page.pageIndex, animated: false)
-            }
+        groupsArePaired = spreadMode.usesSpreads(viewport: pager.view.bounds.size)
+        let alignsChapterFirstPage = spreadAlignsChapterFirstPage
+        grouping = ComicSpreadIndex(chapters: pages.map(\.chapterIndex), solo: { position in
+            let entry = pages[position]
+            return entry.page.resource.isNativeUnavailablePage
+                || (entry.page.pageIndex == 0 && (entry.chapterIndex == 0 || alignsChapterFirstPage))
+                || isWide(session?.measuredSize(forPageID: entry.page.pageID))
+        }, enabled: groupsArePaired)
+        if !samePages || previousGroups != grouping.groups {
+            // UIKit may still hold neighbors from the old grouping.
+            pager.dataSource = nil
+            pager.dataSource = self
+        }
+        guard pendingPage == nil, session?.programmaticNavigationTarget == nil,
+              let first = pages.first else { return }
+        if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController,
+           pagePosition(of: current) != nil {
+            showPage(chapterIndex: current.chapterIndex, pageIndex: current.page.pageIndex, animated: false)
+        } else {
+            showPage(chapterIndex: session?.currentChapterIndex ?? first.chapterIndex,
+                     pageIndex: session?.currentPageIndex ?? first.page.pageIndex, animated: false)
+        }
+    }
+
+    private func isWide(_ size: CGSize?) -> Bool {
+        guard let size, size.height > 0 else { return false }
+        return size.width / size.height >= 1.2
+    }
+
+    private func scheduleRegroup() {
+        guard !regroupScheduled else { return }
+        regroupScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.regroupScheduled = false
+            if self.pendingPages == nil { self.reload(pages: self.linearPages) }
         }
     }
 
@@ -642,21 +902,27 @@ final class ComicReaderPageEngine: UIViewController {
         guard let position = linearPages.firstIndex(where: {
             $0.chapterIndex == chapterIndex && $0.page.pageIndex == pageIndex
         }) else { return }
+        let screen = grouping.screensBySource[position]
+        let group = grouping.groups[screen]
+        let current = pager.viewControllers?.first as? ComicReaderPageContentViewController
+        if let current, current.chapterIndex == chapterIndex,
+           current.refreshGeneration == session?.refreshGeneration(for: chapterIndex),
+           current.slots.map(\.page) == group.map({ linearPages[$0].page }) {
+            current.selectAnchor(at: position - group.lowerBound)
+            loadPageContent(current)
+            confirmVisibleImageIfCurrent(current)
+            return
+        }
         transitionID &+= 1
         let id = transitionID
         programmaticTransitionID = id
         armTransitionWatchdog()
         if isCardMode { resetCardEffect() }
-        let vc = contentViewController(at: position)
+        let vc = contentViewController(at: screen, anchorPosition: position, reusingImagesFrom: current)
         pager.setViewControllers([vc], direction: .forward, animated: animated) { [weak self] _ in
             guard let self, self.programmaticTransitionID == id else { return }
-            self.programmaticTransitionID = nil
-            self.disarmTransitionWatchdog()
-            self.scheduleCardEffectRefresh()
-            self.confirmVisibleImageIfCurrent(vc)
-            self.schedulePendingPresentation()
+            self.finishTransition()
         }
-        loadPageContent(vc)
     }
 
     private func armTransitionWatchdog() {
@@ -679,11 +945,16 @@ final class ComicReaderPageEngine: UIViewController {
             armTransitionWatchdog()
             return
         }
-        // 置空后迟到的完成回调按 id 对不上，直接忽略。
+        finishTransition()
+    }
+
+    private func finishTransition() {
         programmaticTransitionID = nil
         isGestureTransitioning = false
-        if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController, pendingPage == nil {
-            session?.reportVisiblePosition(chapterIndex: current.chapterIndex, pageIndex: current.page.pageIndex, progressInPage: 0)
+        disarmTransitionWatchdog()
+        if let current = pager.viewControllers?.first as? ComicReaderPageContentViewController {
+            loadPageContent(current)
+            confirmVisibleImageIfCurrent(current)
         }
         scheduleCardEffectRefresh()
         schedulePendingPresentation()
@@ -708,72 +979,145 @@ final class ComicReaderPageEngine: UIViewController {
         }
     }
 
-    private func contentViewController(at position: Int) -> ComicReaderPageContentViewController {
-        let entry = linearPages[position]
-        let vc = ComicReaderPageContentViewController(chapterIndex: entry.chapterIndex, page: entry.page)
+    private func contentViewController(
+        at screen: Int,
+        anchorPosition: Int? = nil,
+        reusingImagesFrom previous: ComicReaderPageContentViewController? = nil
+    ) -> ComicReaderPageContentViewController {
+        let group = grouping.groups[screen]
+        let entry = linearPages[group.lowerBound]
+        let generation = session?.refreshGeneration(for: entry.chapterIndex) ?? 0
+        let vc = ComicReaderPageContentViewController(chapterIndex: entry.chapterIndex, refreshGeneration: generation,
+            pages: group.map { linearPages[$0].page },
+            anchorIndex: (anchorPosition ?? group.lowerBound) - group.lowerBound, isRightToLeft: isRightToLeft)
         pageControllers.add(vc)
         vc.applyComicBackgroundColor(comicBackground.resolvedColor(systemIsDark: comicBackgroundSystemIsDark))
-        vc.zoomView.delegate = self
-        // 创建即加载：滑动到位时首屏已就绪（管线按稳定身份去重，不重复下载）。
-        loadPageContent(vc)
+        for slot in vc.slots { slot.view.delegate = self }
+        let previousSlots = previous?.chapterIndex == vc.chapterIndex && previous?.refreshGeneration == generation
+            ? previous?.slots ?? [] : []
+        loadPageContent(vc, reusing: previousSlots)
         return vc
     }
 
-    private func loadPageContent(_ vc: ComicReaderPageContentViewController) {
+    private func loadPageContent(_ vc: ComicReaderPageContentViewController, reusing previousSlots: [ComicPageSlot] = []) {
         guard let session else { return }
         let total = session.pageCount(chapterIndex: vc.chapterIndex) ?? 0
-        let unavailable = vc.page.resource.isNativeUnavailablePage
-        let separator = unavailable ? "/" : " / "
-        let text = total > 0 ? "\(vc.page.pageIndex + 1)\(separator)\(total)" : "\(vc.page.pageIndex + 1)"
-        vc.zoomView.bind(pageID: vc.page.pageID, pageText: text, nativeUnavailable: unavailable)
-        loadImage(for: vc, retry: false)
-        // 预取相邻页（低优先级）。
-        prefetchNeighbors(of: vc)
+        let ordered = [vc.anchor] + vc.slots.filter { $0 !== vc.anchor }
+        for slot in ordered {
+            let page = slot.page
+            let unavailable = page.resource.isNativeUnavailablePage
+            let separator = unavailable ? "/" : " / "
+            let text = total > 0 ? "\(page.pageIndex + 1)\(separator)\(total)" : "\(page.pageIndex + 1)"
+            if slot.view.boundPageID != page.pageID {
+                slot.view.bind(pageID: page.pageID, pageText: text, nativeUnavailable: unavailable)
+                if let previous = previousSlots.first(where: { $0.page == page }),
+                   let image = previous.view.displayedImage {
+                    slot.view.show(image: image, pageID: page.pageID)
+                }
+            }
+            loadImage(for: vc, slot: slot, retry: false)
+        }
+        // 复用上一屏的位图或重新绑定时图片尺寸可能刚确定，双页按新尺寸重新合成。
+        vc.refreshSpreadLayout()
+        if pager.viewControllers?.first === vc { prefetchNeighbors(of: vc) }
     }
 
-    /// 页面控制器在入口处的页表下标（按章节 + 稳定页身份定位）。
     private func pagePosition(of vc: ComicReaderPageContentViewController) -> Int? {
-        linearPages.firstIndex { $0.chapterIndex == vc.chapterIndex && $0.page.pageID == vc.page.pageID }
+        guard let index = linearPages.firstIndex(where: { $0.chapterIndex == vc.chapterIndex && $0.page.pageID == vc.page.pageID })
+        else { return nil }
+        return grouping.screensBySource[index]
     }
 
     /// 加载（或失败重试）单页图片并回填缩放页视图。
-    private func loadImage(for vc: ComicReaderPageContentViewController, retry: Bool) {
-        Task { [weak self, weak vc] in
-            guard let vc, let session = self?.session else { return }
-            let dimension = self?.imagePixelDimension ?? 1024
+    private func loadImage(for vc: ComicReaderPageContentViewController, slot: ComicPageSlot, retry: Bool) {
+        let chapter = vc.chapterIndex, page = slot.page
+        guard let session, let dimension = imagePixelDimension(for: page, paired: vc.slots.count == 2),
+              retry || dimension != slot.requestedDimension else { return }
+        slot.imageRequest?.cancel()
+        let token = UUID()
+        slot.requestID = token
+        slot.requestedDimension = dimension
+        slot.imageRequest = Task { [weak self, weak vc, weak slot] in
             do {
                 let result: (image: UIImage, pageID: String)
                 if retry {
-                    result = try await session.retryPage(
-                        chapterIndex: vc.chapterIndex, page: vc.page, maxPixelDimension: dimension
-                    )
+                    result = try await session.retryPage(chapterIndex: chapter, page: page, maxPixelDimension: dimension)
                 } else {
-                    result = try await session.loadImage(
-                        chapterIndex: vc.chapterIndex, page: vc.page, maxPixelDimension: dimension, priority: .userInitiated
-                    )
+                    result = try await session.loadImage(chapterIndex: chapter, page: page,
+                                                         maxPixelDimension: dimension, priority: .userInitiated)
                 }
-                await MainActor.run {
-                    vc.zoomView.show(image: result.image, pageID: result.pageID)
-                    self?.confirmVisibleImageIfCurrent(vc)
+                guard !Task.isCancelled, let self, let vc, let slot, slot.requestID == token else { return }
+                let size = ComicImageDecoder.sourceSize(of: result.image)
+                let changedWidthClass = self.isWide(session.measuredSize(forPageID: page.pageID)) != self.isWide(size)
+                session.noteMeasuredSize(size, forPageID: page.pageID)
+                slot.view.show(image: result.image, pageID: result.pageID)
+                vc.refreshSpreadLayout()
+                if changedWidthClass, self.groupsArePaired { self.scheduleRegroup() }
+                if let tier = session.upscalingMode.tier,
+                   let model = session.upscalingModel,
+                   ComicUpscalePolicy.shouldEnhance(source: size, demand: dimension,
+                                                    isNativeUnavailable: page.resource.isNativeUnavailablePage,
+                                                    tier: tier) {
+                    self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image,
+                                        tier: tier, model: model)
                 }
+                self.confirmVisibleImageIfCurrent(vc)
             } catch {
-                await MainActor.run {
-                    vc.zoomView.showError(pageID: vc.page.pageID)
-                }
+                guard !Task.isCancelled, let slot, slot.requestID == token, !slot.view.hasDisplayedImage else { return }
+                slot.view.showError(pageID: page.pageID)
             }
         }
     }
 
+    /// 普通图先上屏；增强图就绪后，只有同一页仍是当前绑定、开关未关时才原位替换。
+    /// 缓存命中时直接换图，不再等一轮推理。失败与取消都保持普通图。
+    private func enhanceInPlace(vc: ComicReaderPageContentViewController, slot: ComicPageSlot,
+                                token: UUID, image: UIImage, tier: ComicUpscaleTier,
+                                model: ComicUpscaleModelSpec) {
+        // 只增强已经在窗口里的页；预加载的邻页不触发，避免把预读变成后台增强。
+        guard session != nil, vc.viewIfLoaded?.window != nil,
+              ComicUpscaleCoordinator.shared.isAvailable else { return }
+        let page = slot.page
+        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image,
+                                                                   tier: tier, spec: model) {
+            slot.view.show(image: cached, pageID: page.pageID, enhanced: true)
+            vc.refreshSpreadLayout()
+            return
+        }
+        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier,
+                                               spec: model) { [weak self, weak slot] enhanced in
+            guard let self, let slot, slot.requestID == token,
+                  // 中途关掉超分、换档或换模型：晚到的上一轮结果不再上屏。
+                  self.session?.upscalingMode.tier == tier,
+                  self.session?.upscalingModel == model,
+                  slot.view.boundPageID == page.pageID else { return }
+            slot.view.show(image: enhanced, pageID: page.pageID, enhanced: true)
+            vc.refreshSpreadLayout()
+        }
+    }
+
+    /// 锚点源页真正出图后才提交阅读位置并确认实际阅读：双页同屏保存的是锚点，
+    /// 图片加载失败或尚未落地时不会先占住下一页的位置。
     private func confirmVisibleImageIfCurrent(_ vc: ComicReaderPageContentViewController) {
-        guard !isGestureTransitioning,
-              pager.viewControllers?.first === vc,
-              vc.zoomView.boundPageID == vc.page.pageID,
-              vc.zoomView.hasDisplayedImage else { return }
-        session?.confirmDisplayedImage(chapterIndex: vc.chapterIndex, pageIndex: vc.page.pageIndex)
+        guard !isGestureTransitioning, programmaticTransitionID == nil, pendingPage == nil,
+              let session, session.programmaticNavigationTarget == nil,
+              vc.refreshGeneration == session.refreshGeneration(for: vc.chapterIndex),
+              pager.viewControllers?.first === vc, vc.viewIfLoaded?.window != nil,
+              vc.zoomView.boundPageID == vc.page.pageID, vc.zoomView.hasDisplayedImage else { return }
+        if session.currentChapterIndex != vc.chapterIndex || session.currentPageIndex != vc.page.pageIndex {
+            session.reportVisiblePosition(chapterIndex: vc.chapterIndex, pageIndex: vc.page.pageIndex, progressInPage: 0)
+        }
+        session.confirmDisplayedImage(chapterIndex: vc.chapterIndex, pageIndex: vc.page.pageIndex)
         reportStatusBackdrop()
     }
 
-    private var imagePixelDimension: CGFloat { max(view.bounds.width * traitCollection.displayScale, 1024) }
+    private func imagePixelDimension(for page: ComicPage, paired: Bool) -> CGFloat? {
+        let size = ComicReaderPageContentViewController.slotViewport(pager.view.bounds.size, paired: paired)
+        let scale = view.window?.windowScene?.screen.scale ?? traitCollection.displayScale
+        if page.resource.isNativeUnavailablePage { return max(size.width * scale, 1024) }
+        return ComicReadingGeometry.decodeDimension(viewport: size, scale: scale,
+                                                   source: session?.measuredSize(forPageID: page.pageID))
+    }
 
     private func cancelNeighborPrefetches() {
         neighborPrefetchTasks.forEach { $0.cancel() }
@@ -783,22 +1127,27 @@ final class ComicReaderPageEngine: UIViewController {
     private func prefetchNeighbors(of vc: ComicReaderPageContentViewController) {
         cancelNeighborPrefetches()
         guard let session, session.isPrefetchingEnabled, let position = pagePosition(of: vc) else { return }
-        let dimension = imagePixelDimension
         for neighbor in [position - 1, position + 1] {
-            guard linearPages.indices.contains(neighbor) else { continue }
-            let entry = linearPages[neighbor]
-            let task = Task { [weak session] in
-                guard !Task.isCancelled else { return }
-                // 与可见页同尺寸档：内存键才一致，进页时直接命中，
-                // 不再在翻页动画里异步解码（1024 档喂不了 1284 档的请求）。
-                _ = try? await session?.loadImage(
-                    chapterIndex: entry.chapterIndex,
-                    page: entry.page,
-                    maxPixelDimension: dimension,
-                    priority: .utility
-                )
+            guard grouping.groups.indices.contains(neighbor) else { continue }
+            // 整屏预取：双页屏两页都按对半视口取图，进屏时同档命中。
+            let group = grouping.groups[neighbor]
+            let paired = group.count == 2
+            for source in group {
+                let entry = linearPages[source]
+                guard let dimension = imagePixelDimension(for: entry.page, paired: paired) else { continue }
+                let task = Task { [weak session] in
+                    guard !Task.isCancelled else { return }
+                    // 与可见页同尺寸档：内存键才一致，进页时直接命中，
+                    // 不再在翻页动画里异步解码（1024 档喂不了 1284 档的请求）。
+                    _ = try? await session?.loadImage(
+                        chapterIndex: entry.chapterIndex,
+                        page: entry.page,
+                        maxPixelDimension: dimension,
+                        priority: .utility
+                    )
+                }
+                neighborPrefetchTasks.append(task)
             }
-            neighborPrefetchTasks.append(task)
         }
     }
 
@@ -983,7 +1332,7 @@ extension ComicReaderPageEngine: UIPageViewControllerDataSource {
     ) -> UIViewController? {
         guard let current = viewController as? ComicReaderPageContentViewController,
               let position = pagePosition(of: current),
-              position + 1 < linearPages.count else {
+              position + 1 < grouping.groups.count else {
             return nil
         }
         return contentViewController(at: position + 1)
@@ -996,6 +1345,9 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
         guard programmaticTransitionID == nil else { return }
+        if isChromeVisible {
+            delegate?.pageEngineDidBeginSwipe(self)
+        }
         isGestureTransitioning = true
         armTransitionWatchdog()
     }
@@ -1019,24 +1371,24 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
         }
         isGestureTransitioning = false
         loadPageContent(current)
-        // 进度直报会话（单页模式页内进度恒 0）。
-        if pendingPage == nil {
-            session?.reportVisiblePosition(chapterIndex: current.chapterIndex, pageIndex: current.page.pageIndex, progressInPage: 0)
-        }
+        // 手势落定后同样等锚点图真正显示再提交位置。
         confirmVisibleImageIfCurrent(current)
     }
 }
 
 extension ComicReaderPageEngine: ComicZoomPageViewDelegate {
-    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView) {
-        view.toggleZoom()
+    func zoomPageViewDidDoubleTap(_ view: ComicZoomPageView, at point: CGPoint) {
+        guard let current = pager.viewControllers?.first as? ComicReaderPageContentViewController,
+              current.slots.contains(where: { $0.view === view }) else { return }
+        // 双页把两页合成一块，缩放只作用于整块；双击在哪一侧就放大到哪一侧。
+        current.toggleZoom(at: current.canvasPoint(from: point, in: view))
     }
 
     func zoomPageViewDidRequestRetry(_ view: ComicZoomPageView) {
         guard let current = pager.viewControllers?.first as? ComicReaderPageContentViewController,
-              view === current.zoomView else {
+              let slot = current.slots.first(where: { $0.view === view }) else {
             return
         }
-        loadImage(for: current, retry: true)
+        loadImage(for: current, slot: slot, retry: true)
     }
 }

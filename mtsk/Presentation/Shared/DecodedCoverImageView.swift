@@ -111,8 +111,7 @@ enum RecentCoverImages {
         guard path.hasPrefix(localRoot) else { return nil }
         let parts = path.dropFirst(localRoot.count).split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count >= 2, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
-              let id = parts.first, id.count == 64,
-              id.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+              let id = parts.first, LocalBook.isValidID(String(id)) else { return nil }
         return id
     }
 

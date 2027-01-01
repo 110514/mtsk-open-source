@@ -157,7 +157,7 @@ struct VideoPlayerView: View {
         )
         isPortraitFullscreen = transition.nextPortraitFullscreen
         if let requestedLandscape = transition.requestedLandscape {
-            VideoOrientation.request(landscape: requestedLandscape)
+            AppOrientationLock.request(landscape: requestedLandscape)
         }
     }
 
@@ -968,23 +968,5 @@ enum VideoFullscreenPolicy {
             nextPortraitFullscreen: false,
             requestedLandscape: true
         )
-    }
-}
-
-enum VideoOrientation {
-    @MainActor
-    static func request(landscape: Bool) {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive }) else { return }
-        let mask: UIInterfaceOrientationMask = landscape ? .landscapeRight : .portrait
-        if #available(iOS 16.0, *) {
-            scene.windows.first(where: \.isKeyWindow)?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
-        } else {
-            let orientation: UIInterfaceOrientation = landscape ? .landscapeRight : .portrait
-            UIDevice.current.setValue(orientation.rawValue, forKey: "orientation")
-            UIViewController.attemptRotationToDeviceOrientation()
-        }
     }
 }

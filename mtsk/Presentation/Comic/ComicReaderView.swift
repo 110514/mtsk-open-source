@@ -5,7 +5,7 @@
 //  PR-4/PR-8：漫画阅读页面（统一阅读器外壳 + UIKit 内容引擎）。
 //  外壳接入统一阅读器：ReaderTopBar / ReaderBottomControls / ReaderPanelShell /
 //  ReaderPanelTransitionState / ReaderCapabilities，顶栏、底栏与面板随纸墨、经典皮肤统一切换。
-//  手势与正文阅读器一致：工具栏展开时由 TextReaderChromeSurface 负责轻点收起与右滑退出；
+//  菜单显示时不盖拦截层：轻点与滑动直接落到内容引擎，滑动会先收起菜单再照常翻页 / 滚动；
 //  工具栏收起时由漫画四向手势（comic.swipeGesture.*）驱动自定义动作。
 //  漫画独有功能全部保留：
 //  - 翻页方式（滚动／平移／卡片）与反转方向开关的「翻页」底栏入口
@@ -29,6 +29,22 @@ struct ComicBatchCacheState {
     var detailText: String? = nil
     var preparationError: String? = nil
     var report: ReaderChapterCacheReport? = nil
+}
+
+/// 漫画阅读器外壳的宿主定制项；默认值保持在线漫画行为。
+struct ComicReaderCustomization {
+    var capabilities: ReaderCapabilities = .comic
+    /// 是否提供「刷新当前章」（本地 PDF 没有在线章节可刷新）。
+    var allowsChapterRefresh = true
+    /// 是否提供超分档位（本地 PDF 按视口现渲染，无需超分）。
+    var allowsUpscaleOption = true
+    /// 四向手势支持集与可选动作；在线漫画含换源，本地 PDF 不含。
+    var swipeSupportedActions: Set<ReaderSwipeGestureAction> = ReaderSwipeGestureConfiguration.comicOnlineSupportedActions
+    var swipeAvailableActions: [ReaderSwipeGestureAction] = ComicReaderSettings.onlineSwipeActions
+    /// 是否展示「边读边自动缓存」开关（本地页面来源不走网络缓存）。
+    var showsPrefetchingToggle = true
+    /// 底栏进度条两端按页翻页（本地单章读物如 PDF），而不是上一章/下一章。
+    var pageStepping = false
 }
 
 @MainActor struct ComicReaderView: View {
@@ -68,11 +84,19 @@ struct ComicBatchCacheState {
     @State private var bookshelfToast: String?
     @State private var confirmsWholeBookCache = false
     @State private var showsCacheFailures = false
+    /// 底栏与「更多」的条目配置：与文字阅读器的「自定义菜单」同一套语义。
+    @AppStorage(ComicMenuConfiguration.storageKey) private var storedMenuConfiguration = ""
+    @State private var menuConfiguration: ComicMenuConfiguration = .default
+    @State private var showsMenuManager = false
+    /// 横屏阅读：只在本次阅读会话里有效，退出阅读器恢复竖屏。
+    @State private var isLandscapeLocked = false
 
     /// 批量缓存控制器（由叶子子视图按需订阅，避免 0.4s 进度刷新触发整棵阅读页与滚动引擎重求值）。
     var batchCache: ComicBatchCacheController?
     /// 全屏目录覆层展示期间阻止正文手势，交由 `ReaderCatalogSwipeDismissContainer` 处理右滑回正文。
     var isCatalogPresented: Bool
+    /// 宿主定制项：能力配置、更多面板操作、手势集等；默认保持在线漫画行为。
+    var customization: ComicReaderCustomization
 
     var onOpenCatalog: (() -> Void)?
     var onRequestBatchCache: ((ComicCachePreset) -> Void)?
@@ -92,6 +116,7 @@ struct ComicBatchCacheState {
         sessionSourceID: String = "",
         batchCache: ComicBatchCacheController? = nil,
         isCatalogPresented: Bool = false,
+        customization: ComicReaderCustomization = ComicReaderCustomization(),
         onOpenCatalog: (() -> Void)? = nil,
         onRequestBatchCache: ((ComicCachePreset) -> Void)? = nil,
         onRequestCancelBatchCache: (() -> Void)? = nil,
@@ -108,6 +133,7 @@ struct ComicBatchCacheState {
         self.sessionSourceID = sessionSourceID
         self.batchCache = batchCache
         self.isCatalogPresented = isCatalogPresented
+        self.customization = customization
         self.onOpenCatalog = onOpenCatalog
         self.onRequestBatchCache = onRequestBatchCache
         self.onRequestCancelBatchCache = onRequestCancelBatchCache
@@ -124,6 +150,8 @@ struct ComicBatchCacheState {
     /// 漫画阅读器底部面板：翻页方式、缓存、漫画阅读设置、更多。
     private enum ComicPanel: String, Identifiable {
         case pageTurn
+        case spread
+        case upscale
         case cache
         case settings
         case more
@@ -133,6 +161,8 @@ struct ComicBatchCacheState {
         var title: String {
             switch self {
             case .pageTurn: return "翻页方式"
+            case .spread: return "双页阅读"
+            case .upscale: return "超分"
             case .cache: return "缓存"
             case .settings: return "漫画阅读"
             case .more: return "更多"
@@ -140,8 +170,34 @@ struct ComicBatchCacheState {
         }
     }
 
-    /// 漫画能力配置：与统一外壳共用入口过滤（目录、翻页、缓存、设置、换源）。
-    private var capabilities: ReaderCapabilities { .comic }
+    /// 漫画能力配置：与统一外壳共用入口过滤（目录、翻页、缓存、设置、换源）；本地 PDF 由宿主定制关闭缓存与换源。
+    private var capabilities: ReaderCapabilities { customization.capabilities }
+
+    /// 当前宿主支持哪些菜单条目：格式能力、翻页方式与书架状态共同决定，不可用的条目不进场。
+    private var menuAvailability: ComicMenuAvailability {
+        ComicMenuAvailability(
+            showsPageTurn: capabilities.showsPageTurnMenu,
+            showsCache: capabilities.showsChapterCache,
+            showsSourceSwitch: capabilities.showsSourceSwitch,
+            showsDownload: capabilities.showsChapterCache,
+            showsSpreads: !settings.pageTurn.isScroll,
+            showsUpscale: customization.allowsUpscaleOption && !ComicUpscaleModelSpec.bundled().isEmpty,
+            showsBookshelf: onAddToBookshelf != nil && !isInBookshelf,
+            showsRefresh: customization.allowsChapterRefresh,
+            showsBatchCache: capabilities.showsChapterCache
+        )
+    }
+
+    private var bottomMenuItems: [ComicMenuItem] {
+        menuConfiguration.enabledBottomItems.filter(menuAvailability.allows)
+    }
+
+    private var moreMenuItems: [ComicMenuItem] {
+        menuConfiguration.enabledMoreItems.filter(menuAvailability.allows)
+    }
+
+    /// 「更多」面板是否还有条目：没有就不画顶栏入口。
+    private var hasMoreEntries: Bool { !moreMenuItems.isEmpty }
 
     private var activePanel: ComicPanel? { panelState.active }
     private var renderedPanel: ComicPanel? { panelState.rendered }
@@ -172,16 +228,6 @@ struct ComicBatchCacheState {
                     }
                 )
                 .padding(.horizontal, AppSpacing.standard)
-            }
-            if isChromeVisible && canHandleChromeExitSwipe && viewModel.currentManifest != nil {
-                TextReaderChromeSurface(
-                    allowsRightSwipeExit: canHandleChromeExitSwipe,
-                    onHideChrome: hideChrome,
-                    onSwipeHintChange: updateSwipeGestureHint,
-                    onExitReader: handleChromeRightSwipeExit
-                )
-                .transition(.opacity)
-                .zIndex(1)
             }
             chromeBars
                 .zIndex(20)
@@ -276,6 +322,10 @@ struct ComicBatchCacheState {
                     .preferredColorScheme(panelColorScheme)
             }
         }
+        .sheet(isPresented: $showsMenuManager) {
+            ComicMenuManagementSheet()
+                .preferredColorScheme(panelColorScheme)
+        }
         .alert("加入书架失败", isPresented: Binding(
             get: { bookshelfSaveError != nil },
             set: { if !$0 { bookshelfSaveError = nil } }
@@ -294,14 +344,24 @@ struct ComicBatchCacheState {
         })
         .onAppear {
             didRequestReaderExit = false
+            menuConfiguration = ComicMenuConfiguration.decoded(from: storedMenuConfiguration)
             syncPageTurn()
             brightnessController.activate()
             viewModel.scheduleReadAhead()
+            if isLandscapeLocked { AppOrientationLock.request(landscape: true) }
         }
         .onDisappear {
             swipeGestureFeedback.updateHint(nil)
             brightnessController.deactivate()
             viewModel.cancelImagePrefetch()
+            if isLandscapeLocked {
+                isLandscapeLocked = false
+                AppOrientationLock.request(landscape: false)
+            }
+        }
+        .onChangeCompat(of: storedMenuConfiguration) { newValue in
+            let decoded = ComicMenuConfiguration.decoded(from: newValue)
+            if decoded != menuConfiguration { menuConfiguration = decoded }
         }
         .modifier(ComicChangeModifier(value: scenePhase) {
             brightnessController.handleScenePhaseChange(scenePhase)
@@ -343,7 +403,9 @@ struct ComicBatchCacheState {
                 comicBackgroundSystemIsDark: deviceColorScheme == .dark,
                 statusProbeBottomInset: statusProbeBottomInset,
                 allowsCustomSwipeGestures: allowsCustomComicSwipeGestures,
+                supportedCustomSwipeActions: customization.swipeSupportedActions,
                 onTapCenter: { toggleChrome() },
+                onSwipeWhileChromeVisible: hideChrome,
                 onRequestChapter: { index in Task { await viewModel.loadScrollChapter(index) } },
                 onSwipeHintChange: updateSwipeGestureHint,
                 onCustomSwipeGesture: handleCustomSwipeGesture
@@ -355,11 +417,16 @@ struct ComicBatchCacheState {
                 isChromeVisible: $isChromeVisible,
                 isRightToLeft: reversesPageTurnDirection,
                 isCardMode: settings.pageTurn.isCard,
+                spreadMode: settings.spreadMode,
+                spreadAlignsChapterFirstPage: settings.spreadAlignsChapterFirstPage,
+                viewportInsets: viewportSafeAreaInsets,
                 comicBackground: settings.comicBackground,
                 comicBackgroundSystemIsDark: deviceColorScheme == .dark,
                 statusProbeBottomInset: statusProbeBottomInset,
                 allowsCustomSwipeGestures: allowsCustomComicSwipeGestures,
+                supportedCustomSwipeActions: customization.swipeSupportedActions,
                 onTapCenter: { toggleChrome() },
+                onSwipeWhileChromeVisible: hideChrome,
                 onSwipeHintChange: updateSwipeGestureHint,
                 onCustomSwipeGesture: handleCustomSwipeGesture
             )
@@ -440,6 +507,7 @@ struct ComicBatchCacheState {
             bookTitle: bookTitle,
             isBookmarked: false,
             showsBookmark: capabilities.showsBookmarks,
+            showsMore: hasMoreEntries,
             chapterAccessibilityValue: viewModel.currentManifest?.title ?? "",
             horizontalInsets: viewportSafeAreaInsets,
             titleAccessibilityIdentifier: "comic.title",
@@ -492,57 +560,62 @@ struct ComicBatchCacheState {
 
     private var readerChapterStepper: ReaderBottomChapterStepper {
         let totalPages = viewModel.currentManifest?.pages.count ?? 0
+        let current = viewModel.currentPageIndex
+        func jumpToPage(_ page: Int) {
+            guard totalPages > 0, (0..<totalPages).contains(page) else { return }
+            let chapter = viewModel.currentChapterIndex
+            Task { _ = await viewModel.moveToChapter(chapter, page: page) }
+        }
+        // 本地单章读物（PDF）：整本一章，进度条两端按页翻页，不用上一章/下一章。
+        let stepsByPage = customization.pageStepping
         return ReaderBottomChapterStepper(
-            canGoPrevious: (viewModel.chapterPosition ?? 0) > 0,
-            canGoNext: !viewModel.isLastChapter(viewModel.currentChapterIndex),
+            canGoPrevious: stepsByPage ? current > 0 : (viewModel.chapterPosition ?? 0) > 0,
+            canGoNext: stepsByPage ? current + 1 < totalPages : !viewModel.isLastChapter(viewModel.currentChapterIndex),
             progress: ReaderPaginationController.progress(
-                currentPage: viewModel.currentPageIndex,
+                currentPage: current,
                 totalPages: totalPages
             ),
-            currentPage: viewModel.currentPageIndex,
+            currentPage: current,
             totalPages: totalPages,
-            onPrevious: { Task { await viewModel.previousChapter() } },
-            onNext: { Task { await viewModel.nextChapter() } },
+            onPrevious: {
+                if stepsByPage { jumpToPage(current - 1) } else { Task { await viewModel.previousChapter() } }
+            },
+            onNext: {
+                if stepsByPage { jumpToPage(current + 1) } else { Task { await viewModel.nextChapter() } }
+            },
             onScrub: { value in
-                guard let total = viewModel.currentManifest?.pages.count,
-                      let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: total) else { return }
-                let chapter = viewModel.currentChapterIndex
-                Task { await viewModel.moveToChapter(chapter, page: page) }
-            }
+                guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: totalPages) else { return }
+                jumpToPage(page)
+            },
+            previousTitle: stepsByPage ? "上一页" : "上一章",
+            nextTitle: stepsByPage ? "下一页" : "下一章"
         )
     }
 
+    /// 底栏条目由「自定义菜单」的配置决定：启用、顺序、显隐都跟着走。
     private var bottomBarItems: [ReaderBottomBar.Item] {
-        ReaderBottomBar.makeItems(
-            capabilities: capabilities,
-            accessibilityIDPrefix: "comic.tab",
-            isSelected: { id in
-                switch id {
-                case "pageTurn": return activePanel == .pageTurn
-                case "cache": return activePanel == .cache
-                case "settings": return activePanel == .settings
-                default: return false
-                }
-            },
-            action: { id in
-                switch id {
-                case "catalog":
-                    closeActivePanelIfNeeded()
-                    onOpenCatalog?()
-                case "pageTurn":
-                    togglePanel(.pageTurn)
-                case "cache":
-                    togglePanel(.cache)
-                case "settings":
-                    togglePanel(.settings)
-                case "sourceSwitch":
-                    closeActivePanelIfNeeded()
-                    onRequestSourceSwitch?()
-                default:
-                    break
-                }
-            }
-        )
+        bottomMenuItems.map { item in
+            ReaderBottomBar.Item(
+                id: item.rawValue,
+                title: item.title,
+                text: item.inkText,
+                assetName: item.assetName,
+                selectedAssetName: item.selectedAssetName,
+                systemImage: item.assetName.isEmpty ? item.systemImage : nil,
+                isSelected: isBottomItemSelected(item),
+                accessibilityID: "comic.tab.\(item.rawValue)",
+                action: { triggerMenu(item) }
+            )
+        }
+    }
+
+    private func isBottomItemSelected(_ item: ComicMenuItem) -> Bool {
+        switch item {
+        case .pageTurn: return activePanel == .pageTurn
+        case .cache: return activePanel == .cache
+        case .settings: return activePanel == .settings
+        default: return false
+        }
     }
 
     /// 经典皮肤下漫画 chrome 恒为深色（comicForcesDarkScheme）；其余主题随 App 外观与真实设备明暗切换。
@@ -597,6 +670,10 @@ struct ComicBatchCacheState {
         switch panel {
         case .pageTurn:
             pageTurnPanelContent
+        case .spread:
+            spreadPanelContent
+        case .upscale:
+            upscalePanelContent
         case .cache:
             cachePanelContent
         case .settings:
@@ -609,7 +686,10 @@ struct ComicBatchCacheState {
                 brightness: brightnessController.displayedBrightness,
                 followsSystemBrightness: brightnessController.followsSystemBrightness,
                 onBrightnessChange: { brightnessController.setManualBrightness($0) },
-                onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) }
+                onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
+                swipeAvailableActions: customization.swipeAvailableActions,
+                swipeSupportedActions: customization.swipeSupportedActions,
+                showsPrefetchingToggle: customization.showsPrefetchingToggle,
             )
         case .more:
             morePanelContent
@@ -620,16 +700,23 @@ struct ComicBatchCacheState {
     private func idealContentHeight(for panel: ComicPanel) -> CGFloat {
         switch panel {
         case .pageTurn:
+            // 翻页方式各行 + 反转方向；双页与超分已搬到「更多」面板，这里不再占高。
             return CGFloat(ComicPageTurnMode.allCases.count) * 46 + 16 + 46
+        case .spread:
+            // 两行开关：双页阅读与封面对齐，各带一行说明。
+            return 140
+        case .upscale:
+            // 标题与档位说明 + 三档分段控件。
+            return 120
         case .cache:
             return 164
         case .settings:
             // 仅作实测前与出场过渡的兜底：真正高度由 fitsContentHeight 按各页内容分配。
             return 420
         case .more:
-            var rows = 2 // 刷新当前章 + 批量缓存
-            if onAddToBookshelf != nil, !isInBookshelf { rows += 1 }
-            return CGFloat(rows) * 46 + 16
+            let rows = moreMenuItems.count
+            let subtitles = moreMenuItems.filter { moreSubtitle(for: $0) != nil }.count
+            return CGFloat(max(rows, 1)) * 46 + CGFloat(subtitles) * 16 + 16
         }
     }
 
@@ -681,6 +768,25 @@ struct ComicBatchCacheState {
         .background(ReaderSettingsStyle.panelBackground)
     }
 
+    /// 双页阅读：「更多」里的独立入口，选择器与说明沿用原有控件。
+    private var spreadPanelContent: some View {
+        ComicSpreadPicker(isEnabled: $settings.isSpreadEnabled,
+                          alignsChapterFirstPage: $settings.spreadAlignsChapterFirstPage)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .background(ReaderSettingsStyle.panelBackground)
+    }
+
+    /// 超分：「更多」里的独立入口；模型没打进包时该条目根本不进场，不会打开空面板。
+    private var upscalePanelContent: some View {
+        ComicUpscalePicker(selection: $settings.upscaleMode,
+                           modelID: $settings.upscaleModelID,
+                           models: settings.availableUpscaleModels)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .background(ReaderSettingsStyle.panelBackground)
+    }
+
     private func pageTurnOptionRow(_ mode: ComicPageTurnMode) -> some View {
         let isSelected = settings.pageTurn == mode
         return Button {
@@ -710,31 +816,21 @@ struct ComicBatchCacheState {
         .accessibilityIdentifier("comic.pageTurn.mode.\(mode.rawValue)")
     }
 
-    /// 「更多」：加入书架、刷新当前章、快捷进入底部批量缓存面板。
+    /// 「更多」：条目与顺序全部来自「自定义菜单」的配置，动作与底栏共用 `triggerMenu`。
     private var morePanelContent: some View {
-        VStack(spacing: 0) {
-            if onAddToBookshelf != nil, !isInBookshelf {
+        let items = moreMenuItems
+        return VStack(spacing: 0) {
+            ForEach(items, id: \.self) { item in
+                if item != items.first { ReaderSettingsDivider() }
                 moreActionRow(
-                    title: isAddingToBookshelf ? "正在加入…" : "加入书架",
-                    systemImage: "plus",
-                    isDisabled: isAddingToBookshelf
+                    title: item.title,
+                    subtitle: moreSubtitle(for: item),
+                    systemImage: item.systemImage,
+                    isDisabled: isMenuDisabled(item),
+                    showsCheckmark: item == .landscape && isLandscapeLocked
                 ) {
-                    closeActivePanel()
-                    saveToBookshelf()
+                    triggerMenu(item)
                 }
-                ReaderSettingsDivider()
-            }
-            moreActionRow(
-                title: "刷新当前章",
-                systemImage: "arrow.clockwise",
-                isDisabled: viewModel.isLoadingChapter
-            ) {
-                closeActivePanel()
-                Task { _ = await viewModel.forceRefreshCurrentChapter() }
-            }
-            ReaderSettingsDivider()
-            moreActionRow(title: "批量缓存", systemImage: "arrow.down.circle") {
-                openPanel(.cache)
             }
         }
         .padding(.vertical, 4)
@@ -742,11 +838,92 @@ struct ComicBatchCacheState {
         .background(ReaderSettingsStyle.panelBackground)
     }
 
+    /// 「更多」行的一句话说明：把当前值写出来，不点开也能看到双页、超分与横屏的状态。
+    private func moreSubtitle(for item: ComicMenuItem) -> String? {
+        switch item {
+        case .spread:
+            guard settings.isSpreadEnabled else { return "一次显示一页。" }
+            return settings.spreadAlignsChapterFirstPage ? "横屏并排两页 · 封面对齐" : "横屏并排两页，竖屏单页。"
+        case .upscale:
+            guard settings.upscaleMode != .off else { return settings.upscaleMode.explanation }
+            guard let model = settings.resolvedUpscaleModel else { return settings.upscaleMode.title }
+            return "\(model.title) · \(settings.upscaleMode.title)"
+        case .landscape:
+            return isLandscapeLocked ? "已锁定横屏；退出阅读器恢复竖屏。" : "锁定横屏，双页更容易并排显示。"
+        case .download:
+            return batchCache?.state.isRunning == true ? "正在缓存本章…" : "缓存本章，断网也能读。"
+        case .bookshelf:
+            return isAddingToBookshelf ? "正在加入…" : nil
+        case .batchCache:
+            return "按 10 章 / 50 章 / 全本缓存。"
+        case .customize:
+            return "选择底栏与「更多」里显示哪些功能。"
+        default:
+            return nil
+        }
+    }
+
+    private func isMenuDisabled(_ item: ComicMenuItem) -> Bool {
+        switch item {
+        case .bookshelf: return isAddingToBookshelf || onAddToBookshelf == nil
+        case .refresh: return viewModel.isLoadingChapter
+        case .download: return batchCache?.state.isRunning == true
+        default: return false
+        }
+    }
+
+    /// 菜单条目的统一入口：底栏与「更多」同一套动作，加功能只改这里。
+    private func triggerMenu(_ item: ComicMenuItem) {
+        switch item {
+        case .catalog:
+            closeActivePanelIfNeeded()
+            onOpenCatalog?()
+        case .pageTurn:
+            togglePanel(.pageTurn)
+        case .cache:
+            togglePanel(.cache)
+        case .settings:
+            togglePanel(.settings)
+        case .sourceSwitch:
+            closeActivePanelIfNeeded()
+            onRequestSourceSwitch?()
+        case .spread:
+            openPanel(.spread)
+        case .upscale:
+            openPanel(.upscale)
+        case .landscape:
+            toggleLandscape()
+        case .download:
+            closeActivePanel()
+            onRequestBatchCache?(.next(1))
+        case .bookshelf:
+            closeActivePanel()
+            saveToBookshelf()
+        case .refresh:
+            closeActivePanel()
+            Task { _ = await viewModel.forceRefreshCurrentChapter() }
+        case .batchCache:
+            openPanel(.cache)
+        case .customize:
+            closeActivePanel()
+            showsMenuManager = true
+        }
+    }
+
+    /// 横屏阅读：切换时请求一次设备方向；退出阅读器恢复竖屏，避免影响别处。
+    private func toggleLandscape() {
+        isLandscapeLocked.toggle()
+        AppOrientationLock.request(landscape: isLandscapeLocked)
+        if isLandscapeLocked { closeActivePanel() }
+    }
+
     private func moreActionRow(
         title: String,
+        subtitle: String? = nil,
         systemImage: String,
         role: ButtonRole? = nil,
         isDisabled: Bool = false,
+        showsCheckmark: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         let isDestructive = role == .destructive
@@ -756,10 +933,23 @@ struct ComicBatchCacheState {
                     .appChromeFont(size: 16, weight: .medium)
                     .foregroundStyle(isDestructive ? Color.red : ReaderSettingsStyle.accent)
                     .frame(width: 24)
-                Text(title)
-                    .appChromeFont(size: 15, weight: .medium)
-                    .foregroundStyle(isDestructive ? Color.red : ReadingChromeStyle.onChrome(0.9))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(isDestructive ? Color.red : ReadingChromeStyle.onChrome(0.9))
+                    if let subtitle {
+                        Text(subtitle)
+                            .appChromeFont(size: 12)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Spacer(minLength: 0)
+                if showsCheckmark {
+                    Image(systemName: "checkmark")
+                        .appChromeFont(size: 15, weight: .semibold)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                }
             }
             .padding(.horizontal, AppSpacing.large)
             .padding(.vertical, 13)
@@ -859,19 +1049,11 @@ struct ComicBatchCacheState {
         swipeGestureFeedback.updateHint(state)
     }
 
-    private func handleChromeRightSwipeExit() {
-        guard let decision = swipeGestureFeedback.resolveChromeRightSwipeExit(
-            isAllowed: isChromeVisible && canHandleChromeExitSwipe
-        ) else { return }
-        if decision.shouldEmitHaptic { AppHaptics.light() }
-        exitReader()
-    }
-
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
         guard let decision = swipeGestureFeedback.resolveExecution(
             action: action,
             isAllowed: allowsCustomComicSwipeGestures,
-            supportedActions: ReaderSwipeGestureConfiguration.comicOnlineSupportedActions
+            supportedActions: customization.swipeSupportedActions
         ) else { return }
         if decision.shouldEmitHaptic { AppHaptics.light() }
         switch decision.action {

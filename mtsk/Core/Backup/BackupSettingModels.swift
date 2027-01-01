@@ -106,6 +106,10 @@ enum AppSettingRegistry {
     private static let discoverModes: Set<String> = ["followTheme", "list", "curated"]
     private static let resumeCardModes: Set<String> = ["followTheme", "show", "hide"]
     private static let appearanceModes: Set<String> = ["system", "day", "night"]
+    private static let comicSpreadModes: Set<String> = ["single", "auto", "dual"]
+    private static let comicUpscaleModes: Set<String> = ["off", "fast", "fine"]
+    // 模型目录是唯一来源：加一个模型只需在 ComicUpscaleModelSpec 里加一条。
+    private static let comicUpscaleModels = ComicUpscaleModelSpec.identifiers
     private static let localBackupItemRawValues: Set<String> = Set(LocalBackupItemID.allCases.map(\.rawValue))
 
     static let all: [AppSettingDescriptor] = [
@@ -161,6 +165,7 @@ enum AppSettingRegistry {
         .init("reader.selectionMenu.configuration.v1", .string, owner: .currentLayout),
         .init("reader.toolsMenu.configuration.v1", .string, owner: .currentLayout),
         .init("reader.bottomMenu.configuration.v1", .string, owner: .currentLayout),
+        .init("comic.menu.configuration.v1", .string, owner: .currentLayout),
 
         // 排版方案（layoutPresets）
         .init("reader.layout.presetLibrary.v1", .string, owner: .layoutPresets),
@@ -205,6 +210,10 @@ enum AppSettingRegistry {
         .init("app.appearance", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(appearanceModes)),
         .init("app.haptics.enabled", .bool, owner: .comicAndAppearanceSettings),
         .init("cr_pageType", .string, owner: .comicAndAppearanceSettings),
+        .init("comic.spreadMode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicSpreadModes)),
+        .init("comic.spread.alignChapterFirstPage", .bool, owner: .comicAndAppearanceSettings),
+        .init("comic.upscale.mode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicUpscaleModes)),
+        .init("comic.upscale.model", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicUpscaleModels)),
         .init("comic.pageTurn.reverseDirection", .bool, owner: .comicAndAppearanceSettings),
         .init("comic.background", .string, owner: .comicAndAppearanceSettings),
         .init("comic_prefetchingEnabled", .bool, owner: .comicAndAppearanceSettings),

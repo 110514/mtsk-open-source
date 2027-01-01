@@ -837,7 +837,7 @@ struct ComicReaderBootstrapView: View {
         guard !isSessionFrozen, let viewModel, let autosave else {
             throw ReaderError.storageFailure("正在保存或换源，请稍后再试。")
         }
-        guard let locator = viewModel.currentLocator() else {
+        guard let locator = viewModel.locatorForSave() else {
             throw ReaderError.storageFailure("漫画还在加载，请稍后再加入书架。")
         }
         let gen = sessionGeneration

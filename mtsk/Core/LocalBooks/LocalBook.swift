@@ -4,7 +4,31 @@ import UniformTypeIdentifiers
 struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     static let maximumImportBytes = 1_024 * 1_024 * 1_024
 
-    enum Format: String, Codable, Sendable { case pdf, epub, txt }
+    enum Format: String, Codable, Sendable {
+        case pdf, epub, txt
+        /// 图片型 MOBI / AZW3：只走漫画阅读器，没有正文排版路径。
+        case mobi, azw3
+
+        var isMOBIComic: Bool { self == .mobi || self == .azw3 }
+    }
+
+    /// 漫画书的目录名多一个前缀。1.1.7 及以前的版本把书库根目录下所有 64 位十六进制
+    /// 目录当成无主目录删掉，裸哈希的漫画目录会连同原文件一起消失；带前缀的名字长度
+    /// 不等于 64，旧版本的清扫碰不到它。
+    static let comicIDPrefix = "comic-"
+
+    /// id 里的内容哈希部分：漫画书去掉格式前缀，其余书原样返回。
+    /// 备份还原要拿它跟重新算出来的 SHA-256 比对。
+    static func contentDigest(_ id: String) -> String {
+        id.hasPrefix(comicIDPrefix) ? String(id.dropFirst(comicIDPrefix.count)) : id
+    }
+
+    /// 书 id 是导入时的 SHA-256，漫画书多一个格式前缀。id 会被拼进路径，只认这两种形状。
+    static func isValidID(_ id: String) -> Bool {
+        let hash = contentDigest(id)
+        guard hash.count == 64 else { return false }
+        return hash.allSatisfy { "0123456789abcdef".contains($0) }
+    }
     struct Chapter: Codable, Identifiable, Equatable, Sendable {
         struct TXTByteRange: Codable, Equatable, Sendable {
             let offset: UInt64
@@ -132,7 +156,13 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     }
 
     static let epubType = UTType(importedAs: "org.idpf.epub-container", conformingTo: .data)
-    static var importTypes: [UTType] { [.pdf, epubType, .plainText, .json] }
+    /// MOBI / AZW3 没有系统类型，靠 Info.plist 的 `UTImportedTypeDeclarations` 声明。
+    static let mobiType = UTType(importedAs: "com.amazon.mobi-ebook", conformingTo: .data)
+    static let azw3Type = UTType(importedAs: "com.amazon.azw3-ebook", conformingTo: .data)
+    static var importTypes: [UTType] { [.pdf, epubType, mobiType, azw3Type, .plainText, .json] }
+
+    /// 图片型 MOBI / AZW3：整本只有一个图片章节，没有正文可读。
+    var isMOBIComic: Bool { format.isMOBIComic }
 
     var originalEPUBPreferenceKey: String { "local.epub.original.\(id)" }
     var pdfDisplayModePreferenceKey: String { "local.pdf.displayMode.\(id)" }

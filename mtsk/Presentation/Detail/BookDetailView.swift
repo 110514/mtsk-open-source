@@ -113,6 +113,7 @@ struct BookDetailView: View {
     private let pushDownloadBook: ((DownloadManagementBook) -> Void)?
     /// 本地书没有在线阅读器模型：点开始阅读或目录章节时交给书架层打开本地阅读器。
     private let onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)?
+    private let onChooseLocalReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)?
     /// 从已打开的阅读器里弹出详情页时：点「继续阅读」或章节直接回到原阅读器，避免叠开第二个阅读器。
     private let onResumeReading: ((ChapterItem?) -> Void)?
 
@@ -170,6 +171,7 @@ struct BookDetailView: View {
         presentsReadersFullScreen: Bool = false,
         pushDownloadBook: ((DownloadManagementBook) -> Void)? = nil,
         onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil,
+        onChooseLocalReadingMode: ((LocalBook, LocalBookReadingMode) -> Void)? = nil,
         onResumeReading: ((ChapterItem?) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
@@ -180,6 +182,7 @@ struct BookDetailView: View {
         self.presentsReadersFullScreen = presentsReadersFullScreen
         self.pushDownloadBook = pushDownloadBook
         self.onOpenLocalReader = onOpenLocalReader
+        self.onChooseLocalReadingMode = onChooseLocalReadingMode
         self.onResumeReading = onResumeReading
     }
 
@@ -846,9 +849,29 @@ struct BookDetailView: View {
         .padding(.top, 2)
     }
 
+    /// PDF 与 EPUB 共用同一组三态标识；漫画项沿用改造前的 `detail.local.pdfComic`，外部脚本和 UI 测试不受影响。
+    private func readingModeAccessibilityIdentifier(_ mode: LocalBookReadingMode) -> String {
+        switch mode {
+        case .auto: return "detail.local.pdfAuto"
+        case .text: return "detail.local.pdfText"
+        case .comic: return "detail.local.pdfComic"
+        }
+    }
+
     private func detailMoreMenu(glassmorphic: Bool) -> some View {
         Menu {
             if isLocalBook {
+                if let book = viewModel.localBook, book.format != .txt, let onChooseLocalReadingMode {
+                    let currentMode = LocalBookReadingMode.stored(bookID: book.id)
+                    ForEach(LocalBookReadingMode.allCases) { mode in
+                        Button {
+                            onChooseLocalReadingMode(book, mode)
+                        } label: {
+                            Label(mode.title, systemImage: mode == currentMode ? "checkmark" : mode.symbolName)
+                        }
+                        .accessibilityIdentifier(readingModeAccessibilityIdentifier(mode))
+                    }
+                }
                 Button {
                     openLocalInfoEditor()
                 } label: {

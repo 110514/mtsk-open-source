@@ -43,6 +43,55 @@ struct LocalBookArchiveTests {
         #expect(manifest.books.first?.txtChapterPattern == "^第.+章$")
     }
 
+    @Test func publicationEstimateAndProgressUseUncompressedBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let zip = root.appendingPathComponent("book.epub")
+        var writer = try StoredZipWriter(url: zip)
+        try writer.add(name: "chapter.xhtml", data: Data(repeating: 65, count: 300_000))
+        try writer.add(name: "image.jpg", data: Data(repeating: 66, count: 20_000))
+        try writer.finish()
+
+        let reader = LibArchiveReader.shared
+        #expect(try reader.publicationSizeEstimate(archivePath: zip.path, maximumBytes: 320_000) == 320_000)
+        #expect(try reader.publicationSizeEstimate(archivePath: zip.path, maximumBytes: 319_999) == nil)
+        var written: [Int64] = []
+        try reader.extractPublication(archivePath: zip.path, to: root.appendingPathComponent("contents")) {
+            written.append($0)
+        }
+        #expect(written.count > 1)
+        #expect(written == written.sorted())
+        #expect(written.last == 320_000)
+    }
+
+    @Test func cancellationDuringOriginalCheckLeavesNoImportedBook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.txt")
+        let bytes = Data(repeating: 65, count: 5 * 1024 * 1024)
+        try bytes.write(to: source)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        let worker = LocalBookLibraryWorker(rootURL: library)
+        let importTask = Task {
+            try await worker.importFile(source) { progress in
+                guard progress.phase == .checking, progress.completedBytes > 0 else { return }
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await importTask.value
+            Issue.record("Cancelled import wrote a book")
+        } catch is CancellationError {}
+
+        let books = try await worker.load()
+        let contents = try FileManager.default.contentsOfDirectory(atPath: library.path)
+        #expect(books.isEmpty)
+        #expect(contents.isEmpty)
+        #expect(try Data(contentsOf: source) == bytes)
+    }
+
     @Test func extractionAcceptsDirectoryAliasesAndRejectsEscapes() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("archive-path-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: base) }

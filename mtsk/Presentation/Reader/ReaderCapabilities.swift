@@ -53,7 +53,8 @@ struct ReaderCapabilities: Equatable, Sendable {
         showsPageTurnMenu: true
     )
 
-    /// 本地 EPUB 漫画阅读器：目录（章节跳转）与阅读设置；不提供换源、翻页方式、书签、笔记、听书与缓存。
+    /// 本地 EPUB 漫画阅读器：接入漫画引擎后与 PDF 漫画同形——目录、翻页方式（滚动／平移／卡片）、
+    /// 双页与阅读设置；不提供换源、缓存、书签、笔记与听书。
     static let localComic = ReaderCapabilities(
         showsBookmarks: false,
         showsAnnotations: false,
@@ -61,6 +62,20 @@ struct ReaderCapabilities: Equatable, Sendable {
         showsSourceSwitch: false,
         showsChapterCache: false,
         showsReadAloud: false,
-        showsOriginalLayout: false
+        showsOriginalLayout: false,
+        showsPageTurnMenu: true
+    )
+
+    /// 本地 PDF 漫画阅读器：复用在线漫画引擎，提供目录、翻页方式（滚动／平移／卡片）与阅读设置；
+    /// 不提供换源、缓存、书签、笔记与听书。
+    static let localPDFComic = ReaderCapabilities(
+        showsBookmarks: false,
+        showsAnnotations: false,
+        showsCatalogRefresh: false,
+        showsSourceSwitch: false,
+        showsChapterCache: false,
+        showsReadAloud: false,
+        showsOriginalLayout: false,
+        showsPageTurnMenu: true
     )
 }

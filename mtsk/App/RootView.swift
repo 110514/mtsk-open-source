@@ -239,7 +239,7 @@ private struct RootHomeHeaderMetrics {
 private struct HistoryLocalReaderPresentation: Identifiable {
     let book: LocalBook
     let epubSpineLayout: EPUBPublicationParser.SpineLayout
-    let isComic: Bool
+    var isComic: Bool
 
     var id: String { book.id }
 }
@@ -394,6 +394,9 @@ struct RootView: View {
     @State private var lanReadingAccessTask: Task<Void, Never>?
     @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
+    @State private var publicationImportTask: Task<Void, Error>?
+    @State private var publicationImportName = ""
+    @State private var publicationImportProgress: LocalBookImportProgress?
     /// 合并同一轮多次发布触发的外部队列续接任务。
     @State private var externalSourceResumeTask: Task<Void, Never>?
     /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
@@ -917,6 +920,7 @@ struct RootView: View {
             pendingScannedSourceText = scannedText
         }
     }
+    .overlay(alignment: .bottom) { publicationImportBanner }
     .alert("本地书籍", isPresented: Binding(get: { localBookLibrary.errorMessage != nil }, set: { if !$0 { localBookLibrary.errorMessage = nil } })) {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
@@ -2674,7 +2678,7 @@ struct RootView: View {
     }
 
     private static var unsupportedExternalFileMessage: String {
-        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKARCHIVE/MTSKBACKUP 备份、MTSKCONFIG 配置文件、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+        String(localized: "支持 PDF、EPUB、TXT、MOBI、AZW3 书籍、JSON/JS/XBS 书源、MTSKARCHIVE/MTSKBACKUP 备份、MTSKCONFIG 配置文件、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
     }
 
     private func makeLocalBackupCoordinator() -> LocalBackupCoordinator {
@@ -2948,15 +2952,16 @@ struct RootView: View {
                             }
                         } catch { appState.showToast(error.localizedDescription) }
                     case .publication:
-                        appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
                         do {
                             let count = localBookLibrary.books.count
-                            try await localBookLibrary.importFile(fileURL)
+                            try await importPublication(fileURL)
                             container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
                             homeMode = .bookshelf
                             selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
                             navigationCoordinator.resetPath()
                             appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
+                        } catch is CancellationError {
+                            appState.showToast(String(localized: "已取消导入这本书。"))
                         } catch {
                             container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
                             let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
@@ -2970,6 +2975,82 @@ struct RootView: View {
                     break
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var publicationImportBanner: some View {
+        if let progress = publicationImportProgress {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(publicationImportName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if let fraction = progress.fraction {
+                        ProgressView(value: fraction) {
+                            Text(publicationImportStatus(progress.phase))
+                        } currentValueLabel: {
+                            Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        }
+                    } else {
+                        ProgressView { Text(publicationImportStatus(progress.phase)) }
+                    }
+                }
+                Button("取消") {
+                    publicationImportProgress = .init(.cancelling)
+                    publicationImportTask?.cancel()
+                }
+                .buttonStyle(.bordered)
+                .disabled(progress.phase == .cancelling || progress.phase == .saving)
+            }
+            .padding(12)
+            .frame(maxWidth: 440)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func publicationImportStatus(_ phase: LocalBookImportProgress.Phase) -> LocalizedStringKey {
+        switch phase {
+        case .preparing: return "正在准备导入"
+        case .downloading: return "正在从 iCloud 下载"
+        case .copying: return "正在复制原文件"
+        case .checking: return "正在校验原文件"
+        case .checkingSpace: return "正在检查存储空间"
+        case .extracting: return "正在解包 EPUB"
+        case .readingCatalog: return "正在读取书籍目录"
+        case .saving: return "正在保存到本地书架"
+        case .cancelling: return "正在取消导入"
+        }
+    }
+
+    private func importPublication(_ url: URL) async throws {
+        let library = localBookLibrary
+        let (updates, continuation) = AsyncStream<LocalBookImportProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let measurement = ReaderPerformance.begin("LocalPublicationImport")
+        publicationImportName = url.lastPathComponent
+        publicationImportProgress = .init(.preparing)
+        let importer = Task {
+            defer { continuation.finish() }
+            try await library.importFile(url) { progress in
+                continuation.yield(progress)
+            }
+        }
+        publicationImportTask = importer
+        let observer = Task { @MainActor in
+            for await progress in updates {
+                guard !Task.isCancelled, publicationImportProgress?.phase != .cancelling else { return }
+                publicationImportProgress = progress
+            }
+        }
+        defer {
+            observer.cancel()
+            publicationImportTask = nil
+            publicationImportProgress = nil
+            ReaderPerformance.end("LocalPublicationImport", id: measurement)
+        }
+        try await withTaskCancellationHandler {
+            try await importer.value
+        } onCancel: {
+            importer.cancel()
         }
     }
 
@@ -3571,12 +3652,19 @@ struct RootView: View {
     private func localReader(for presentation: HistoryLocalReaderPresentation) -> some View {
         Group {
             if presentation.isComic {
-                LocalComicReaderView(book: presentation.book, library: localBookLibrary)
+                // 本地漫画唯一宿主：PDF 与 EPUB 的差异由适配器解析，这里不再分派。
+                LocalComicReaderView(
+                    book: presentation.book,
+                    library: localBookLibrary
+                )
             } else {
                 LocalBookReaderView(
                     book: presentation.book,
                     library: localBookLibrary,
-                    epubSpineLayout: presentation.epubSpineLayout
+                    epubSpineLayout: presentation.epubSpineLayout,
+                    onChangeReadingMode: { mode in
+                        applyHistoryReadingMode(mode, book: presentation.book)
+                    }
                 )
             }
         }
@@ -3623,6 +3711,24 @@ struct RootView: View {
 
     /// Spotlight 搜索 PR5：原来只在"阅读足迹"的 `.local` 分支里内联；现在搜索结果点击
     /// 也要走同一条打开逻辑，抽成独立方法，两处共用、行为不变。
+    /// 足迹/Spotlight 打开的阅读器里改阅读方式：就地换阅读器，ePub 版式沿用当前这份。
+    private func applyHistoryReadingMode(_ mode: LocalBookReadingMode, book: LocalBook) {
+        LocalBookReadingMode.store(mode, bookID: book.id)
+        guard book.format != .txt, !book.isMOBIComic else { return }
+        let epubRoot = book.format == .epub ? LocalBookReaderView.contentRoot(for: book, in: localBookLibrary) : nil
+        let pdfURL = book.format == .pdf
+            ? LocalBookFiles.directory(book.id).appendingPathComponent("original.pdf")
+            : nil
+        Task {
+            let isComic = await LocalBookReadingKindResolver.resolveIsComic(
+                mode: mode, book: book, epubRoot: epubRoot, pdfURL: pdfURL
+            )
+            guard var presentation = historyLocalReader, presentation.book.id == book.id else { return }
+            presentation.isComic = isComic
+            historyLocalReader = presentation
+        }
+    }
+
     private func openLocalBook(bookID: String, replacingCurrent: Bool = false) {
         guard let book = localBookLibrary.books.first(where: { $0.id == bookID }) else {
             appState.showToast(String(localized: "本地书籍已被移除"))
@@ -3631,20 +3737,63 @@ struct RootView: View {
         if replacingCurrent { historyLocalOpeningBookID = nil }
         else if historyLocalOpeningBookID != nil || historyLocalReader != nil { return }
         guard book.format == .epub else {
-            historyLocalReader = HistoryLocalReaderPresentation(
-                book: book,
-                epubSpineLayout: .unknown,
-                isComic: false
-            )
+            // PDF：与书架/详情入口一致，手动模式优先，自动模式查判定缓存，未判定过再异步采样。
+            guard book.format == .pdf else {
+                historyLocalReader = HistoryLocalReaderPresentation(
+                    book: book,
+                    epubSpineLayout: .unknown,
+                    // 图片型 MOBI / AZW3 只有漫画一条路。
+                    isComic: book.format.isMOBIComic
+                )
+                return
+            }
+            let mode = LocalBookReadingMode.stored(bookID: book.id)
+            let decided: LocalPDFContentKind?
+            switch mode {
+            case .text: decided = .text
+            case .comic: decided = .comic
+            case .auto: decided = LocalPDFContentKindDetector.cachedKind(bookID: book.id)
+            }
+            if let decided {
+                historyLocalReader = HistoryLocalReaderPresentation(
+                    book: book,
+                    epubSpineLayout: .unknown,
+                    isComic: decided == .comic
+                )
+                return
+            }
+            let url = LocalBookFiles.directory(book.id).appendingPathComponent("original.pdf")
+            historyLocalOpeningBookID = book.id
+            Task {
+                let kind = await Task.detached(priority: .userInitiated) {
+                    LocalPDFContentKindDetector.detect(url: url, bookID: bookID)
+                }.value
+                guard historyLocalOpeningBookID == bookID else { return }
+                historyLocalOpeningBookID = nil
+                historyLocalReader = HistoryLocalReaderPresentation(
+                    book: book,
+                    epubSpineLayout: .unknown,
+                    isComic: kind == .comic
+                )
+            }
             return
         }
-        let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
+        let readingMode = LocalBookReadingMode.stored(bookID: book.id)
         let root = LocalBookReaderView.contentRoot(for: book, in: localBookLibrary)
         historyLocalOpeningBookID = book.id
         Task {
             let (layout, isComic) = await Task.detached(priority: .userInitiated) {
                 let layout = (try? EPUBPublicationParser.spineLayout(in: root)) ?? .unknown
-                let isComic = preference != true && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
+                let isComic: Bool
+                switch readingMode {
+                case .comic:
+                    isComic = true
+                case .text:
+                    isComic = false
+                case .auto:
+                    // 「原页」偏好只决定正文怎么排版，不再替用户否决漫画判定。
+                    isComic = !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
+                }
                 return (layout, isComic)
             }.value
             guard historyLocalOpeningBookID == bookID else { return }

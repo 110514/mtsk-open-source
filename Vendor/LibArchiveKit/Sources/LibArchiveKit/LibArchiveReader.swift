@@ -122,7 +122,8 @@ public final class LibArchiveReader: @unchecked Sendable {
     public func extractPublication(archivePath: String, to destination: URL,
                                    maximumBytes: Int64 = 1_073_741_824,
                                    maximumEntryBytes: Int64 = 67_108_864,
-                                   maximumEntries: Int = 20_000) throws {
+                                   maximumEntries: Int = 20_000,
+                                   onBytesWritten: ((Int64) -> Void)? = nil) throws {
         let archive = try openArchive(path: archivePath, password: nil)
         defer { archive_read_free(archive) }
         let root = destination.resolvingSymlinksInPath()
@@ -183,8 +184,32 @@ public final class LibArchiveReader: @unchecked Sendable {
                     return n
                 }
                 if bytesRead == 0 { break }
+                onBytesWritten?(total)
             }
         }
+    }
+
+    /// ZIP 中央目录只用于进度和空间预估，提取时仍按实际写入字节检查上限。
+    public func publicationSizeEstimate(archivePath: String, maximumBytes: Int64,
+                                        maximumEntryBytes: Int64 = 67_108_864,
+                                        maximumEntries: Int = 20_000) throws -> Int64? {
+        let archive = try openArchive(path: archivePath, password: nil, seekableZIP: true)
+        defer { archive_read_free(archive) }
+        var total: Int64 = 0
+        var count = 0
+        while let entry = try readNextHeader(from: archive, passwordWasProvided: false) {
+            try Task.checkCancellation()
+            count += 1
+            guard count <= maximumEntries else { return nil }
+            if !isDirectory(entry) {
+                let size = archive_entry_size(entry)
+                guard archive_entry_size_is_set(entry) != 0, size >= 0,
+                      size <= maximumEntryBytes, size <= maximumBytes - total else { return nil }
+                total += size
+            }
+            guard archive_read_data_skip(archive) == archiveOK else { return nil }
+        }
+        return total
     }
 
     public func listEntryNames(
@@ -208,13 +233,17 @@ public final class LibArchiveReader: @unchecked Sendable {
         return names
     }
 
-    private func openArchive(path: String, password: String?) throws -> OpaquePointer {
+    private func openArchive(path: String, password: String?, seekableZIP: Bool = false) throws -> OpaquePointer {
         guard let archive = archive_read_new() else {
             throw LibArchiveError.openFailed("archive_read_new failed")
         }
 
-        archive_read_support_filter_all(archive)
-        archive_read_support_format_all(archive)
+        if seekableZIP {
+            archive_read_support_format_zip_seekable(archive)
+        } else {
+            archive_read_support_filter_all(archive)
+            archive_read_support_format_all(archive)
+        }
 
         if let password = normalizedPassword(password) {
             archive_read_add_passphrase(archive, password)

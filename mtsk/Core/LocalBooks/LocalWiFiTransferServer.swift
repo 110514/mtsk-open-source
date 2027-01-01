@@ -17,7 +17,7 @@ enum LocalWiFiTransferKind: String, Sendable {
 
     var allowedExtensions: Set<String> {
         switch self {
-        case .book: return ["epub", "pdf", "txt"]
+        case .book: return ["epub", "pdf", "txt", "mobi", "azw3"]
         case .font: return ["ttf", "otf", "ttc"]
         }
     }

@@ -92,8 +92,10 @@ enum ComicImageDecoder {
            let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
            let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
            width > 0, height > 0 {
-            sourceSize = CGSize(width: width, height: height)
-            let aspectRatio = height / width
+            let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let size = (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+            sourceSize = size
+            let aspectRatio = size.height / size.width
             if aspectRatio > 2.5 {
                 let targetHeight = CGFloat(clamped) * aspectRatio
                 maxPixelSize = max(Int(min(targetHeight, 8192)), clamped)
@@ -103,6 +105,7 @@ enum ComicImageDecoder {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
         ]

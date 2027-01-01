@@ -22,6 +22,7 @@ final class LocalBookReaderController: ObservableObject {
     @Published private(set) var preloadedPaging: (bookID: String, store: LocalBookPagingStore)?
     @Published private(set) var readerInitialChapter: Int?
     @Published private(set) var readerInitialChapterPath: String?
+    @Published private(set) var opensPDFComic = false
     private(set) var lastOpenedID: String?
 
     /// 是否从本地书详情页打开：是则封面锚点取详情页封面（`detail:{detailBookID}`）。
@@ -36,13 +37,44 @@ final class LocalBookReaderController: ObservableObject {
         _ book: LocalBook,
         in library: LocalBookLibrary,
         initialChapter: Int? = nil,
-        initialChapterPath: String? = nil
+        initialChapterPath: String? = nil,
+        asPDFComic: Bool = false
     ) {
         guard openingBookID == nil, readingBook == nil, !BookOpenAnimator.shared.isAnimating else { return }
+        // 用哪个阅读器：手动入口优先，其次用户选择的阅读模式，最后才看自动判定结果。
+        let readingMode = LocalBookReadingMode.stored(bookID: book.id)
+        opensPDFComic = book.format == .pdf && (asPDFComic || readingMode == .comic)
         readerInitialChapter = initialChapter
         readerInitialChapterPath = initialChapterPath
-        guard book.format == .epub else { present(book, in: library); return }
-        let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
+        if book.format.isMOBIComic {
+            // MOBI / AZW3 只有图片漫画一条路：不判定、不预分页，直接进漫画阅读器。
+            comicBookIDs.insert(book.id)
+            present(book, in: library)
+            return
+        }
+        guard book.format == .epub else {
+            if book.format == .pdf, !opensPDFComic, !asPDFComic, readingMode == .auto {
+                let url = LocalBookFiles.directory(book.id).appendingPathComponent("original.pdf")
+                if let kind = LocalPDFContentKindDetector.cachedKind(bookID: book.id) {
+                    opensPDFComic = kind == .comic
+                } else if FileManager.default.fileExists(atPath: url.path) {
+                    // 首次打开：判定完再呈现，避免开着正文阅读器时被换掉、丢掉阅读位置。
+                    openingBookID = book.id
+                    Task { [weak self] in
+                        let kind = await Task.detached(priority: .userInitiated) {
+                            LocalPDFContentKindDetector.detect(url: url, bookID: book.id)
+                        }.value
+                        guard let self, !Task.isCancelled else { return }
+                        self.opensPDFComic = kind == .comic
+                        self.openingBookID = nil
+                        self.present(book, in: library)
+                    }
+                    return
+                }
+            }
+            present(book, in: library)
+            return
+        }
         let root = LocalBookReaderView.contentRoot(for: book, in: library)
         openingBookID = book.id
         Task { [weak self] in
@@ -50,13 +82,47 @@ final class LocalBookReaderController: ObservableObject {
                 let layout = (try? EPUBPublicationParser.spineLayout(in: root)) ?? .unknown
                 // 漫画阅读器只支持书脊章节。书脊外的目录项交给原书浏览处理。
                 let canOpenAsComic = initialChapterPath == nil || initialChapter != nil
-                let isComic = canOpenAsComic && preference != true && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
+                let isComic: Bool
+                switch readingMode {
+                case .comic:
+                    isComic = canOpenAsComic
+                case .text:
+                    isComic = false
+                case .auto:
+                    // 「原页」偏好只决定正文怎么排版，不再替用户否决漫画判定。
+                    isComic = canOpenAsComic && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
+                }
                 return (layout, isComic)
             }.value
             guard let self, !Task.isCancelled else { return }
             if isComic { self.comicBookIDs.insert(book.id) } else { self.comicBookIDs.remove(book.id) }
             self.openingBookID = nil
             self.present(book, in: library, epubSpineLayout: layout)
+        }
+    }
+
+    /// 阅读器内切换阅读方式：记下模式并就地换阅读器，不重新翻开封面。
+    func applyReadingMode(_ mode: LocalBookReadingMode, for book: LocalBook, in library: LocalBookLibrary) {
+        LocalBookReadingMode.store(mode, bookID: book.id)
+        // MOBI / AZW3 只有漫画一条路，正文模式对它没有意义。
+        guard book.format != .txt, !book.isMOBIComic else { return }
+        let epubRoot = book.format == .epub ? LocalBookReaderView.contentRoot(for: book, in: library) : nil
+        let pdfURL = book.format == .pdf
+            ? LocalBookFiles.directory(book.id).appendingPathComponent("original.pdf")
+            : nil
+        Task { [weak self] in
+            let isComic = await LocalBookReadingKindResolver.resolveIsComic(
+                mode: mode, book: book, epubRoot: epubRoot, pdfURL: pdfURL
+            )
+            guard let self else { return }
+            switch book.format {
+            case .pdf:
+                self.opensPDFComic = isComic
+            case .epub:
+                if isComic { self.comicBookIDs.insert(book.id) } else { self.comicBookIDs.remove(book.id) }
+            case .txt, .mobi, .azw3:
+                break
+            }
         }
     }
 
@@ -79,6 +145,9 @@ final class LocalBookReaderController: ObservableObject {
             let index = book.chapters.firstIndex(where: { $0.path == chapter.url }) ?? chapter.index
             open(book, in: library, initialChapter: book.chapters.indices.contains(index) ? index : nil)
         case .pdf:
+            open(book, in: library, initialChapter: chapter.index)
+        case .mobi, .azw3:
+            // 目录条目就是页码，与 PDF 漫画一致。
             open(book, in: library, initialChapter: chapter.index)
         }
     }
@@ -156,8 +225,13 @@ struct LocalBookReaderCover: View {
 
     var body: some View {
         Group {
-            if controller.comicBookIDs.contains(book.id) {
-                LocalComicReaderView(book: book, library: library, initialChapter: controller.readerInitialChapter)
+            if controller.opensPDFComic || controller.comicBookIDs.contains(book.id) {
+                // 本地漫画唯一宿主：PDF 与 EPUB 的差异由适配器解析，这里不再分派。
+                LocalComicReaderView(
+                    book: book,
+                    library: library,
+                    initialChapter: controller.readerInitialChapter
+                )
             } else {
                 LocalBookReaderView(
                     book: book,
@@ -165,7 +239,8 @@ struct LocalBookReaderCover: View {
                     epubSpineLayout: controller.epubSpineLayout,
                     preloadedPaging: controller.preloadedPaging?.bookID == book.id ? controller.preloadedPaging?.store : nil,
                     initialChapter: controller.readerInitialChapter,
-                    initialChapterPath: controller.readerInitialChapterPath
+                    initialChapterPath: controller.readerInitialChapterPath,
+                    onChangeReadingMode: { mode in controller.applyReadingMode(mode, for: book, in: library) }
                 )
             }
         }

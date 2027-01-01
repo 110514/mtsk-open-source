@@ -53,6 +53,8 @@ struct LocalBookReaderView: View {
     @Environment(\.windowMetrics) private var windowMetrics
     let book: LocalBook
     @ObservedObject var library: LocalBookLibrary
+    /// 由呈现方（封面）提供：在阅读器内改阅读方式时就地换阅读器；为空时只记下模式，下次打开生效。
+    var onChangeReadingMode: ((LocalBookReadingMode) -> Void)? = nil
     private let epubSpineLayout: EPUBPublicationParser.SpineLayout
     @EnvironmentObject private var container: DependencyContainer
     @StateObject private var speech = LocalBookSpeechController()
@@ -176,7 +178,7 @@ struct LocalBookReaderView: View {
         }
     }
     @State private var pdf: PDFDocument?
-    @State private var pdfOutline: [PDFOutlineRow] = []
+    @State private var pdfOutline: [LocalPDFCatalog.OutlineRow] = []
     @State private var loadingError: String?
     @State private var webError: String?
     @State private var retryRevision = 0
@@ -262,10 +264,12 @@ struct LocalBookReaderView: View {
 
     init(book: LocalBook, library: LocalBookLibrary, epubSpineLayout: EPUBPublicationParser.SpineLayout,
          preloadedPaging: LocalBookPagingStore? = nil,
-         initialChapter: Int? = nil, initialChapterPath: String? = nil) {
+         initialChapter: Int? = nil, initialChapterPath: String? = nil,
+         onChangeReadingMode: ((LocalBookReadingMode) -> Void)? = nil) {
         self.book = book
         self.library = library
         self.epubSpineLayout = epubSpineLayout
+        self.onChangeReadingMode = onChangeReadingMode
         _prefersOriginalEPUB = AppStorage(book.originalEPUBPreferenceKey)
         _pdfDisplayModeRaw = AppStorage(wrappedValue: LocalPDFDisplayMode.original.rawValue, book.pdfDisplayModePreferenceKey)
         let initialAppearanceScope = Self.initialAppearanceBookID(for: book, epubSpineLayout: epubSpineLayout).map {
@@ -718,7 +722,7 @@ struct LocalBookReaderView: View {
             let document = await Task.detached(priority: .userInitiated) { PDFDocument(url: url) }.value
             if let document, !document.isLocked, document.pageCount > 0 {
                 pdf = document
-                pdfOutline = Self.outlineRows(document)
+                pdfOutline = LocalPDFCatalog.outline(in: document)
                 chapter = min(chapter, document.pageCount - 1)
                 confirmLocalActualReadingIfVisible()
             } else { loadingError = "PDF 无法打开，请重新导入。" }
@@ -1005,17 +1009,30 @@ struct LocalBookReaderView: View {
             .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $showsLocalBookDetail) {
-            CompatibleNavigationRoot {
-                LocalBookDetailRoute(book: book, library: library) { _, chapter in
+            localBookDetailSheet
+        }
+    }
+
+    @ViewBuilder private var localBookDetailSheet: some View {
+        CompatibleNavigationRoot {
+            LocalBookDetailRoute(
+                book: book,
+                library: library,
+                onOpenReader: { _, chapter in
                     showsLocalBookDetail = false
                     if let chapter {
                         selectCatalogChapter(chapter)
                     }
+                },
+                onChooseReadingMode: { _, mode in
+                    showsLocalBookDetail = false
+                    // 让详情面板先收起，再换阅读器，避免在弹出层里替换呈现内容的视图。
+                    DispatchQueue.main.async { applyReadingMode(mode) }
                 }
-            }
-            .appContainerEnvironment(container)
-            .preferredColorScheme(theme.isDark ? .dark : .light)
+            )
         }
+        .appContainerEnvironment(container)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
     }
 
     var body: some View {
@@ -2558,6 +2575,15 @@ struct LocalBookReaderView: View {
         originalPresented = true
     }
 
+    /// 阅读器内改阅读方式：有呈现方回调就就地换阅读器，否则只记下模式，下次打开生效。
+    private func applyReadingMode(_ mode: LocalBookReadingMode) {
+        if let onChangeReadingMode {
+            onChangeReadingMode(mode)
+        } else {
+            LocalBookReadingMode.store(mode, bookID: book.id)
+        }
+    }
+
     private func openOriginal() {
         if book.format == .epub { switchEPUBMode() }
         else { originalPresented = true }
@@ -3174,7 +3200,7 @@ struct LocalBookReaderView: View {
 
     private func makeCatalogChapters() -> [ChapterItem] {
         if book.format == .pdf {
-            return Self.pdfChapters(bookID: book.id, pageCount: chapterCount, outline: pdfOutline)
+            return LocalPDFCatalog.pages(bookID: book.id, pageCount: chapterCount, outline: pdfOutline)
         }
         return activeCatalogBook.catalogEntries.enumerated().map { index, item in
             ChapterItem(sourceID: "local", title: item.title, url: item.path, bookUrl: book.id, index: index, volumeTitle: item.volumeTitle)
@@ -4388,42 +4414,12 @@ struct LocalBookReaderView: View {
         default: return .left
         }
     }
-    private struct PDFOutlineRow: Identifiable {
-        let id: String
-        let title: String
-        let page: Int
-        let depth: Int
-    }
     nonisolated static func pdfCatalog(for book: LocalBook, in directory: URL? = nil) -> [ChapterItem]? {
         guard book.format == .pdf else { return nil }
         let url = (directory ?? LocalBookFiles.directory(book.id)).appendingPathComponent("original.pdf")
         guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else { return nil }
-        return pdfChapters(bookID: book.id, pageCount: document.pageCount, outline: outlineRows(document))
-    }
-
-    nonisolated private static func pdfChapters(bookID: String, pageCount: Int, outline: [PDFOutlineRow]) -> [ChapterItem] {
-        let titles = Dictionary(outline.map { ($0.page, $0.title) }, uniquingKeysWith: { first, _ in first })
-        return (0..<pageCount).map { page in
-            ChapterItem(sourceID: "local", title: titles[page] ?? "第 \(page + 1) 页", url: "pdf-page-\(page)", bookUrl: bookID, index: page)
-        }
-    }
-
-    nonisolated private static func outlineRows(_ document: PDFDocument) -> [PDFOutlineRow] {
-        var result: [PDFOutlineRow] = []
-        func visit(_ node: PDFOutline, depth: Int, path: String) {
-            guard depth < 32, result.count < 10_000 else { return }
-            if let destination = node.destination, let page = destination.page {
-                let index = document.index(for: page)
-                if index >= 0, index < document.pageCount {
-                    result.append(PDFOutlineRow(id: path, title: node.label ?? "第 \(index + 1) 页", page: index, depth: max(depth - 1, 0)))
-                }
-            }
-            for index in 0..<min(node.numberOfChildren, 10_000) {
-                if let child = node.child(at: index) { visit(child, depth: depth + 1, path: path + ".\(index)") }
-            }
-        }
-        if let outline = document.outlineRoot { visit(outline, depth: 0, path: "root") }
-        return result
+        return LocalPDFCatalog.pages(bookID: book.id, pageCount: document.pageCount,
+                                     outline: LocalPDFCatalog.outline(in: document))
     }
 }
 

@@ -47,7 +47,7 @@ enum ExternalFileImportKind: Equatable, Sendable {
         }
         switch fileURL.pathExtension.lowercased() {
         case LocalBackupArchiveFormat.fileExtension, "mtskbackup", ConfigTransferPackage.fileExtension, "json", "js", "xbs",
-             "pdf", "epub", "txt",
+             "pdf", "epub", "txt", "mobi", "azw3",
              "ttf", "otf", "ttc", "xms",
              ThemePackage.fileExtension,
              VoicePackArchiveInstaller.fileExtension,
@@ -88,7 +88,7 @@ enum ExternalFileImportKind: Equatable, Sendable {
                 self = .source
             }
         case "js", "xbs": self = .source
-        case "pdf", "epub", "txt": self = .publication
+        case "pdf", "epub", "txt", "mobi", "azw3": self = .publication
         case "ttf", "otf", "ttc", "xms": self = .appearance
         case ThemePackage.fileExtension: self = .appTheme
         case VoicePackArchiveInstaller.fileExtension: self = .voicePack

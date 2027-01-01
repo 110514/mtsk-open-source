@@ -142,6 +142,9 @@ final class LANReadingService: ObservableObject {
             guard let value = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool else { return nil }
             return (book.id, value)
         })
+        let readingModes: [String: LocalBookReadingMode] = Dictionary(uniqueKeysWithValues: locals.map { book in
+            (book.id, LocalBookReadingMode.stored(bookID: book.id))
+        })
 
         // 网卡枚举与本地 EPUB 扫盘离开主线程，避免页面推入转场卡顿掉帧。
         let (scannedAddresses, localCandidates) = await Task.detached(priority: .userInitiated) {
@@ -152,7 +155,8 @@ final class LANReadingService: ObservableObject {
                 let media = Self.selectionMedia(
                     for: book,
                     libraryRoot: libraryRoot,
-                    originalEPUBPreference: originalEPUBPrefs[book.id]
+                    originalEPUBPreference: originalEPUBPrefs[book.id],
+                    readingMode: readingModes[book.id] ?? .auto
                 )
                 return LANCandidate(
                     id: "local:" + book.id,
@@ -202,12 +206,13 @@ final class LANReadingService: ObservableObject {
         }
     }
 
-    /// 本地书的内容类型：与原生打开入口同一判定——纯图 EPUB 走漫画，
-    /// 其余可重排 EPUB 走文字；原书模式、固定版式与空目录不支持。
+    /// 本地书的内容类型：与原生打开入口同一判定——手动模式优先，自动模式看
+    /// 纯图 EPUB 判定；原书模式、固定版式与空目录对端排不了，仍返回不支持。
     nonisolated private static func selectionMedia(
         for book: LocalBook,
         libraryRoot: URL,
-        originalEPUBPreference: Bool?
+        originalEPUBPreference: Bool?,
+        readingMode: LocalBookReadingMode
     ) -> String? {
         if book.format == .txt { return book.chapters.isEmpty ? nil : "text" }
         guard book.format == .epub, !book.chapters.isEmpty else { return nil }
@@ -215,7 +220,11 @@ final class LANReadingService: ObservableObject {
         let layout = (try? EPUBPublicationParser.spineLayout(in: root)) ?? .unknown
         let original = originalEPUBPreference ?? layout.isEntirelyFixed
         guard !original, !layout.containsFixedPage else { return nil }
-        return LocalComicPages.isComic(book, root: root) ? "comic" : "text"
+        switch readingMode {
+        case .comic: return "comic"
+        case .text: return "text"
+        case .auto: return LocalComicPages.isComic(book, root: root) ? "comic" : "text"
+        }
     }
 
     var running: Bool {

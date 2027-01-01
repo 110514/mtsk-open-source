@@ -15,6 +15,8 @@ struct ReaderTopBar: View {
     var chapterTitle: String = ""
     let isBookmarked: Bool
     var showsBookmark: Bool = true
+    /// 「更多」面板没有内容时（本地漫画）连入口一起收起。
+    var showsMore: Bool = true
     var isBookmarkDisabled: Bool = false
     /// 标题无障碍值，与展示用的 chapterTitle 分开：在线阅读器展示繁简转换后的标题，
     /// 但 value 一直用未转换的章节名，UI 测试按这个值断言章节。
@@ -71,12 +73,14 @@ struct ReaderTopBar: View {
             .accessibilityValue(chapterAccessibilityValue ?? chapterTitle),
             trailing: HStack(spacing: Self.inkIconSpacing) {
                 accessoryAndBookmark
-                inkIconButton(
-                    systemImage: "ellipsis",
-                    accessibilityLabel: moreAccessibilityLabel,
-                    accessibilityIdentifier: moreAccessibilityIdentifier,
-                    action: onMore
-                )
+                if showsMore {
+                    inkIconButton(
+                        systemImage: "ellipsis",
+                        accessibilityLabel: moreAccessibilityLabel,
+                        accessibilityIdentifier: moreAccessibilityIdentifier,
+                        action: onMore
+                    )
+                }
             }
             .padding(.trailing, horizontalInsets.trailing),
             gap: AppSpacing.xSmall,
@@ -103,13 +107,15 @@ struct ReaderTopBar: View {
                 .accessibilityIdentifier(titleAccessibilityIdentifier)
                 .accessibilityValue(chapterAccessibilityValue ?? chapterTitle)
             accessoryAndBookmark
-            classicIconButton(
-                assetName: "target_more",
-                highlightedAssetName: "target_more_hl",
-                accessibilityLabel: moreAccessibilityLabel,
-                accessibilityIdentifier: moreAccessibilityIdentifier,
-                action: onMore
-            )
+            if showsMore {
+                classicIconButton(
+                    assetName: "target_more",
+                    highlightedAssetName: "target_more_hl",
+                    accessibilityLabel: moreAccessibilityLabel,
+                    accessibilityIdentifier: moreAccessibilityIdentifier,
+                    action: onMore
+                )
+            }
         }
         .padding(.horizontal, 6)
         .padding(.leading, horizontalInsets.leading)

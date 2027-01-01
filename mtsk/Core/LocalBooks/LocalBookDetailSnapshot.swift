@@ -42,6 +42,8 @@ extension LocalBook {
         case .pdf: return "PDF"
         case .epub: return "EPUB"
         case .txt: return "TXT"
+        case .mobi: return "MOBI"
+        case .azw3: return "AZW3"
         }
     }
 

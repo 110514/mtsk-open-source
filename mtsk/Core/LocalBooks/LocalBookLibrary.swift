@@ -3,6 +3,27 @@ import CryptoKit
 import PDFKit
 import LibArchiveKit
 
+struct LocalBookImportProgress: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case preparing, downloading, copying, checking, checkingSpace, extracting, readingCatalog, saving, cancelling
+    }
+
+    let phase: Phase
+    let completedBytes: Int64
+    let totalBytes: Int64?
+
+    init(_ phase: Phase, completedBytes: Int64 = 0, totalBytes: Int64? = nil) {
+        self.phase = phase
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+    }
+
+    var fraction: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(1, Double(completedBytes) / Double(totalBytes))
+    }
+}
+
 /// All file coordination, hashing, extraction and catalogue writes run off the
 /// main actor. The actor serializes imports and progress/deletion transactions.
 actor LocalBookLibraryWorker {
@@ -24,12 +45,28 @@ actor LocalBookLibraryWorker {
     }
     private func directory(_ id: String) -> URL { rootURL.appendingPathComponent(id, isDirectory: true) }
     private var index: URL { rootURL.appendingPathComponent("library.json") }
+    /// MOBI/AZW3 条目单独存一份。1.1.7 及以前的 Format 只有 pdf/epub/txt，
+    /// 解码 library.json 时碰到不认识的取值会让整份索引失败，书库直接打不开。
+    private var comicIndex: URL { rootURL.appendingPathComponent("library-comic.json") }
     /// 阅读进度单独存：library.json 带着每本书的完整目录（两份），翻页时整份重写
     /// 太重。全量保存会把进度并回 library.json 并删掉这个文件。
     private var progressIndex: URL { rootURL.appendingPathComponent("progress.json") }
+    /// 漫画进度再单独一份。1.1.7 的 save() 把旧书进度并回 library.json 后整份删掉
+    /// progress.json，共用一份文件时降级期间随便改一本老书就会连带丢掉漫画页码。
+    private var comicProgressIndex: URL { rootURL.appendingPathComponent("progress-comic.json") }
     /// 本 worker 是书库唯一写入方，内存里留一份，翻页时不再每次解码整份 library.json。
     private var cachedBooks: [LocalBook]?
     private var pendingProgress: [String: StoredProgress] = [:]
+    /// 解不出来的条目按原始 JSON 留在这里，保存时写回它原来所在的文件；
+    /// 它的 id 进保护名单，目录清扫不会把对应目录当成孤儿删掉。
+    private var preservedEntries: (main: [Data], comic: [Data]) = ([], [])
+    private var preservedIDs: Set<String> = []
+
+    private struct DecodedIndex {
+        var books: [LocalBook] = []
+        var preserved: [Data] = []
+        var preservedIDs: Set<String> = []
+    }
 
     struct StoredProgress: Codable, Equatable, Sendable {
         var chapterIndex: Int
@@ -48,12 +85,29 @@ actor LocalBookLibraryWorker {
     func load() throws -> [LocalBook] {
         if let cachedBooks { return cachedBooks }
         try manager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        var books = manager.fileExists(atPath: index.path) ? try JSONDecoder().decode([LocalBook].self, from: Data(contentsOf: index)) : []
+        let primary = try decodeEntries(at: index)
+        let comics = try decodeEntries(at: comicIndex)
+        preservedEntries = (primary.preserved, comics.preserved)
+        preservedIDs = primary.preservedIDs.union(comics.preservedIDs)
+        var books = Self.merging(primary.books, comics.books)
         // 进度文件坏了只丢最近几次翻页，书库本身照常打开。
-        pendingProgress = (try? JSONDecoder().decode([String: StoredProgress].self, from: Data(contentsOf: progressIndex))) ?? [:]
-        books = Self.applying(pendingProgress, to: books)
+        let sharedProgress = Self.decodedProgress(at: progressIndex)
+        var pending = sharedProgress
+        // 两份按 id 各归各的，同名时漫画那份更新。
+        pending.merge(Self.decodedProgress(at: comicProgressIndex)) { _, comic in comic }
+        pendingProgress = pending
+        // 早期构建把漫画进度写进过共用那份：搬进它自己那份，之后旧版本删 progress.json 也带不走。
+        if sharedProgress.keys.contains(where: { $0.hasPrefix(LocalBook.comicIDPrefix) }) {
+            let comicProgress = pending.filter { $0.key.hasPrefix(LocalBook.comicIDPrefix) }
+            if (try? progressWriter(JSONEncoder().encode(comicProgress), comicProgressIndex)) != nil {
+                let shared = pending.filter { !$0.key.hasPrefix(LocalBook.comicIDPrefix) }
+                try? progressWriter(JSONEncoder().encode(shared), progressIndex)
+            }
+        }
+        books = Self.applying(pending, to: books)
         if !recovered {
-            let ids = Set(books.map(\.id))
+            // 解不出来的条目也要算进清扫范围：它的目录不能因为读不懂就被当成孤儿删掉。
+            let ids = Set(books.map(\.id)).union(preservedIDs)
             for child in try manager.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil) {
                 let name = child.lastPathComponent
                 if name.hasPrefix(".import-") { try manager.removeItem(at: child) }
@@ -62,14 +116,70 @@ actor LocalBookLibraryWorker {
                     let original = directory(id)
                     if ids.contains(id), !manager.fileExists(atPath: original.path) { try manager.moveItem(at: child, to: original) }
                     else { try manager.removeItem(at: child) }
-                } else if name.count == 64, name.allSatisfy({ "0123456789abcdef".contains($0) }), !ids.contains(name) {
+                } else if LocalBook.isValidID(name), !ids.contains(name) {
                     try manager.removeItem(at: child)
                 }
             }
             recovered = true
         }
         cachedBooks = books
+        // 早期本地构建把漫画条目写在了 library.json 里，读出来后就搬回单独文件。
+        // 这是跨两份索引的一次事务：要么两处都搬好，要么一处都不动，下次启动再迁一次；
+        // 任一刻磁盘上至少有一份索引认得这本漫画，目录不会被孤儿清扫当成无主的删掉。
+        if primary.books.contains(where: { $0.format.isMOBIComic }) { try? save(books) }
         return books
+    }
+
+    /// 逐条解码：单条解不出来只丢它自己，不再让整份索引失败。旧版本这里是
+    /// decode([LocalBook].self)，遇到不认识的 Format 会让整个书库都打不开。
+    private func decodeEntries(at url: URL) throws -> DecodedIndex {
+        guard manager.fileExists(atPath: url.path) else { return DecodedIndex() }
+        return try Self.decodeEntries(from: try Data(contentsOf: url))
+    }
+
+    private static func decodeEntries(from data: Data) throws -> DecodedIndex {
+        guard !data.isEmpty else { return DecodedIndex() }
+        guard let elements = try JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw LocalBookImportError.invalid("本地书架索引格式无效。")
+        }
+        var decoded = DecodedIndex()
+        for element in elements {
+            let encoded = try JSONSerialization.data(withJSONObject: element)
+            if let book = try? JSONDecoder().decode(LocalBook.self, from: encoded) {
+                decoded.books.append(book)
+            } else {
+                decoded.preserved.append(encoded)
+                if let id = (element as? [String: Any])?["id"] as? String, LocalBook.isValidID(id) {
+                    decoded.preservedIDs.insert(id)
+                }
+            }
+        }
+        return decoded
+    }
+
+    /// 进度文件坏了只丢最近几次翻页，不该让书库打不开。
+    private static func decodedProgress(at url: URL) -> [String: StoredProgress] {
+        (try? JSONDecoder().decode([String: StoredProgress].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    /// 两份索引合起来是书架的全量。迁移写到一半被打断时同一个 id 两边都有，
+    /// 这时留进度较新的那份：library.json 里那份可能已经落后一次全量保存。
+    private static func merging(_ primary: [LocalBook], _ comics: [LocalBook]) -> [LocalBook] {
+        guard !comics.isEmpty else { return primary }
+        var merged = primary
+        var positions: [String: Int] = [:]
+        for (offset, book) in merged.enumerated() { positions[book.id] = offset }
+        for comic in comics {
+            guard let offset = positions[comic.id] else {
+                positions[comic.id] = merged.count
+                merged.append(comic)
+                continue
+            }
+            if (comic.lastReadAt ?? .distantPast) > (merged[offset].lastReadAt ?? .distantPast) {
+                merged[offset] = comic
+            }
+        }
+        return merged
     }
 
     /// 只在进度比 library.json 里记的更新时才覆盖（两次写入之间被杀时以较新的为准）。
@@ -88,24 +198,96 @@ actor LocalBookLibraryWorker {
         }
     }
 
+    /// 两份索引各是一次独立提交。普通操作只会改其中一份（删一本漫画不动 library.json，
+    /// 删一本 EPUB 不动漫画索引），这时只提交它自己那一份：写失败等于整体没发生，
+    /// 调用方把目录挪回去之后磁盘仍旧自洽。
+    /// 两份都要改时（早期布局迁移、跨格式的批量改动）才是跨索引事务：第二份写失败就把
+    /// 已经写进去的那份退回原字节。只靠固定写入顺序做不到这件事 —— 外层调用方按
+    /// 「一份索引」的假设回滚目录，磁盘上却已经少了一条，重启的孤儿清扫会把它删掉。
     private func save(_ books: [LocalBook]) throws {
-        try indexWriter(JSONEncoder().encode(books), index)
+        // library.json 只放旧版本认得的格式：它在解码时碰到未知 Format 会让整份索引失败。
+        let legacy = books.filter { !$0.format.isMOBIComic }
+        let comics = books.filter { $0.format.isMOBIComic }
+        let keepsComics = !comics.isEmpty || !preservedEntries.comic.isEmpty
+        // 漫画索引已经在盘上时，删空了也要走一次事务写：直接把文件删掉的话，删除失败
+        // 会被吞掉，旧索引留着一条指向已搬走目录的条目，重启后就是点不开的幽灵书。
+        // 先原子写成 []，删掉这个空文件只是事后的清理，失败也无所谓。
+        let comicsOnDisk = manager.fileExists(atPath: comicIndex.path)
+        var writes: [(url: URL, books: [LocalBook], preserved: [Data])] = []
+        if keepsComics || comicsOnDisk {
+            writes.append((url: comicIndex, books: comics, preserved: preservedEntries.comic))
+        }
+        writes.append((url: index, books: legacy, preserved: preservedEntries.main))
+
+        var committed: [(url: URL, previous: Data?)] = []
+        do {
+            for write in writes {
+                let previous = try? Data(contentsOf: write.url)
+                // 内容没变就不提交：单格式操作因此只会碰自己那份索引。
+                guard Self.changed(write.books, preserving: write.preserved, from: previous) else { continue }
+                let data = try Self.encode(write.books, preserving: write.preserved)
+                try indexWriter(data, write.url)
+                committed.append((url: write.url, previous: previous))
+            }
+        } catch {
+            // 只回滚已经写成功的那几份，它们刚刚写通过，退回原样是最可能的成功路径。
+            for step in committed.reversed() { restore(step.previous, to: step.url) }
+            throw error
+        }
+        // 两份都提交成功后才清理：漫画索引这一刻已经是 []，删不掉也只是留个空文件。
+        if !keepsComics { try? manager.removeItem(at: comicIndex) }
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
+        try? manager.removeItem(at: comicProgressIndex)
+    }
+
+    /// 这份索引要不要重写：按内容判等，不比字节。
+    /// 读索引走 JSONSerialization、写索引走 JSONEncoder，两者的键顺序不同，逻辑上原样不动的内容
+    /// 重新编码出来也和磁盘上的字节不一样 —— 比字节会把「什么都没改」当成改动，
+    /// 于是一次只该动漫画索引的删除连带着去写 library.json，那边一失败整个操作就被判失败。
+    private static func changed(_ books: [LocalBook], preserving extra: [Data], from previous: Data?) -> Bool {
+        guard let previous, !previous.isEmpty,
+              let decoded = try? decodeEntries(from: previous) else { return true }
+        // 读不懂的条目本来就解不出来，只比条数：它们只在 load() 时读进来，一次会话里不会变。
+        return decoded.books != books || decoded.preserved.count != extra.count
+    }
+
+    /// 把一份索引退回保存前的字节；它原本不存在就把刚写的这份删掉。
+    private func restore(_ previous: Data?, to url: URL) {
+        guard let previous else { try? manager.removeItem(at: url); return }
+        if (try? indexWriter(previous, url)) != nil { return }
+        // 注入的写入器失败时再走一次直写：回滚本身比「谁写的」更要紧。
+        try? previous.write(to: url, options: .atomic)
+    }
+
+    /// 读不懂的条目按原始 JSON 拼回数组：一次保存不该把升级前写下的书弄丢。
+    private static func encode(_ books: [LocalBook], preserving extra: [Data]) throws -> Data {
+        let encoder = JSONEncoder()
+        var pieces = try books.map { try encoder.encode($0) }
+        pieces += extra
+        guard !pieces.isEmpty else { return Data("[]".utf8) }
+        var data = Data("[".utf8)
+        for (offset, piece) in pieces.enumerated() {
+            if offset > 0 { data.append(UInt8(ascii: ",")) }
+            data.append(piece)
+        }
+        data.append(UInt8(ascii: "]"))
+        return data
     }
 
     func importFile(
         _ url: URL,
         forBackupRestore: Bool = false,
         consumeTemporaryFile: Bool = false,
-        fallbackTitle: String? = nil
+        fallbackTitle: String? = nil,
+        onProgress: (@Sendable (LocalBookImportProgress) -> Void)? = nil
     ) throws -> [LocalBook] {
         try Task.checkCancellation()
         var books = try load()
         guard let format = LocalBook.Format(rawValue: url.pathExtension.lowercased()) else {
-            throw LocalBookImportError.invalid("请选择 PDF、EPUB 或 TXT 文件。")
+            throw LocalBookImportError.invalid("请选择 PDF、EPUB、TXT、MOBI 或 AZW3 文件。")
         }
         let staging = rootURL.appendingPathComponent(".import-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -113,28 +295,48 @@ actor LocalBookLibraryWorker {
         let original = staging.appendingPathComponent("original." + format.rawValue)
         if consumeTemporaryFile {
             // Wi-Fi transfers and backup restores already own a private staging file.
-            try Self.validateOriginal(at: url)
+            let size = try Self.originalSize(at: url)
+            let sourceVolume = (try? url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier) as? NSObject
+            let destinationVolume = (try? staging.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier) as? NSObject
+            if let sourceVolume, let destinationVolume, !sourceVolume.isEqual(destinationVolume) {
+                try Self.requireAvailableSpace(size, at: staging)
+            }
+            try Task.checkCancellation()
             try manager.moveItem(at: url, to: original)
         } else {
+            onProgress?(.init(.copying))
             var coordinationError: NSError?
             var copyError: Error?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
                 do {
-                    try Self.validateOriginal(at: readable)
-                    try manager.copyItem(at: readable, to: original)
+                    try Task.checkCancellation()
+                    let size = try Self.originalSize(at: readable)
+                    try Self.requireAvailableSpace(size, at: staging)
+                    if let onProgress {
+                        try Self.copyOriginal(from: readable, to: original, size: size, onProgress: onProgress)
+                    } else {
+                        try manager.copyItem(at: readable, to: original)
+                    }
                 } catch { copyError = error }
             }
+            try Task.checkCancellation()
             if let coordinationError { throw coordinationError }
             if let copyError { throw copyError }
         }
-        try Self.validateOriginal(at: original)
-        let id = try Self.fileIdentifier(at: original)
+        let originalSize = try Self.originalSize(at: original)
+        onProgress?(.init(.checking, totalBytes: originalSize))
+        let digest = try Self.fileIdentifier(at: original, size: originalSize, onProgress: onProgress)
+        // 漫画书目录名带前缀：旧版本的孤儿清扫只认 64 位十六进制名字，碰不到它，
+        // 但 id 本体仍是原样的内容哈希，备份、封面、进度都按老格式继续用。
+        let id = format.isMOBIComic ? LocalBook.comicIDPrefix + digest : digest
+        try Task.checkCancellation()
         if books.contains(where: { $0.id == id }) { return books }
         let trimmedFallback = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = trimmedFallback.isEmpty ? url.deletingPathExtension().lastPathComponent : trimmedFallback
         var book: LocalBook
         switch format {
         case .pdf:
+            onProgress?(.init(.readingCatalog))
             guard let pdf = PDFDocument(url: original), !pdf.isLocked, pdf.pageCount > 0 else {
                 throw LocalBookImportError.invalid("PDF 损坏或需要密码解锁，请先解锁后导入。")
             }
@@ -144,15 +346,56 @@ actor LocalBookLibraryWorker {
         case .epub:
             let resources = staging.appendingPathComponent("contents", isDirectory: true)
             try manager.createDirectory(at: resources, withIntermediateDirectories: true)
-            try LibArchiveReader.shared.extractPublication(archivePath: original.path, to: resources,
-                                                          maximumBytes: 2 * Int64(LocalBook.maximumImportBytes))
+            let uncompressedLimit = 2 * Int64(LocalBook.maximumImportBytes)
+            onProgress?(.init(.checkingSpace))
+            let estimate = try? LibArchiveReader.shared.publicationSizeEstimate(
+                archivePath: original.path, maximumBytes: uncompressedLimit
+            )
+            try Task.checkCancellation()
+            if let estimate { try Self.requireAvailableSpace(estimate, at: staging) }
+            onProgress?(.init(.extracting, totalBytes: estimate))
+            var lastReportedBytes: Int64 = 0
+            try LibArchiveReader.shared.extractPublication(
+                archivePath: original.path, to: resources, maximumBytes: uncompressedLimit
+            ) { written in
+                guard written - lastReportedBytes >= Self.progressInterval || written == estimate else { return }
+                lastReportedBytes = written
+                onProgress?(.init(.extracting, completedBytes: written, totalBytes: estimate))
+            }
+            try Task.checkCancellation()
+            onProgress?(.init(.readingCatalog))
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation,
                              epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
                              coverPath: publication.cover.map { "contents/" + $0 },
                              introduction: publication.introduction, tags: publication.tags, importedAt: Date())
+        case .mobi, .azw3:
+            // 图片型 MOBI / AZW3 不解包：记录表给出图片记录的偏移，阅读时按页读字节。
+            // 只认图片记录，所以纯文本 MOBI 在这里就会被挡回去。
+            onProgress?(.init(.readingCatalog))
+            let publication: MOBIPublicationInfo
+            do { publication = try MOBIPublication.read(at: original) }
+            catch { throw LocalBookImportError.invalid(error.localizedDescription) }
+            guard !publication.pages.isEmpty else { throw MOBIPublicationError.noImages }
+            try Task.checkCancellation()
+            // 第一页直接当封面：图片记录本来就是 JPEG / PNG / GIF 原始字节，不必重新编码。
+            var coverName: String?
+            if let first = publication.pages.first,
+               let data = try? MOBIPublication.imageData(at: original, page: first),
+               !data.isEmpty {
+                let name = "cover." + first.format.fileExtension
+                do {
+                    try data.write(to: staging.appendingPathComponent(name), options: .atomic)
+                    coverName = name
+                } catch {
+                    coverName = nil
+                }
+            }
+            book = LocalBook(id: id, title: publication.title ?? title, author: "", format: format,
+                             chapters: [], navigation: [], coverPath: coverName, importedAt: Date())
         case .txt:
+            onProgress?(.init(.readingCatalog))
             if forBackupRestore {
                 let catalog = try LocalTXTChapterCatalog.build(
                     from: original,
@@ -180,6 +423,7 @@ actor LocalBookLibraryWorker {
             }
         }
         try Task.checkCancellation()
+        onProgress?(.init(.saving))
         let destination = directory(id)
         // Recover a directory left behind by an interrupted catalogue write.
         if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
@@ -189,30 +433,77 @@ actor LocalBookLibraryWorker {
             book.groupID = BookshelfCustomGroups.activeCustomGroupID()
         }
         books.insert(book, at: 0)
+        // 保存失败时索引里还没有这本，删掉目录不会留下指向空目录的条目。
         do { try save(books) }
         catch { try? manager.removeItem(at: destination); throw error }
         return books
     }
 
-    private static func validateOriginal(at url: URL) throws {
+    private static let progressInterval: Int64 = 4 * 1024 * 1024
+    private static let importChunkBytes = 1024 * 1024
+
+    private static func originalSize(at url: URL) throws -> Int64 {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= LocalBook.maximumImportBytes else {
             throw LocalBookImportError.invalid("请选择非空且不超过 1 GB 的书籍文件。")
         }
+        return Int64(size)
     }
 
-    private static func fileIdentifier(at url: URL) throws -> String {
+    private static func requireAvailableSpace(_ bytes: Int64, at directory: URL) throws {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let available = values?.volumeAvailableCapacityForImportantUsage ?? values?.volumeAvailableCapacity.map(Int64.init)
+        guard let available, available >= 0, available < bytes else { return }
+        let required = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let free = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+        throw LocalBookImportError.invalid("存储空间不足。当前步骤需要约 \(required)，可用 \(free)。")
+    }
+
+    private static func copyOriginal(from source: URL, to destination: URL, size: Int64,
+                                     onProgress: (LocalBookImportProgress) -> Void) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw LocalBookImportError.invalid("无法创建书籍暂存文件，请检查存储空间。")
+        }
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        var written: Int64 = 0
+        var lastReportedBytes: Int64 = 0
+        onProgress(.init(.copying, totalBytes: size))
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let chunk = try input.read(upToCount: importChunkBytes), !chunk.isEmpty else { return false }
+            written += Int64(chunk.count)
+            guard written <= size else { throw LocalBookImportError.invalid("导入时源文件已更改，请重试。") }
+            try output.write(contentsOf: chunk)
+            if written - lastReportedBytes >= progressInterval || written == size {
+                lastReportedBytes = written
+                onProgress(.init(.copying, completedBytes: written, totalBytes: size))
+            }
+            return true
+        }) {}
+        guard written == size else { throw LocalBookImportError.invalid("导入时源文件已更改，请重试。") }
+    }
+
+    private static func fileIdentifier(at url: URL, size: Int64,
+                                       onProgress: ((LocalBookImportProgress) -> Void)?) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
+        var checked: Int64 = 0
+        var lastReportedBytes: Int64 = 0
         while try autoreleasepool(invoking: {
             try Task.checkCancellation()
-            guard let chunk = try handle.read(upToCount: 1_024 * 1_024), !chunk.isEmpty else { return false }
+            guard let chunk = try handle.read(upToCount: importChunkBytes), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
+            checked += Int64(chunk.count)
+            if checked - lastReportedBytes >= progressInterval || checked == size {
+                lastReportedBytes = checked
+                onProgress?(.init(.checking, completedBytes: checked, totalBytes: size))
+            }
             return true
-        }) {
-            // Release temporary NSData objects before reading the next block.
-        }
+        }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -367,7 +658,10 @@ actor LocalBookLibraryWorker {
         )
         var pending = pendingProgress
         pending[id] = stored
-        try progressWriter(JSONEncoder().encode(pending), progressIndex)
+        // 漫画进度写进单独那份：旧版本只读也只删 progress.json，碰不到它。
+        let isComic = id.hasPrefix(LocalBook.comicIDPrefix)
+        let slice = pending.filter { $0.key.hasPrefix(LocalBook.comicIDPrefix) == isComic }
+        try progressWriter(JSONEncoder().encode(slice), isComic ? comicProgressIndex : progressIndex)
         pendingProgress = pending
         books = Self.applying([id: stored], to: books)
         cachedBooks = books
@@ -509,6 +803,7 @@ actor LocalBookLibraryWorker {
         let exists = manager.fileExists(atPath: directory.path)
         if exists { try manager.moveItem(at: directory, to: trash) }
         books.removeAll { $0.id == id }
+        // save 抛错时磁盘索引与调用前一致，目录搬回去就还是原来那本书。
         do { try save(books) }
         catch { if exists { try? manager.moveItem(at: trash, to: directory) }; throw error }
         if exists { try? manager.removeItem(at: trash) }
@@ -778,7 +1073,8 @@ final class LocalBookLibrary: ObservableObject {
         _ url: URL,
         forBackupRestore: Bool = false,
         consumeTemporaryFile: Bool = false,
-        fallbackTitle: String? = nil
+        fallbackTitle: String? = nil,
+        onProgress: (@Sendable (LocalBookImportProgress) -> Void)? = nil
     ) async throws {
         activeImports += 1
         isImporting = true
@@ -786,13 +1082,38 @@ final class LocalBookLibrary: ObservableObject {
             activeImports -= 1
             if activeImports == 0 { isImporting = false }
         }
+        if !consumeTemporaryFile, let onProgress {
+            try await Self.waitForCloudOriginal(url, onProgress: onProgress)
+        }
         books = try await worker.importFile(
             url,
             forBackupRestore: forBackupRestore,
             consumeTemporaryFile: consumeTemporaryFile,
-            fallbackTitle: fallbackTitle
+            fallbackTitle: fallbackTitle,
+            onProgress: onProgress
         )
     }
+
+    private nonisolated static func waitForCloudOriginal(
+        _ url: URL, onProgress: @Sendable (LocalBookImportProgress) -> Void
+    ) async throws {
+        let keys: Set<URLResourceKey> = [.ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsDownloadingKey,
+                                         .ubiquitousItemDownloadingErrorKey]
+        guard var values = try? url.resourceValues(forKeys: keys),
+              values.ubiquitousItemDownloadingStatus == .notDownloaded else { return }
+        onProgress(.init(.downloading))
+        try Task.checkCancellation()
+        if values.ubiquitousItemIsDownloading != true {
+            try FileManager.default.startDownloadingUbiquitousItem(at: url)
+        }
+        while values.ubiquitousItemDownloadingStatus == .notDownloaded {
+            if let error = values.ubiquitousItemDownloadingError { throw error }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            (url as NSURL).removeAllCachedResourceValues()
+            values = try url.resourceValues(forKeys: keys)
+        }
+    }
+
     func lastReadBook() async throws -> LocalBook? { try await worker.lastReadBook() }
     func currentSnapshot() async throws -> [LocalBook] { try await worker.load() }
     func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
@@ -879,7 +1200,7 @@ final class LocalBookLibrary: ObservableObject {
         let digest = try await Task.detached(priority: .userInitiated) {
             try ICloudBackupPackage.digest(originalURL, limit: Int64(LocalBook.maximumImportBytes))
         }.value
-        guard digest.sha256 == expectedBookID else {
+        guard digest.sha256 == LocalBook.contentDigest(expectedBookID) else {
             return .hashMismatch
         }
         // `worker.importFile` 已在后台 actor 上流式拷贝至书籍目录，`consumeTemporaryFile: false` 保留解包暂存文件供校验与清理。
