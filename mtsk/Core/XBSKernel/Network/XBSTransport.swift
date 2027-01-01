@@ -1118,10 +1118,11 @@ final class XBSResponseCache: @unchecked Sendable {
         writeToken: WriteToken? = nil
     ) {
         let bucket = Self.partitionBucket(forOwnerKey: ownerKey)
+        let parentDirectory = partitionDirectory(forBucket: bucket)
         writeEntry(
             entry,
-            to: partitionedFileURL(key, ownerKey: ownerKey),
-            parentDirectory: partitionDirectory(forOwnerKey: ownerKey),
+            to: parentDirectory.appendingPathComponent(key),
+            parentDirectory: parentDirectory,
             replacing: replacingOwner.map { partitionedFileURL(key, ownerKey: $0) },
             bucket: bucket,
             writeToken: writeToken
@@ -1141,7 +1142,7 @@ final class XBSResponseCache: @unchecked Sendable {
 
     func removeAll(forOwnerKey ownerKey: String?) {
         let bucket = Self.partitionBucket(forOwnerKey: ownerKey)
-        let dir = partitionDirectory(forOwnerKey: ownerKey)
+        let dir = partitionDirectory(forBucket: bucket)
         lock.lock()
         defer { lock.unlock() }
         ownerGenerations[bucket, default: 0] &+= 1
@@ -1164,20 +1165,22 @@ final class XBSResponseCache: @unchecked Sendable {
         ownerKey.map(XBSDigest.md5) ?? "_shared"
     }
 
-    private func partitionDirectory(forOwnerKey ownerKey: String?) -> URL {
+    private func partitionDirectory(forBucket bucket: String) -> URL {
         directory
             .appendingPathComponent("owners", isDirectory: true)
-            .appendingPathComponent(Self.partitionBucket(forOwnerKey: ownerKey), isDirectory: true)
+            .appendingPathComponent(bucket, isDirectory: true)
     }
 
     private func partitionedFileURL(_ key: String, ownerKey: String?) -> URL {
-        partitionDirectory(forOwnerKey: ownerKey).appendingPathComponent(key)
+        partitionDirectory(forBucket: Self.partitionBucket(forOwnerKey: ownerKey)).appendingPathComponent(key)
     }
 
     private func readEntry(at url: URL) -> Entry? {
+        let data: Data?
         lock.lock()
-        defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        data = try? Data(contentsOf: url)
+        lock.unlock()
+        guard let data else { return nil }
         return try? PropertyListDecoder().decode(Entry.self, from: data)
     }
 
@@ -1189,19 +1192,28 @@ final class XBSResponseCache: @unchecked Sendable {
         bucket: String,
         writeToken: WriteToken? = nil
     ) {
+        if let writeToken, !isWriteTokenCurrent(writeToken, bucket: bucket) {
+            return
+        }
+        guard let data = try? PropertyListEncoder().encode(entry) else { return }
         lock.lock()
         defer { lock.unlock() }
         if let writeToken {
-            let currentOwnerGen = ownerGenerations[bucket] ?? 0
             guard writeToken.globalGeneration == globalGeneration,
-                  writeToken.ownerGeneration == currentOwnerGen else {
+                  writeToken.ownerGeneration == (ownerGenerations[bucket] ?? 0) else {
                 return
             }
         }
         if let oldURL, oldURL != url { try? FileManager.default.removeItem(at: oldURL) }
-        guard let data = try? PropertyListEncoder().encode(entry) else { return }
         try? FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
+    }
+
+    private func isWriteTokenCurrent(_ token: WriteToken, bucket: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return token.globalGeneration == globalGeneration
+            && token.ownerGeneration == (ownerGenerations[bucket] ?? 0)
     }
 }
 
