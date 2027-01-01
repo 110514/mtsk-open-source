@@ -5,10 +5,11 @@
 //  漫画图片原生解码器注册表。
 //
 //  背景：`ruleContent.imageDecode` 历史上只承载 JS 脚本（字节级变换）。
-//  有些站点（如禁漫 JM）的图片乱序需要真正的位图重排，JS 沙箱没有
+//  有些站点（如禁漫 JM、肉漫屋）的图片乱序需要真正的位图重排，JS 沙箱没有
 //  Bitmap/Canvas 能力，只能由原生代码完成。为了让书源仍用一个字段表达，
 //  这里把 imageDecode 的取值分成两类：
-//    - 命中注册表标识（如 `jm-scramble`）→ 交给原生解码器；
+//    - 命中注册表标识（如 `jm-scramble`）或参数化规则（`slice-scramble?...`）
+//      → 交给原生解码器；
 //    - 其余非空文本 → 仍按 JS 脚本执行。
 //  调用方只依赖 `ComicImageDecodePlan`，不再各自比较字符串。
 //
@@ -25,17 +26,26 @@ protocol ComicImageNativeDecoder: Sendable {
 
 /// 已注册的原生解码器。新增站点只需在此登记，书源用标识即可启用。
 enum ComicImageNativeDecoderRegistry {
+    /// 固定标识的原生解码器（identifier 为常量）。
     private static let decoders: [any ComicImageNativeDecoder] = [
         JMScrambleNativeDecoder(),
     ]
 
     static func decoder(identifier: String) -> (any ComicImageNativeDecoder)? {
-        let key = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty else { return nil }
-        return decoders.first { $0.identifier.lowercased() == key }
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowercased = trimmed.lowercased()
+        if let exact = decoders.first(where: { $0.identifier.lowercased() == lowercased }) {
+            return exact
+        }
+        // 参数化规则：标识本身就是完整规则（如 slice-scramble?when=...&rows=...）。
+        if let sliceRule = SliceScrambleRule(raw: trimmed) {
+            return SliceScrambleNativeDecoder(rule: sliceRule)
+        }
+        return nil
     }
 
-    /// 按 `imageDecode` 原文查找（兼容 `@jm-scramble` 写法）。
+    /// 按 `imageDecode` 原文查找（兼容 `@jm-scramble` / `@slice-scramble?...` 写法）。
     static func decoder(forRule rule: String?) -> (any ComicImageNativeDecoder)? {
         guard let normalized = normalizedRule(rule) else { return nil }
         return decoder(identifier: normalized)
@@ -65,7 +75,8 @@ struct ComicImageDecodePlan: Sendable, Equatable {
     init(raw: String?) {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let native = ComicImageNativeDecoderRegistry.decoder(forRule: trimmed) {
-            // 原生标识归一化为注册表里的规范标识，保证 `@jm-scramble` 与 `jm-scramble` 等价。
+            // 原生标识归一化为注册表里的规范写法（`@jm-scramble` → `jm-scramble`，
+            // 参数化规则 → 参数有序的规范形式），同时保证等价写法得到同一缓存盐。
             self.raw = native.identifier
             self.script = nil
             self.nativeDecoderIdentifier = native.identifier
@@ -107,3 +118,5 @@ struct JMScrambleNativeDecoder: ComicImageNativeDecoder {
         JMImageDescrambler.descrambleIfNeeded(data: data, imageURL: imageURL)
     }
 }
+
+// SliceScrambleNativeDecoder（通用 slice-scramble 规则）定义在 SliceImageDescrambler.swift。

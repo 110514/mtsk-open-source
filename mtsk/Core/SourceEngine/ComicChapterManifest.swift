@@ -22,7 +22,8 @@ struct ComicChapterManifest: Sendable, Equatable, Codable {
     let pages: [ComicPage]
     /// 章节级图片解码 JS 脚本（imageDecode 非原生标识时）；由 PR-3 管线执行，本层只透传。
     let decodeScript: String?
-    /// 命中的原生解码器标识（如 `jm-scramble`）；与 decodeScript 互斥，由 ComicImageDecodePlan 解析。
+    /// 命中的原生解码器标识或参数化规则（如 `jm-scramble`、`slice-scramble?when=...`）；
+    /// 与 decodeScript 互斥，由 ComicImageDecodePlan 解析。
     let decodeNativeDecoder: String?
     /// 章节级图片显示提示原文（imageStyle），由 PR-4 阅读器解释，本层只透传。
     let displayHintRaw: String?
