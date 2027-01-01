@@ -852,19 +852,12 @@ private struct ReaderSettingsPage: View {
                 Text(title)
                     .foregroundStyle(Color.primary)
                 Spacer(minLength: 8)
-                ZStack {
-                    option.fallbackBackgroundColor
-                    ReaderThemeTextureView(theme: option, isThumbnail: true)
-                        .opacity(option.effectiveImageOpacity)
-                    Text("文")
-                        .appChromeFont(size: 10, weight: .medium)
-                        .foregroundStyle(option.textColor)
-                }
-                .frame(width: 22, height: 28)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                ReaderAppearanceSlotThumbnail(
+                    option: option,
+                    width: 22,
+                    height: 28,
+                    cornerRadius: 5,
+                    fontSize: 10
                 )
                 Text(displayTitle)
                     .font(.subheadline)

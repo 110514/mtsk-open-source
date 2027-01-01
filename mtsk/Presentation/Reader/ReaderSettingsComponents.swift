@@ -2215,6 +2215,34 @@ struct ReaderThemeTextureView: View {
     }
 }
 
+/// 日间 / 夜间背景槽位共用的小尺寸纸样缩略图：按自身明暗自适应内描边，避免深浅背景在深/浅底色上产生视觉大小差。
+struct ReaderAppearanceSlotThumbnail: View {
+    let option: ReaderThemeOption
+    let width: CGFloat
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let fontSize: CGFloat
+
+    private var borderColor: Color {
+        option.isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.18)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            option.fallbackBackgroundColor
+            ReaderThemeTextureView(theme: option, isThumbnail: true)
+                .opacity(option.effectiveImageOpacity)
+            Text("文")
+                .appChromeFont(size: fontSize, weight: .medium)
+                .foregroundStyle(option.textColor)
+        }
+        .frame(width: width, height: height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(borderColor, lineWidth: 0.75))
+    }
+}
+
 struct ReaderBackgroundImage: View {
     let image: Image
     let style: ReaderBackgroundStyle

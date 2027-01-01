@@ -239,7 +239,6 @@ struct ReaderThemePanel: View {
         let accent = usesFormSurface ? AppPalette.interactiveAccent : (isInk ? InkReader.accent : ReaderSettingsStyle.accent)
         let labelInactiveColor: Color = usesFormSurface ? .secondary : (isInk ? InkReader.secondary : ReadingChromeStyle.onChrome(0.6))
         let titleColor: Color = usesFormSurface ? .primary : (isInk ? InkReader.text : ReadingChromeStyle.onChrome(0.92))
-        let thumbBorderColor: Color = usesFormSurface ? Color.primary.opacity(0.14) : ReadingChromeStyle.onChrome(0.14)
         let idleFillColor: Color = usesFormSurface
             ? InkPaper.cardSurface
             : (isInk ? InkReader.fill : ReadingChromeStyle.onChrome(0.06))
@@ -249,19 +248,12 @@ struct ReaderThemePanel: View {
             onPreviewSlotChange?(slotDark == isDark ? nil : slotDark)
         } label: {
             HStack(spacing: 9) {
-                ZStack {
-                    option.fallbackBackgroundColor
-                    ReaderThemeTextureView(theme: option, isThumbnail: true)
-                        .opacity(option.effectiveImageOpacity)
-                    Text("文")
-                        .appChromeFont(size: 13, weight: .medium)
-                        .foregroundStyle(option.textColor)
-                }
-                .frame(width: 30, height: 38)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(thumbBorderColor, lineWidth: 0.6)
+                ReaderAppearanceSlotThumbnail(
+                    option: option,
+                    width: 30,
+                    height: 38,
+                    cornerRadius: 8,
+                    fontSize: 13
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
