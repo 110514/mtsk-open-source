@@ -126,6 +126,10 @@ jobs:
       - name: Run unit tests
         env:
           TEST_FILTER: ${{ inputs.test_filter }}
+          # simctl 只透传 SIMCTL_CHILD_* 前缀的环境变量到模拟器测试进程；
+          # 不透传时 CI 下的系统语音用例会误走非 CI 硬断言分支（见 #274 合入后 main run 53073472946）。
+          SIMCTL_CHILD_CI: "true"
+          SIMCTL_CHILD_GITHUB_ACTIONS: "true"
         run: |
           set -o pipefail
           # runner 镜像里的模拟器型号会变（例如 macos-26 上没有 iPhone SE 3），
