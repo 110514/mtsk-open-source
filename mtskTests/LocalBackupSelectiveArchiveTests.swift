@@ -1309,8 +1309,10 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
 
     @MainActor
     func testAppSettingRegistryChannelScopesAndThreeRepresentativeSettings() throws {
-        // 整机/云端备份作用域：旧别名键不进入；已纳入日夜/壁纸分离新键（含无壁纸版本标记及 4 个日夜壁纸槽位键）、更多/底部菜单配置键、漫画翻页方向与背景及 4 个四向手势键，以及抽屉菜单与书封自定义；并移除已下线的 `home.showReadingStatsTab`
-        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 158)
+        // 整机/云端备份作用域：旧别名键不进入；已纳入日夜/壁纸分离新键（含无壁纸版本标记及 4 个日夜壁纸槽位键）、更多/底部菜单配置键、漫画翻页方向与背景及 4 个四向手势键，以及抽屉菜单与书封自定义；并移除已下线的 `home.showReadingStatsTab`。
+        // 漫画双页与超分新增 5 个键（comic.menu.configuration.v1、comic.spreadMode、
+        // comic.spread.alignChapterFirstPage、comic.upscale.mode、comic.upscale.model），158 → 163。
+        XCTAssertEqual(BackupSettingFormatLimits.settingKinds.count, 163)
         XCTAssertEqual(
             try LocalBackupSettingPartition.validateSettingRecords(
                 [BackupSettingRecord(key: "home.showReadingStatsTab", kind: .bool, value: "false")],
