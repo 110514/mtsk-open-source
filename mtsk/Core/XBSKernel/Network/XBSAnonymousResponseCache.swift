@@ -9,6 +9,7 @@ struct XBSAnonymousResponseCache {
     private let publicPartition = "xbs.public-http"
     private let copyGrant: XBSAnonymousCacheGrant?
     private let anonymousCopy: XBSAnonymousRuleCopy?
+    private let writeTokens: [String: XBSResponseCache.WriteToken]
 
     init?(request: XBSRequest, owner: String?, cache: XBSResponseCache, clock: @escaping @Sendable () -> Date,
           copyGrant: XBSAnonymousCacheGrant? = nil, anonymousCopy: XBSAnonymousRuleCopy? = nil) {
@@ -22,8 +23,20 @@ struct XBSAnonymousResponseCache {
         self.key = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         self.cache = cache
         self.clock = clock
-        self.copyGrant = copyGrant.flatMap { SourceOriginPolicy.allowsCredentialAccess(to: request.url, sourceKey: $0.site) ? $0 : nil }
-        self.anonymousCopy = anonymousCopy.flatMap { $0.owner == owner && SourceOriginPolicy.allowsCredentialAccess(to: request.url, sourceKey: $0.site) ? $0 : nil }
+        let resolvedGrant = copyGrant.flatMap { SourceOriginPolicy.allowsCredentialAccess(to: request.url, sourceKey: $0.site) ? $0 : nil }
+        let resolvedCopy = anonymousCopy.flatMap { $0.owner == owner && SourceOriginPolicy.allowsCredentialAccess(to: request.url, sourceKey: $0.site) ? $0 : nil }
+        self.copyGrant = resolvedGrant
+        self.anonymousCopy = resolvedCopy
+        var tokens: [String: XBSResponseCache.WriteToken] = [
+            publicPartition: cache.writeToken(forOwnerKey: publicPartition)
+        ]
+        if let resolvedCopy {
+            tokens[resolvedCopy.partition] = cache.writeToken(forOwnerKey: resolvedCopy.partition)
+        }
+        if let resolvedGrant {
+            tokens[resolvedGrant.partition] = cache.writeToken(forOwnerKey: resolvedGrant.partition)
+        }
+        self.writeTokens = tokens
     }
 
     func entry(for request: XBSRequest) -> XBSResponseCache.Entry? {
@@ -89,7 +102,8 @@ struct XBSAnonymousResponseCache {
         cache.store(.init(data: response.rawData, finalURL: response.finalURL, storedAt: now, statusCode: 200,
                           responseHeaders: metadata, anonymousExpiry: now.addingTimeInterval(min(request.cacheTime, rule.lifetime - currentAge)),
                           copyCacheWriter: writer, anonymousRuleWriter: anonymousWriter),
-                    key: key, ownerKey: partition, replacingOwner: replacedPartition)
+                    key: key, ownerKey: partition, replacingOwner: replacedPartition,
+                    writeToken: writeTokens[partition])
     }
 
     func remove() {

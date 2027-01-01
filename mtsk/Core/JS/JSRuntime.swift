@@ -352,6 +352,24 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
     var reusableContextMissCount: Int {
         locked { reusableContextCreationCount }
     }
+
+#if DEBUG
+    /// 测试用：当前实例仍持有的池化 JSContext（普通池 + jsLib 共享 realm）快照。
+    /// 不保留调用方引用，便于测试用弱引用分别观测 JSContext/VM 与 JSRuntime 是否释放。
+    func debugRetainedContexts() -> [JSContext] {
+        var contexts = locked { reusableContextPool.map(\.context) }
+        let realms = locked { Array(jsLibRealms.values) }
+        for realm in realms {
+            realm.lock.lock()
+            if let context = realm.pooledContext?.context {
+                contexts.append(context)
+            }
+            realm.lock.unlock()
+        }
+        return contexts
+    }
+#endif
+
     private var jsLibRealms: [String: JSLibRealm] = [:]
     private var jsLibRealmAccessClock = 0
     private let maxJSLibContextPoolSize = 8
@@ -2634,37 +2652,40 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
     }
 
     private func injectNativeBridges(into context: JSContext) {
-        let md5: @convention(block) (String) -> String = { input in
+        // 注意：下方注入到 JSContext 全局的原生桥闭包一律 `[unowned self]` 捕获运行时。
+        // 池化上下文由 JSRuntime 强持有；若闭包强引用 self，会形成 runtime → pool → JSContext → block → runtime 循环，
+        // 导致每个 HTTPTTSProvider 的 JSContext 都永不释放。上下文只在 runtime 存活期间被求值，unowned 不会悬空。
+        let md5: @convention(block) (String) -> String = { [unowned self] input in
             self.cryptoBridge.md5(input)
         }
-        let sha1: @convention(block) (String) -> String = { input in
+        let sha1: @convention(block) (String) -> String = { [unowned self] input in
             self.cryptoBridge.sha1(input)
         }
-        let sha256: @convention(block) (String) -> String = { input in
+        let sha256: @convention(block) (String) -> String = { [unowned self] input in
             self.cryptoBridge.sha256(input)
         }
-        let hmacSHA256: @convention(block) (String, String) -> String = { input, key in
+        let hmacSHA256: @convention(block) (String, String) -> String = { [unowned self] input, key in
             self.cryptoBridge.hmacSHA256(message: input, key: key)
         }
-        let md5_16: @convention(block) (String) -> String = { input in
+        let md5_16: @convention(block) (String) -> String = { [unowned self] input in
             self.cryptoBridge.md5_16(input)
         }
-        let digestHex: @convention(block) (String, String) -> String = { input, algorithm in
+        let digestHex: @convention(block) (String, String) -> String = { [unowned self] input, algorithm in
             self.cryptoBridge.digestHex(input, algorithm: algorithm)
         }
-        let hmacHex: @convention(block) (String, String, String) -> String = { input, algorithm, key in
+        let hmacHex: @convention(block) (String, String, String) -> String = { [unowned self] input, algorithm, key in
             self.cryptoBridge.hmacHex(message: input, algorithm: algorithm, key: key)
         }
-        let nativeDigestBase64Str: @convention(block) (String, String) -> String = { input, algorithm in
+        let nativeDigestBase64Str: @convention(block) (String, String) -> String = { [unowned self] input, algorithm in
             self.cryptoBridge.digestBase64Str(input, algorithm: algorithm)
         }
-        let nativeHMacBase64: @convention(block) (String, String, String) -> String = { input, algorithm, key in
+        let nativeHMacBase64: @convention(block) (String, String, String) -> String = { [unowned self] input, algorithm, key in
             self.cryptoBridge.hmacBase64(message: input, algorithm: algorithm, key: key)
         }
-        let aesDecryptCBC: @convention(block) (String, String, String) -> String = { cipher, key, iv in
+        let aesDecryptCBC: @convention(block) (String, String, String) -> String = { [unowned self] cipher, key, iv in
             (try? self.cryptoBridge.aesDecryptCBC(base64Cipher: cipher, key: key, iv: iv)) ?? ""
         }
-        let aesEncryptCBC: @convention(block) (String, String, String) -> String = { plain, key, iv in
+        let aesEncryptCBC: @convention(block) (String, String, String) -> String = { [unowned self] plain, key, iv in
             (try? self.cryptoBridge.aesEncryptCBC(plain: plain, key: key, iv: iv)) ?? ""
         }
         let atob: @convention(block) (String) -> String = { input in
@@ -2674,10 +2695,10 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         let btoa: @convention(block) (String) -> String = { input in
             Data(input.utf8).base64EncodedString()
         }
-        let nativeLog: @convention(block) (String) -> Void = { message in
+        let nativeLog: @convention(block) (String) -> Void = { [unowned self] message in
             self.emitLog("[js] \(self.truncated(message, limit: 500))")
         }
-        let nativeBase64Decode: @convention(block) (String) -> String = { input in
+        let nativeBase64Decode: @convention(block) (String) -> String = { [unowned self] input in
             guard let data = self.decodedBase64Data(input) else { return "" }
             if let utf8 = String(data: data, encoding: .utf8) {
                 return utf8
@@ -2692,16 +2713,16 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return String(decoding: data, as: UTF8.self)
         }
-        let nativeBase64DecodeWithCharset: @convention(block) (String, String) -> String = { input, charset in
+        let nativeBase64DecodeWithCharset: @convention(block) (String, String) -> String = { [unowned self] input, charset in
             guard let data = self.decodedBase64Data(input) else { return "" }
             let encoding = self.stringEncoding(for: charset) ?? .utf8
             return String(data: data, encoding: encoding) ?? String(decoding: data, as: UTF8.self)
         }
-        let nativeBase64DecodeWithFlags: @convention(block) (String, Int) -> String = { input, flags in
+        let nativeBase64DecodeWithFlags: @convention(block) (String, Int) -> String = { [unowned self] input, flags in
             guard let data = self.decodedBase64Data(input, flags: flags) else { return "" }
             return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         }
-        let nativeBase64DecodeToByteArray: @convention(block) (String, Int) -> [NSNumber] = { input, flags in
+        let nativeBase64DecodeToByteArray: @convention(block) (String, Int) -> [NSNumber] = { [unowned self] input, flags in
             guard let data = self.decodedBase64Data(input, flags: flags) else { return [] }
             return data.map { NSNumber(value: Int($0)) }
         }
@@ -2752,12 +2773,12 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return encoded
         }
-        let nativeStrToBytes: @convention(block) (String, String) -> [NSNumber] = { input, charset in
+        let nativeStrToBytes: @convention(block) (String, String) -> [NSNumber] = { [unowned self] input, charset in
             let encoding = self.stringEncoding(for: charset) ?? .utf8
             let data = input.data(using: encoding) ?? Data(input.utf8)
             return data.map { NSNumber(value: Int8(bitPattern: $0)) }
         }
-        let nativeMessageDigestBytes: @convention(block) (String, [NSNumber]?) -> [NSNumber]? = { algorithm, byteNumbers in
+        let nativeMessageDigestBytes: @convention(block) (String, [NSNumber]?) -> [NSNumber]? = { [unowned self] algorithm, byteNumbers in
             guard let byteNumbers else { return nil }
             var data = Data(capacity: byteNumbers.count)
             for num in byteNumbers {
@@ -2768,25 +2789,25 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return digest.map { NSNumber(value: Int8(bitPattern: $0)) }
         }
-        let nativeBytesToStr: @convention(block) (JSValue?, String) -> String = { bytes, charset in
+        let nativeBytesToStr: @convention(block) (JSValue?, String) -> String = { [unowned self] bytes, charset in
             guard let data = self.byteData(from: bytes) else { return "" }
             let encoding = self.stringEncoding(for: charset) ?? .utf8
             return String(data: data, encoding: encoding) ?? String(decoding: data, as: UTF8.self)
         }
-        let nativeHexDecodeToByteArray: @convention(block) (String) -> [NSNumber] = { hex in
+        let nativeHexDecodeToByteArray: @convention(block) (String) -> [NSNumber] = { [unowned self] hex in
             self.hexData(from: hex)?.map { NSNumber(value: Int($0)) } ?? []
         }
-        let nativeHexDecodeToString: @convention(block) (String) -> String = { hex in
+        let nativeHexDecodeToString: @convention(block) (String) -> String = { [unowned self] hex in
             guard let data = self.hexData(from: hex) else { return "" }
             return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         }
         let nativeHexEncodeToString: @convention(block) (String) -> String = { input in
             Data(input.utf8).map { String(format: "%02x", $0) }.joined()
         }
-        let nativeTimeFormat: @convention(block) (Double) -> String = { milliseconds in
+        let nativeTimeFormat: @convention(block) (Double) -> String = { [unowned self] milliseconds in
             self.formattedTime(milliseconds: milliseconds, pattern: "yyyy/MM/dd HH:mm", timeZone: .current)
         }
-        let nativeTimeFormatUTC: @convention(block) (Double, String, Double) -> String = { milliseconds, pattern, offsetMilliseconds in
+        let nativeTimeFormatUTC: @convention(block) (Double, String, Double) -> String = { [unowned self] milliseconds, pattern, offsetMilliseconds in
             let seconds = self.utcOffsetSeconds(from: offsetMilliseconds)
             let timeZone = TimeZone(secondsFromGMT: seconds) ?? TimeZone(secondsFromGMT: 0) ?? .current
             return self.formattedTime(milliseconds: milliseconds, pattern: pattern, timeZone: timeZone)
@@ -2797,17 +2818,17 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         let nativeSimplifiedToTraditional: @convention(block) (String) -> String = { input in
             ChineseConverter.simplifiedToTraditional(input)
         }
-        let nativeSetCache: @convention(block) (String, String) -> Bool = { key, value in
+        let nativeSetCache: @convention(block) (String, String) -> Bool = { [unowned self] key, value in
             self.setScriptCacheValue(value, for: key)
             return true
         }
-        let nativeGetCache: @convention(block) (String) -> String = { key in
+        let nativeGetCache: @convention(block) (String) -> String = { [unowned self] key in
             self.scriptCacheValue(for: key) ?? ""
         }
-        let nativeXPathValues: @convention(block) (String, String) -> [String] = { source, xpath in
+        let nativeXPathValues: @convention(block) (String, String) -> [String] = { [unowned self] source, xpath in
             self.xpathValues(source: source, xpath: xpath)
         }
-        let nativeCSSSelect: @convention(block) (String, String) -> [String: Any] = { source, selector in
+        let nativeCSSSelect: @convention(block) (String, String) -> [String: Any] = { [unowned self] source, selector in
             self.cssSelect(source: source, selector: selector)
         }
         let nativeJsoupUnescapeEntities: @convention(block) (String, Bool) -> String = { input, inAttribute in
@@ -2820,24 +2841,24 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             guard let document = try? SwiftSoup.parseBodyFragment(html, "") else { return "" }
             return (try? document.text()) ?? ""
         }
-        let nativeLegadoPut: @convention(block) (String, String, String) -> String = { requestedScope, key, value in
+        let nativeLegadoPut: @convention(block) (String, String, String) -> String = { [unowned self] requestedScope, key, value in
             guard let scope = self.authorizedSourceScope(requestedScope) else { return "" }
             self.setLegadoVariable(sourceKey: scope, key: key, value: value)
             return value
         }
-        let nativeLegadoGet: @convention(block) (String, String) -> String = { requestedScope, key in
+        let nativeLegadoGet: @convention(block) (String, String) -> String = { [unowned self] requestedScope, key in
             guard let scope = self.authorizedSourceScope(requestedScope) else { return "" }
             return self.legadoVariable(sourceKey: scope, for: key) ?? ""
         }
-        let nativeLegadoRemove: @convention(block) (String, String) -> Bool = { requestedScope, key in
+        let nativeLegadoRemove: @convention(block) (String, String) -> Bool = { [unowned self] requestedScope, key in
             guard let scope = self.authorizedSourceScope(requestedScope) else { return false }
             return self.removeLegadoVariable(sourceKey: scope, key: key)
         }
-        let nativeLegadoObjectFieldsGet: @convention(block) (String) -> String = { requestedScope in
+        let nativeLegadoObjectFieldsGet: @convention(block) (String) -> String = { [unowned self] requestedScope in
             guard let scope = self.authorizedSourceScope(requestedScope) else { return "{}" }
             return self.legadoObjectFieldsJSON(scopeID: scope)
         }
-        let nativeLegadoObjectFieldPut: @convention(block) (String, String, String) -> Bool = { requestedScope, key, encodedValue in
+        let nativeLegadoObjectFieldPut: @convention(block) (String, String, String) -> Bool = { [unowned self] requestedScope, key, encodedValue in
             guard let scope = self.authorizedSourceScope(requestedScope) else { return false }
             return self.setLegadoObjectField(
                 scopeID: scope,
@@ -2845,57 +2866,57 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 encodedValue: encodedValue
             )
         }
-        let nativeSourceGetVariable: @convention(block) (String) -> String = { _ in
+        let nativeSourceGetVariable: @convention(block) (String) -> String = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return "" }
             // The secure store is authoritative, including an explicit
             // removal during sign-out. Do not revive an old in-memory token.
             return self.cookieManager.getSourceVariable(for: sourceKey) ?? ""
         }
-        let nativeSourcePutVariable: @convention(block) (String, String) -> Bool = { _, value in
+        let nativeSourcePutVariable: @convention(block) (String, String) -> Bool = { [unowned self] _, value in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             guard self.cookieManager.putSourceVariable(for: sourceKey, value: value) else { return false }
             self.setSourceVariable(sourceKey: sourceKey, value: value)
             return true
         }
-        let nativeSourceRemoveVariable: @convention(block) (String) -> Bool = { _ in
+        let nativeSourceRemoveVariable: @convention(block) (String) -> Bool = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             guard self.cookieManager.putSourceVariable(for: sourceKey, value: nil) else { return false }
             self.removeSourceVariable(sourceKey: sourceKey)
             return true
         }
-        let nativeSourceGetLoginHeader: @convention(block) (String) -> String = { _ in
+        let nativeSourceGetLoginHeader: @convention(block) (String) -> String = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return "" }
             return self.cookieManager.getLoginHeader(for: sourceKey)
         }
-        let nativeSourcePutLoginHeader: @convention(block) (String, String) -> Bool = { _, header in
+        let nativeSourcePutLoginHeader: @convention(block) (String, String) -> Bool = { [unowned self] _, header in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             return self.cookieManager.putLoginHeader(for: sourceKey, header: header)
         }
-        let nativeSourceRemoveLoginHeader: @convention(block) (String) -> Bool = { _ in
+        let nativeSourceRemoveLoginHeader: @convention(block) (String) -> Bool = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             return self.cookieManager.removeLoginHeader(for: sourceKey)
         }
-        let nativeSourceGetLoginInfo: @convention(block) (String) -> String = { _ in
+        let nativeSourceGetLoginInfo: @convention(block) (String) -> String = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return "" }
             return self.cookieManager.getLoginInfo(for: sourceKey)
         }
-        let nativeSourceGetLoginInfoMap: @convention(block) (String) -> String = { _ in
+        let nativeSourceGetLoginInfoMap: @convention(block) (String) -> String = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return "{}" }
             let info = self.cookieManager.getLoginInfoMap(for: sourceKey)
             return JSONSafeValue.string(from: info) ?? "{}"
         }
-        let nativeSourcePutLoginInfo: @convention(block) (String, String) -> Bool = { _, info in
+        let nativeSourcePutLoginInfo: @convention(block) (String, String) -> Bool = { [unowned self] _, info in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             return self.cookieManager.putLoginInfo(for: sourceKey, info: info)
         }
-        let nativeSourceRemoveLoginInfo: @convention(block) (String) -> Bool = { _ in
+        let nativeSourceRemoveLoginInfo: @convention(block) (String) -> Bool = { [unowned self] _ in
             guard let sourceKey = self.boundSourceKeyForCurrentContext() else { return false }
             return self.cookieManager.removeLoginInfo(for: sourceKey)
         }
-        let nativeAbsoluteURL: @convention(block) (String, String) -> String = { base, path in
+        let nativeAbsoluteURL: @convention(block) (String, String) -> String = { [unowned self] base, path in
             self.urlNormalizer.absoluteURL(base: base, path: path) ?? path
         }
-        let nativeAjax: @convention(block) (String, JSValue?) -> String = { rawURL, baseHeaders in
+        let nativeAjax: @convention(block) (String, JSValue?) -> String = { [unowned self] rawURL, baseHeaders in
             let response = self.performNativeRequest(
                 rawURL: rawURL,
                 baseHeaders: self.dictionaryToStrings(baseHeaders),
@@ -2904,7 +2925,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             )
             return response.errorMessage ?? response.body
         }
-        let nativeHTTPGet: @convention(block) (String, JSValue?) -> JSValue? = { rawURL, headers in
+        let nativeHTTPGet: @convention(block) (String, JSValue?) -> JSValue? = { [unowned self] rawURL, headers in
             let response = self.performLowLevelRequest(
                 rawURL: rawURL,
                 baseHeaders: self.dictionaryToStrings(headers),
@@ -2915,7 +2936,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.httpResponseObject(response, in: context)
         }
-        let nativeHTTPGetRedirecting: @convention(block) (String, JSValue?) -> JSValue? = { rawURL, headers in
+        let nativeHTTPGetRedirecting: @convention(block) (String, JSValue?) -> JSValue? = { [unowned self] rawURL, headers in
             let response = self.performNativeRequest(
                 rawURL: rawURL,
                 baseHeaders: self.dictionaryToStrings(headers),
@@ -2927,7 +2948,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.httpResponseObject(response, in: context)
         }
-        let nativeHTTPGetAll: @convention(block) (JSValue?, JSValue?) -> JSValue? = { urls, headers in
+        let nativeHTTPGetAll: @convention(block) (JSValue?, JSValue?) -> JSValue? = { [unowned self] urls, headers in
             guard let context = JSContext.current() else {
                 return nil
             }
@@ -2950,7 +2971,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 return output
             }
         }
-        let nativeAjaxTestAll: @convention(block) (JSValue?, JSValue?, JSValue?) -> JSValue? = { urls, timeout, skipRateLimit in
+        let nativeAjaxTestAll: @convention(block) (JSValue?, JSValue?, JSValue?) -> JSValue? = { [unowned self] urls, timeout, skipRateLimit in
             guard let context = JSContext.current() else {
                 return nil
             }
@@ -2974,7 +2995,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return output
         }
-        let nativeHTTPConnect: @convention(block) (String, JSValue?, JSValue?) -> JSValue? = { rawURL, headers, replaceSourceHeadersValue in
+        let nativeHTTPConnect: @convention(block) (String, JSValue?, JSValue?) -> JSValue? = { [unowned self] rawURL, headers, replaceSourceHeadersValue in
             let replaceSourceHeaders = replaceSourceHeadersValue?.toBool() ?? false
             var response = self.performNativeRequest(
                 rawURL: rawURL,
@@ -3001,7 +3022,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.httpResponseObject(response, in: context)
         }
-        let nativeHTTPPost: @convention(block) (String, JSValue?, JSValue?) -> JSValue? = { rawURL, body, headers in
+        let nativeHTTPPost: @convention(block) (String, JSValue?, JSValue?) -> JSValue? = { [unowned self] rawURL, body, headers in
             let response = self.performLowLevelRequest(
                 rawURL: rawURL,
                 baseHeaders: self.dictionaryToStrings(headers),
@@ -3013,7 +3034,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.httpResponseObject(response, in: context)
         }
-        let nativeHTTPHead: @convention(block) (String, JSValue?) -> JSValue? = { rawURL, headers in
+        let nativeHTTPHead: @convention(block) (String, JSValue?) -> JSValue? = { [unowned self] rawURL, headers in
             let response = self.performLowLevelRequest(
                 rawURL: rawURL,
                 baseHeaders: self.dictionaryToStrings(headers),
@@ -3024,7 +3045,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.httpResponseObject(response, in: context)
         }
-        let nativeRefreshTocURL: @convention(block) (String, String, JSValue?) -> String = { sourceKey, bookURL, bookValue in
+        let nativeRefreshTocURL: @convention(block) (String, String, JSValue?) -> String = { [unowned self] sourceKey, bookURL, bookValue in
             guard !Thread.isMainThread else {
                 self.emitLog("[refreshTocUrl] skipped on main thread")
                 return ""
@@ -3049,11 +3070,11 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         // state lives on the site's own domain). Reads are restricted to the
         // source's same-origin or hosts this source has written to (persisted
         // by CookieManager), preventing cookie theft across unrelated sites.
-        let nativeCookieGet: @convention(block) (String) -> String = { url in
+        let nativeCookieGet: @convention(block) (String) -> String = { [unowned self] url in
             guard self.currentSourceMayReadCookies(for: url) else { return "" }
             return self.currentSourceCookieJar().getCookie(for: url)
         }
-        let nativeCookieSet: @convention(block) (String, String) -> Bool = { url, cookie in
+        let nativeCookieSet: @convention(block) (String, String) -> Bool = { [unowned self] url, cookie in
             guard self.currentSourceMayWriteCookies(for: url) else { return false }
             let accepted = self.currentSourceCookieJar().setCookie(for: url, cookieString: cookie)
             if accepted {
@@ -3061,7 +3082,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return accepted
         }
-        let nativeCookieReplace: @convention(block) (String, String) -> Bool = { url, cookies in
+        let nativeCookieReplace: @convention(block) (String, String) -> Bool = { [unowned self] url, cookies in
             guard self.currentSourceMayWriteCookies(for: url) else { return false }
             let accepted = self.currentSourceCookieJar().replaceCookie(for: url, cookieString: cookies)
             if accepted {
@@ -3069,7 +3090,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return accepted
         }
-        let nativeCookieRemove: @convention(block) (String) -> Bool = { url in
+        let nativeCookieRemove: @convention(block) (String) -> Bool = { [unowned self] url in
             guard self.currentSourceMayWriteCookies(for: url) else { return false }
             let accepted = self.currentSourceCookieJar().removeCookie(for: url)
             if accepted {
@@ -3077,7 +3098,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return accepted
         }
-        let nativeCookieGetAll: @convention(block) (String) -> String = { url in
+        let nativeCookieGetAll: @convention(block) (String) -> String = { [unowned self] url in
             guard self.currentSourceMayReadCookies(for: url) else { return "[]" }
             let cookies = self.currentSourceCookieJar().getCookies(for: url)
             return JSONSafeValue.string(from: cookies) ?? "[]"
@@ -3154,23 +3175,23 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         }
 
         // Cache file management native bridges
-        let nativeCachePutFile: @convention(block) (String, String) -> Bool = { key, value in
+        let nativeCachePutFile: @convention(block) (String, String) -> Bool = { [unowned self] key, value in
             self.cacheFileManager.putFile(key, value: value)
         }
-        let nativeCacheGetFile: @convention(block) (String) -> String = { key in
+        let nativeCacheGetFile: @convention(block) (String) -> String = { [unowned self] key in
             self.cacheFileManager.getFile(key)
         }
-        let nativeCacheReadFile: @convention(block) (String) -> [NSNumber] = { path in
+        let nativeCacheReadFile: @convention(block) (String) -> [NSNumber] = { [unowned self] path in
             guard let data = self.cacheFileManager.readSourceFile(path) else { return [] }
             return data.map { NSNumber(value: Int($0)) }
         }
-        let nativeReadTxtFile: @convention(block) (String, String) -> String = { path, charsetName in
+        let nativeReadTxtFile: @convention(block) (String, String) -> String = { [unowned self] path, charsetName in
             self.cacheFileManager.readSourceTxtFile(path, charsetName: charsetName.isEmpty ? nil : charsetName)
         }
-        let nativeCacheDeleteFile: @convention(block) (String) -> Bool = { key in
+        let nativeCacheDeleteFile: @convention(block) (String) -> Bool = { [unowned self] key in
             self.cacheFileManager.deleteFile(key)
         }
-        let nativeCacheCacheFile: @convention(block) (String, Int) -> String = { url, saveTime in
+        let nativeCacheCacheFile: @convention(block) (String, Int) -> String = { [unowned self] url, saveTime in
             // Android parity (oracle/cachefile-content): java.cacheFile
             // returns the file CONTENT, fetched through the unified
             // transport (source headers/cookies/redirects), never a key.
@@ -3183,7 +3204,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 )
             }
         }
-        let nativeDownloadFile: @convention(block) (String, JSValue?) -> String = { url, headers in
+        let nativeDownloadFile: @convention(block) (String, JSValue?) -> String = { [unowned self] url, headers in
             guard let data = self.performNativeDataRequest(
                 rawURL: url,
                 baseHeaders: self.dictionaryToStrings(headers),
@@ -3194,29 +3215,29 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return self.cacheFileManager.storeDownloadedFile(data, sourceURL: url)
         }
-        let nativeCacheImportScript: @convention(block) (String) -> String = { urlOrKey in
+        let nativeCacheImportScript: @convention(block) (String) -> String = { [unowned self] urlOrKey in
             self.cacheFileManager.importScript(urlOrKey)
         }
-        let nativeCacheExists: @convention(block) (String) -> Bool = { key in
+        let nativeCacheExists: @convention(block) (String) -> Bool = { [unowned self] key in
             self.cacheFileManager.exists(key)
         }
-        let nativeCacheFileSize: @convention(block) (String) -> Int = { key in
+        let nativeCacheFileSize: @convention(block) (String) -> Int = { [unowned self] key in
             Int(self.cacheFileManager.fileSize(key))
         }
 
         // Symmetric/Asymmetric crypto native bridges
-        let nativeSymmetricEncrypt: @convention(block) (String, String, String, String) -> String = { data, algo, key, iv in
+        let nativeSymmetricEncrypt: @convention(block) (String, String, String, String) -> String = { [unowned self] data, algo, key, iv in
             let crypto = try? self.cryptoBridge.createSymmetricCrypto(trans: algo, key: key, iv: iv)
             return crypto?.encrypt(data) ?? ""
         }
-        let nativeSymmetricDecrypt: @convention(block) (String, String, String, String) -> String = { data, algo, key, iv in
+        let nativeSymmetricDecrypt: @convention(block) (String, String, String, String) -> String = { [unowned self] data, algo, key, iv in
             let crypto = try? self.cryptoBridge.createSymmetricCrypto(trans: algo, key: key, iv: iv)
             return crypto?.decrypt(data) ?? ""
         }
         // Byte-array-in / byte-array-out symmetric decrypt for java.util.Cipher bridge.
         // Accepts ciphertext as a JSValue array-of-numbers, key bytes array, iv bytes array.
         // Returns decrypted plaintext as a JSValue array-of-numbers.
-        let nativeSymmetricEncryptBytes: @convention(block) (JSValue, String, JSValue, JSValue) -> JSValue = { plainJSValue, algo, keyJSValue, ivJSValue in
+        let nativeSymmetricEncryptBytes: @convention(block) (JSValue, String, JSValue, JSValue) -> JSValue = { [unowned self] plainJSValue, algo, keyJSValue, ivJSValue in
             let context = JSContext.current()!
             guard let plainData = self.byteData(from: plainJSValue),
                   let keyData = self.byteData(from: keyJSValue) else {
@@ -3233,7 +3254,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             let result = encrypted.map { NSNumber(value: Int8(bitPattern: $0)) }
             return JSValue(object: result, in: context)
         }
-        let nativeSymmetricDecryptBytes: @convention(block) (JSValue, String, JSValue, JSValue) -> JSValue = { cipherJSValue, algo, keyJSValue, ivJSValue in
+        let nativeSymmetricDecryptBytes: @convention(block) (JSValue, String, JSValue, JSValue) -> JSValue = { [unowned self] cipherJSValue, algo, keyJSValue, ivJSValue in
             let context = JSContext.current()!
             guard let cipherData = self.byteData(from: cipherJSValue),
                   let keyData = self.byteData(from: keyJSValue) else {
@@ -3250,7 +3271,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             let result = decrypted.map { NSNumber(value: Int($0)) }
             return JSValue(object: result, in: context)
         }
-        let nativeAsymmetricEncrypt: @convention(block) (String, String, String, Bool) -> String = { data, trans, key, usePublicKey in
+        let nativeAsymmetricEncrypt: @convention(block) (String, String, String, Bool) -> String = { [unowned self] data, trans, key, usePublicKey in
             self.cryptoBridge.asymmetricEncrypt(
                 data,
                 algorithm: trans,
@@ -3258,7 +3279,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 usePublicKey: usePublicKey
             )
         }
-        let nativeAsymmetricEncryptHex: @convention(block) (String, String, String, Bool) -> String = { data, trans, key, usePublicKey in
+        let nativeAsymmetricEncryptHex: @convention(block) (String, String, String, Bool) -> String = { [unowned self] data, trans, key, usePublicKey in
             let base64 = self.cryptoBridge.asymmetricEncrypt(
                 data,
                 algorithm: trans,
@@ -3268,7 +3289,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             guard let encrypted = Data(base64Encoded: base64) else { return "" }
             return encrypted.map { String(format: "%02x", $0) }.joined()
         }
-        let nativeAsymmetricDecrypt: @convention(block) (String, String, String, Bool) -> String = { data, trans, key, usePublicKey in
+        let nativeAsymmetricDecrypt: @convention(block) (String, String, String, Bool) -> String = { [unowned self] data, trans, key, usePublicKey in
             self.cryptoBridge.asymmetricDecrypt(
                 data,
                 algorithm: trans,
@@ -3276,13 +3297,13 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 usePublicKey: usePublicKey
             )
         }
-        let nativeSign: @convention(block) (String, String, String) -> String = { data, algorithm, privateKey in
+        let nativeSign: @convention(block) (String, String, String) -> String = { [unowned self] data, algorithm, privateKey in
             self.cryptoBridge.sign(data, algorithm: algorithm, privateKey: privateKey)
         }
-        let nativeSignHex: @convention(block) (String, String, String) -> String = { data, algorithm, privateKey in
+        let nativeSignHex: @convention(block) (String, String, String) -> String = { [unowned self] data, algorithm, privateKey in
             self.cryptoBridge.signHex(data, algorithm: algorithm, privateKey: privateKey)
         }
-        let nativeVerify: @convention(block) (String, String, String, String) -> Bool = { data, signature, algorithm, publicKey in
+        let nativeVerify: @convention(block) (String, String, String, String) -> Bool = { [unowned self] data, signature, algorithm, publicKey in
             self.cryptoBridge.verify(
                 data,
                 signature: signature,
@@ -3292,27 +3313,27 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         }
 
         // Archive native bridges
-        let nativeUnzipFile: @convention(block) (String) -> String = { path in
+        let nativeUnzipFile: @convention(block) (String) -> String = { [unowned self] path in
             guard let safePath = self.sourceLocalFilePath(path) else { return "" }
             return self.registerSourceArchiveDirectory(self.archiveManager.unzipFile(path: safePath))
         }
-        let nativeUnrarFile: @convention(block) (String, String) -> String = { path, password in
+        let nativeUnrarFile: @convention(block) (String, String) -> String = { [unowned self] path, password in
             guard let safePath = self.sourceLocalFilePath(path) else { return "" }
             return self.registerSourceArchiveDirectory(
                 self.archiveManager.unrarFile(path: safePath, password: password.isEmpty ? nil : password)
             )
         }
-        let nativeUn7zFile: @convention(block) (String, String) -> String = { path, password in
+        let nativeUn7zFile: @convention(block) (String, String) -> String = { [unowned self] path, password in
             guard let safePath = self.sourceLocalFilePath(path) else { return "" }
             return self.registerSourceArchiveDirectory(
                 self.archiveManager.un7zFile(path: safePath, password: password.isEmpty ? nil : password)
             )
         }
-        let nativeUnArchiveFile: @convention(block) (String) -> String = { path in
+        let nativeUnArchiveFile: @convention(block) (String) -> String = { [unowned self] path in
             guard let safePath = self.sourceLocalFilePath(path) else { return "" }
             return self.registerSourceArchiveDirectory(self.archiveManager.unArchiveFile(path: safePath))
         }
-        let nativeGetZipStringContent: @convention(block) (String, String, String) -> String = { path, entryName, charsetName in
+        let nativeGetZipStringContent: @convention(block) (String, String, String) -> String = { [unowned self] path, entryName, charsetName in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return "" }
             return self.archiveManager.getZipStringContent(
                 path: safeInput,
@@ -3320,7 +3341,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 charsetName: charsetName.isEmpty ? nil : charsetName
             )
         }
-        let nativeGetZipByteArrayContent: @convention(block) (String, String) -> [NSNumber] = { path, entryName in
+        let nativeGetZipByteArrayContent: @convention(block) (String, String) -> [NSNumber] = { [unowned self] path, entryName in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return [] }
             guard let data = self.archiveManager.getZipByteArrayContent(
                 path: safeInput,
@@ -3330,7 +3351,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return data.map { NSNumber(value: Int($0)) }
         }
-        let nativeGetRarStringContent: @convention(block) (String, String, String, String) -> String = { path, entryName, charsetName, password in
+        let nativeGetRarStringContent: @convention(block) (String, String, String, String) -> String = { [unowned self] path, entryName, charsetName, password in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return "" }
             return self.archiveManager.getRarStringContent(
                 path: safeInput,
@@ -3339,7 +3360,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 password: password.isEmpty ? nil : password
             )
         }
-        let nativeGetRarByteArrayContent: @convention(block) (String, String, String) -> [NSNumber] = { path, entryName, password in
+        let nativeGetRarByteArrayContent: @convention(block) (String, String, String) -> [NSNumber] = { [unowned self] path, entryName, password in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return [] }
             guard let data = self.archiveManager.getRarByteArrayContent(
                 path: safeInput,
@@ -3350,7 +3371,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return data.map { NSNumber(value: Int($0)) }
         }
-        let nativeGet7zStringContent: @convention(block) (String, String, String, String) -> String = { path, entryName, charsetName, password in
+        let nativeGet7zStringContent: @convention(block) (String, String, String, String) -> String = { [unowned self] path, entryName, charsetName, password in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return "" }
             return self.archiveManager.get7zStringContent(
                 path: safeInput,
@@ -3359,7 +3380,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 password: password.isEmpty ? nil : password
             )
         }
-        let nativeGet7zByteArrayContent: @convention(block) (String, String, String) -> [NSNumber] = { path, entryName, password in
+        let nativeGet7zByteArrayContent: @convention(block) (String, String, String) -> [NSNumber] = { [unowned self] path, entryName, password in
             guard let safeInput = self.sourceArchiveContentInput(path) else { return [] }
             guard let data = self.archiveManager.get7zByteArrayContent(
                 path: safeInput,
@@ -3370,23 +3391,23 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return data.map { NSNumber(value: Int($0)) }
         }
-        let nativeGetTxtInFolder: @convention(block) (String) -> String = { path in
+        let nativeGetTxtInFolder: @convention(block) (String) -> String = { [unowned self] path in
             guard let safePath = self.registeredSourceArchiveDirectory(path) else { return "" }
             return self.archiveManager.getTxtInFolder(folderPath: safePath)
         }
-        let nativeURLEncoderEncode: @convention(block) (String, String) -> String = { value, charsetName in
+        let nativeURLEncoderEncode: @convention(block) (String, String) -> String = { [unowned self] value, charsetName in
             self.formURLEncodedString(value, charsetName: charsetName)
         }
-        let nativeToNumChapter: @convention(block) (String) -> String = { text in
+        let nativeToNumChapter: @convention(block) (String) -> String = { [unowned self] text in
             self.chapterTitleWithArabicNumerals(from: text)
         }
-        let nativeToURL: @convention(block) (String) -> [String: Any] = { raw in
+        let nativeToURL: @convention(block) (String) -> [String: Any] = { [unowned self] raw in
             self.toURLValue(from: raw)
         }
         let nativeRandomUUID: @convention(block) () -> String = {
             UUID().uuidString
         }
-        let nativeAndroidId: @convention(block) () -> String = {
+        let nativeAndroidId: @convention(block) () -> String = { [unowned self] in
             guard let owner = self.boundSourceKeyForCurrentContext(),
                   ShushanLoginProfile.matches(sourceKey: owner) else { return self.sourceSessionIdentifier }
             return (try? KeychainCredentialStore.shared.shushanDeviceIdentifier()) ?? ""
@@ -3397,14 +3418,14 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         let nativeLogType: @convention(block) (Any?) -> String = { value in
             Self.jsValueType(value)
         }
-        let nativeJavaGetFile: @convention(block) (String) -> String = { path in
+        let nativeJavaGetFile: @convention(block) (String) -> String = { [unowned self] path in
             self.cacheFileManager.getFile(path)
         }
-        let nativeJavaReadFile: @convention(block) (String) -> [NSNumber] = { path in
+        let nativeJavaReadFile: @convention(block) (String) -> [NSNumber] = { [unowned self] path in
             guard let data = self.cacheFileManager.readSourceFile(path) else { return [] }
             return data.map { NSNumber(value: Int($0)) }
         }
-        let nativeJSLibFile: @convention(block) (String) -> String = { urlOrKey in
+        let nativeJSLibFile: @convention(block) (String) -> String = { [unowned self] urlOrKey in
             // jsLib comes from third-party source JSON and this global is callable
             // by any source script, so file:// entries get the same cache-root
             // sandbox as nativeTool.readTxtFile. Android SharedJsScope loads only
@@ -3413,7 +3434,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         }
 
         // UI/Utility native bridges
-        let nativeToast: @convention(block) (String, Int) -> Void = { message, isLong in
+        let nativeToast: @convention(block) (String, Int) -> Void = { [unowned self] message, isLong in
             self.emitLog("[toast] \(isLong == 1 ? "long: " : "")\(message)")
             self.toastHandler?(ToastRequest(
                 message: message,
@@ -3421,19 +3442,19 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 sourceKey: self.boundSourceKeyForCurrentContext()
             ))
         }
-        let nativeHtmlFormat: @convention(block) (String) -> String = { html in
+        let nativeHtmlFormat: @convention(block) (String) -> String = { [unowned self] html in
             self.htmlFormatKeepImg(html)
         }
-        let nativeOpenUrl: @convention(block) (String, String) -> Void = { url, mimeType in
+        let nativeOpenUrl: @convention(block) (String, String) -> Void = { [unowned self] url, mimeType in
             self.openExternalURL(url, mimeType: mimeType)
         }
-        let nativeCopyText: @convention(block) (String) -> Void = { text in
+        let nativeCopyText: @convention(block) (String) -> Void = { [unowned self] text in
             self.emitLog("[copyText] \(self.truncated(text, limit: 160))")
             #if canImport(UIKit)
             UIPasteboard.general.string = text
             #endif
         }
-        let nativeStartBrowser: @convention(block) (String, String, String) -> Void = { url, title, userAgent in
+        let nativeStartBrowser: @convention(block) (String, String, String) -> Void = { [unowned self] url, title, userAgent in
             self.emitLog("[startBrowser] host=\(URL(string: url)?.host ?? "local")")
             // Legado 的 startBrowser 进入应用内 WebView，用户完成登录/验证后
             // 仍然要把当前页面的 Cookie 留在书源 CookieStore 中。跳 Safari
@@ -3446,7 +3467,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 browserOptions: userAgent.isEmpty ? "" : "{\"userAgent\":\(String(reflecting: userAgent))}"
             )
         }
-        let nativeShowBrowser: @convention(block) (String, String, String, String) -> Void = { url, html, javaScript, options in
+        let nativeShowBrowser: @convention(block) (String, String, String, String) -> Void = { [unowned self] url, html, javaScript, options in
             self.emitLog("[showBrowser] host=\(URL(string: url)?.host ?? "local"), html=\(html.isEmpty ? 0 : html.count), options=\(self.truncated(options, limit: 120))")
             self.presentSourceBrowser(
                 url: url,
@@ -3456,7 +3477,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 browserOptions: options
             )
         }
-        let nativeStartBrowserAwait: @convention(block) (String, String, Bool, String) -> JSValue? = { url, title, refetchAfterSuccess, userAgent in
+        let nativeStartBrowserAwait: @convention(block) (String, String, Bool, String) -> JSValue? = { [unowned self] url, title, refetchAfterSuccess, userAgent in
             self.emitLog("[startBrowserAwait] host=\(URL(string: url)?.host ?? "local"), refetch=\(refetchAfterSuccess)")
             // 对标 Android SourceVerificationHelp.getVerificationResult(useBrowser=true)
             return self.presentSourceBrowserAndWait(
@@ -3467,28 +3488,28 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 userAgent: userAgent.isEmpty ? nil : userAgent
             )
         }
-        let nativeGetVerificationCode: @convention(block) (String) -> String = { imageUrl in
+        let nativeGetVerificationCode: @convention(block) (String) -> String = { [unowned self] imageUrl in
             self.promptVerificationCodeWithImage(imageURL: imageUrl)
         }
-        let nativeQueryTTF: @convention(block) (JSValue?, Bool, JSValue?) -> String = { value, useCache, headers in
+        let nativeQueryTTF: @convention(block) (JSValue?, Bool, JSValue?) -> String = { [unowned self] value, useCache, headers in
             self.queryTTFID(value: value, useCache: useCache, headers: self.dictionaryToStrings(headers))
         }
-        let nativeTTFGetGlyfByUnicode: @convention(block) (String, Int) -> String = { id, code in
+        let nativeTTFGetGlyfByUnicode: @convention(block) (String, Int) -> String = { [unowned self] id, code in
             self.ttfRegistry.query(for: id)?.glyfByUnicode(code) ?? ""
         }
-        let nativeTTFGetGlyfIDByUnicode: @convention(block) (String, Int) -> Int = { id, code in
+        let nativeTTFGetGlyfIDByUnicode: @convention(block) (String, Int) -> Int = { [unowned self] id, code in
             self.ttfRegistry.query(for: id)?.glyfIDByUnicode(code) ?? 0
         }
-        let nativeTTFGetUnicodeByGlyf: @convention(block) (String, String) -> Int = { id, glyph in
+        let nativeTTFGetUnicodeByGlyf: @convention(block) (String, String) -> Int = { [unowned self] id, glyph in
             self.ttfRegistry.query(for: id)?.unicodeByGlyf(glyph) ?? 0
         }
         let nativeTTFIsBlankUnicode: @convention(block) (Int) -> Bool = { code in
             TTFQuery.isBlankUnicode(code)
         }
-        let nativeReplaceFont: @convention(block) (String, String, String, Bool) -> String = { text, errorID, correctID, filter in
+        let nativeReplaceFont: @convention(block) (String, String, String, Bool) -> String = { [unowned self] text, errorID, correctID, filter in
             self.ttfRegistry.replaceFont(text: text, errorID: errorID, correctID: correctID, filter: filter)
         }
-        let nativeSingleFlight: @convention(block) (String, JSValue?, Double) -> Void = { name, action, timeoutMs in
+        let nativeSingleFlight: @convention(block) (String, JSValue?, Double) -> Void = { [unowned self] name, action, timeoutMs in
             let currentCtx = JSContext.current()
             do {
                 let concurrencyKey = try self.resolveSourceConcurrencyKey(name, context: currentCtx)
@@ -3510,7 +3531,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 }
             }
         }
-        let nativeLock: @convention(block) (String, JSValue?, Double) -> Void = { name, action, timeoutMs in
+        let nativeLock: @convention(block) (String, JSValue?, Double) -> Void = { [unowned self] name, action, timeoutMs in
             let currentCtx = JSContext.current()
             do {
                 let concurrencyKey = try self.resolveSourceConcurrencyKey(name, context: currentCtx)
@@ -3524,7 +3545,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 }
             }
         }
-        let nativeTick: @convention(block) (String) -> Int32 = { name in
+        let nativeTick: @convention(block) (String) -> Int32 = { [unowned self] name in
             let currentCtx = JSContext.current()
             do {
                 let concurrencyKey = try self.resolveSourceConcurrencyKey(name, context: currentCtx)
@@ -3726,7 +3747,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         let nativeSystemNanoTime: @convention(block) () -> NSNumber = {
             NSNumber(value: Int64(DispatchTime.now().uptimeNanoseconds % 9_000_000_000_000_000))
         }
-        let nativeGzip: @convention(block) (JSValue?, String) -> [NSNumber] = { input, charset in
+        let nativeGzip: @convention(block) (JSValue?, String) -> [NSNumber] = { [unowned self] input, charset in
             let data: Data
             if let input, let bytes = self.indexedByteArray(from: input) {
                 data = Data(bytes.map { UInt8(truncatingIfNeeded: $0.intValue) })
@@ -3738,7 +3759,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             guard let compressed = self.gzipCompressData(data) else { return [] }
             return compressed.map { NSNumber(value: Int8(bitPattern: $0)) }
         }
-        let nativeUnGzip: @convention(block) (JSValue?, String) -> Any? = { [weak context] input, charset in
+        let nativeUnGzip: @convention(block) (JSValue?, String) -> Any? = { [unowned self, weak context] input, charset in
             let deadline = context.flatMap { self.currentDeadline(for: $0) }
             guard let input, let bytes = self.indexedByteArray(from: input, shouldContinue: {
                 !Task.isCancelled && deadline?.isExpired != true && deadline?.cancellation?.isCancelled != true
@@ -3758,11 +3779,10 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             let encoding = self.stringEncoding(for: charset) ?? .utf8
             return String(data: decompressed, encoding: encoding) ?? String(decoding: decompressed, as: UTF8.self)
         }
-        let nativeOkHttpExecute: @convention(block) (String, String, JSValue?, JSValue?) -> [String: Any] = { url, method, body, headers in
+        let nativeOkHttpExecute: @convention(block) (String, String, JSValue?, JSValue?) -> [String: Any] = { [unowned self] url, method, body, headers in
             self.performOkHttpNativeRequest(rawURL: url, method: method, bodyValue: body, headersValue: headers)
         }
-        let nativeJavaHTTPExecute: @convention(block) (String, String, JSValue?, JSValue?, JSValue?) -> [String: Any] = {
-            url, method, body, headers, options in
+        let nativeJavaHTTPExecute: @convention(block) (String, String, JSValue?, JSValue?, JSValue?) -> [String: Any] = { [unowned self] url, method, body, headers, options in
             self.performOkHttpNativeRequest(
                 rawURL: url, method: method, bodyValue: body, headersValue: headers,
                 javaOptions: JavaHTTPOptions(options)
@@ -3793,7 +3813,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 Thread.sleep(forTimeInterval: min(remainingSeconds, 0.025))
             }
         }
-        let nativeHmacBytes: @convention(block) (JSValue?, JSValue?, String) -> [NSNumber] = { inputVal, keyVal, algorithm in
+        let nativeHmacBytes: @convention(block) (JSValue?, JSValue?, String) -> [NSNumber] = { [unowned self] inputVal, keyVal, algorithm in
             let inputData: Data
             if let inputVal, let bytes = self.indexedByteArray(from: inputVal) {
                 inputData = Data(bytes.map { UInt8(truncatingIfNeeded: $0.intValue) })
@@ -3824,7 +3844,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return buffer.map { NSNumber(value: Int8(bitPattern: $0)) }
         }
-        let nativeRsaSignBytes: @convention(block) (JSValue?, JSValue?, String) -> [NSNumber] = { dataVal, keyVal, algorithm in
+        let nativeRsaSignBytes: @convention(block) (JSValue?, JSValue?, String) -> [NSNumber] = { [unowned self] dataVal, keyVal, algorithm in
             guard let dataVal, let dataBytes = self.indexedByteArray(from: dataVal),
                   let keyVal, let keyBytes = self.indexedByteArray(from: keyVal) else {
                 return []
@@ -3836,7 +3856,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
             return signed.map { NSNumber(value: Int8(bitPattern: $0)) }
         }
-        let nativeRsaVerifyBytes: @convention(block) (JSValue?, JSValue?, JSValue?, String) -> Bool = { dataVal, sigVal, keyVal, algorithm in
+        let nativeRsaVerifyBytes: @convention(block) (JSValue?, JSValue?, JSValue?, String) -> Bool = { [unowned self] dataVal, sigVal, keyVal, algorithm in
             guard let dataVal, let dataBytes = self.indexedByteArray(from: dataVal),
                   let sigVal, let sigBytes = self.indexedByteArray(from: sigVal),
                   let keyVal, let keyBytes = self.indexedByteArray(from: keyVal) else {
@@ -3847,7 +3867,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             let der = Data(keyBytes.map { UInt8(truncatingIfNeeded: $0.intValue) })
             return self.cryptoBridge.verifyData(payload, signature: signature, algorithm: algorithm, publicKeyDER: der)
         }
-        let nativeURLDecode: @convention(block) (String, String) -> String = { raw, charset in
+        let nativeURLDecode: @convention(block) (String, String) -> String = { [unowned self] raw, charset in
             let plusNormalized = raw.replacingOccurrences(of: "+", with: " ")
             let bytes = Array(plusNormalized.utf8)
             var decoded = Data()
@@ -3880,7 +3900,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             )
             return ["status": result.status.rawValue, "previous": result.previous as Any? ?? NSNull()]
         }
-        let nativeInflate: @convention(block) (JSValue?, Bool, Bool) -> [NSNumber] = { [weak context] input, nowrap, gzip in
+        let nativeInflate: @convention(block) (JSValue?, Bool, Bool) -> [NSNumber] = { [unowned self, weak context] input, nowrap, gzip in
             guard let context else { return [] }
             let deadline = self.currentDeadline(for: context)
             func check() throws {
@@ -3906,7 +3926,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
                 return []
             }
         }
-        let nativeDeflate: @convention(block) (JSValue?, Bool) -> [NSNumber] = { [weak context] input, nowrap in
+        let nativeDeflate: @convention(block) (JSValue?, Bool) -> [NSNumber] = { [unowned self, weak context] input, nowrap in
             let deadline = context.flatMap { self.currentDeadline(for: $0) }
             let shouldContinue = {
                 !Task.isCancelled && deadline?.isExpired != true && deadline?.cancellation?.isCancelled != true
@@ -3932,7 +3952,7 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         context.setObject(nativeHmacBytes, forKeyedSubscript: "_nativeHmacBytes" as NSString)
         context.setObject(nativeSupportsHmac, forKeyedSubscript: "_nativeSupportsHmac" as NSString)
         context.setObject(nativeSecureRandomBytes, forKeyedSubscript: "_nativeSecureRandomBytes" as NSString)
-        let nativeRsaCryptBytes: @convention(block) (JSValue?, JSValue?, String, Bool, Bool) -> JSValue = { dataVal, keyVal, algo, encrypt, usePublicKey in
+        let nativeRsaCryptBytes: @convention(block) (JSValue?, JSValue?, String, Bool, Bool) -> JSValue = { [unowned self] dataVal, keyVal, algo, encrypt, usePublicKey in
             let context = JSContext.current()!
             guard let dataVal, let dataBytes = self.indexedByteArray(from: dataVal),
                   let keyVal, let keyBytes = self.indexedByteArray(from: keyVal) else {
@@ -6059,20 +6079,36 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
         }
         let bodyText = response.body
         let urlText = response.finalURL ?? ""
-        let requestObject = JSValue(newObjectIn: context)
-        let rawObject = JSValue(newObjectIn: context)
         let bodyBlock: @convention(block) () -> String = { bodyText }
         let stringBlock: @convention(block) () -> String = { bodyText }
-        let urlBlock: @convention(block) () -> String = { urlText }
-        let requestBlock: @convention(block) () -> JSValue? = { requestObject }
-        let rawBlock: @convention(block) () -> JSValue? = { rawObject }
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "url" as NSString)
-        requestObject?.setObject(urlText, forKeyedSubscript: "urlText" as NSString)
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "toString" as NSString)
-        requestObject?.setObject(urlBlock, forKeyedSubscript: "valueOf" as NSString)
-        rawObject?.setObject(requestBlock, forKeyedSubscript: "request" as NSString)
-        rawObject?.setObject(stringBlock, forKeyedSubscript: "toString" as NSString)
-        rawObject?.setObject(stringBlock, forKeyedSubscript: "valueOf" as NSString)
+        // 这些 block 会挂在同一 JSContext 的 JS 对象上：绝不能捕获 JSValue（JSValue 强持有
+        // JSContext），否则形成 JSContext → JS 函数对象 → block → JSValue → JSContext 的
+        // ObjC/JSC 级保留环，JSRuntime 释放后 JSC 堆仍无法回收。改为在调用时从
+        // JSContext.current() 现场构造嵌套对象，block 只捕获纯 Swift 值。
+        let makeRequestObject: (JSContext) -> JSValue? = { currentContext in
+            let requestObject = JSValue(newObjectIn: currentContext)
+            let currentURLBlock: @convention(block) () -> String = { urlText }
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "url" as NSString)
+            requestObject?.setObject(urlText, forKeyedSubscript: "urlText" as NSString)
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "toString" as NSString)
+            requestObject?.setObject(currentURLBlock, forKeyedSubscript: "valueOf" as NSString)
+            return requestObject
+        }
+        let makeRawObject: (JSContext) -> JSValue? = { currentContext in
+            let rawObject = JSValue(newObjectIn: currentContext)
+            let requestBlock: @convention(block) () -> JSValue? = {
+                guard let currentContext = JSContext.current() else { return nil }
+                return makeRequestObject(currentContext)
+            }
+            rawObject?.setObject(requestBlock, forKeyedSubscript: "request" as NSString)
+            rawObject?.setObject(stringBlock, forKeyedSubscript: "toString" as NSString)
+            rawObject?.setObject(stringBlock, forKeyedSubscript: "valueOf" as NSString)
+            return rawObject
+        }
+        let rawBlock: @convention(block) () -> JSValue? = {
+            guard let currentContext = JSContext.current() else { return nil }
+            return makeRawObject(currentContext)
+        }
         object.setObject(bodyBlock, forKeyedSubscript: "body" as NSString)
         object.setObject(rawBlock, forKeyedSubscript: "raw" as NSString)
         object.setObject(stringBlock, forKeyedSubscript: "rawText" as NSString)

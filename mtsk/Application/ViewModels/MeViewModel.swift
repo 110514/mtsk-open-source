@@ -1041,6 +1041,7 @@ final class MeViewModel: ObservableObject {
     private let premiumGate: PremiumGate?
     private let appearanceLibrary: ReaderAppearanceLibrary?
     private let webDAVOperations: WebDAVOperations
+    private let onClearXBSResponseCache: (() -> Void)?
     private let now: () -> Date
     private var shouldCancelBookshelfBatchExport = false
     private var bookshelfExportBookTask: Task<ReaderExportDocument, Error>?
@@ -1068,7 +1069,8 @@ final class MeViewModel: ObservableObject {
         speechCache: TTSAudioCache = .shared,
         appearanceLibrary: ReaderAppearanceLibrary? = nil,
         webDAVOperations: WebDAVOperations = .live,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        onClearXBSResponseCache: (() -> Void)? = nil
     ) {
         self.sourceRepository = sourceRepository
         self.cacheRepository = cacheRepository
@@ -1088,6 +1090,7 @@ final class MeViewModel: ObservableObject {
         self.appearanceLibrary = appearanceLibrary
         self.webDAVOperations = webDAVOperations
         self.now = now
+        self.onClearXBSResponseCache = onClearXBSResponseCache
         let targetObserver = NotificationCenter.default.addObserver(
             forName: .webDAVConnectionTargetDidChange,
             object: nil,
@@ -1186,8 +1189,9 @@ final class MeViewModel: ObservableObject {
     func clearChapterCache() async {
         await runClearingTask(successMessage: String(localized: "已清理正文缓存")) { [self] in
             try await self.cacheRepository.clear()
-            // 缓存正文引用这些解码图片，随正文一起清。
+            // 缓存正文引用这些解码图片，随正文一起清；同时清掉 XBS 磁盘响应缓存。
             await self.imageCaches?.clearContentImages()
+            self.onClearXBSResponseCache?()
         }
     }
 
@@ -1232,6 +1236,7 @@ final class MeViewModel: ObservableObject {
             try await self.coverStore.clearCache()
             await self.imageCaches?.clearContentImages()
             await self.imageCaches?.clearComicImages()
+            self.onClearXBSResponseCache?()
             self.speechCache.clearAll(preservingPlayback: true)
             self.saveSearchHistoryUseCase.clear()
         }

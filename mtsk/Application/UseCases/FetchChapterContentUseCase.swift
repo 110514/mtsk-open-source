@@ -279,7 +279,9 @@ struct FetchChapterContentUseCase {
                 sourceID: sourceID,
                 url: requestChapterURL
             ) {
-                try await operation()
+                try await XBSRequestCacheContext.withBypassRead {
+                    try await operation()
+                }
             }
         } else {
             // The shared task persists once for all of its subscribers. Same key means

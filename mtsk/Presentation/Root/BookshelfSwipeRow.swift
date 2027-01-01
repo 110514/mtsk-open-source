@@ -300,8 +300,12 @@ struct NativeShelfRow: UIViewControllerRepresentable {
                        trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
             guard !BookshelfSwipeGate.isDrawerDragging else { return nil }
             return AppRowSwipeActions.configuration(
-                isPinned: parentRow.isPinned, middleTitle: String(localized: "详情"),
-                onDelete: parentRow.onDelete, onMiddle: parentRow.onDetail, onPin: parentRow.onPin
+                isPinned: parentRow.isPinned,
+                middleTitle: String(localized: "详情"),
+                middleSystemImage: "info.circle",
+                onDelete: parentRow.onDelete,
+                onMiddle: parentRow.onDetail,
+                onPin: parentRow.onPin
             )
         }
     }

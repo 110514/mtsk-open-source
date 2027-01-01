@@ -115,6 +115,26 @@ struct XBSActionPipeline {
         pageLimit: Int? = nil,
         usesKeywordPrefilter: Bool = true
     ) async throws -> XBSActionOutcome {
+        try await runOutcome(
+            config: config,
+            source: source,
+            params: params,
+            js: js,
+            pageLimit: pageLimit,
+            usesKeywordPrefilter: usesKeywordPrefilter,
+            allowsStaleCacheRecovery: true
+        )
+    }
+
+    private func runOutcome(
+        config: XBSActionConfig,
+        source: XBSSource,
+        params: XBSParserParams,
+        js: XBSJSRunning,
+        pageLimit: Int? = nil,
+        usesKeywordPrefilter: Bool = true,
+        allowsStaleCacheRecovery: Bool
+    ) async throws -> XBSActionOutcome {
         let outcome = try await fetchPagesWithAttempt(config: config, source: source, params: params, js: js, pageLimit: pageLimit)
         let snapshot = XBSActionDiagnosticSnapshot(
             finalURL: outcome.finalURL,
@@ -138,10 +158,28 @@ struct XBSActionPipeline {
             )
             return XBSActionOutcome(output: output, diagnostics: snapshot, invalidResponseReason: nil)
         } catch let error as XBSActionError {
-            if let attempt = outcome.lastAttempt,
-               let failure = Self.detectAccessFailure(attempt: attempt, source: source) {
+            if let attempt = outcome.lastAttempt {
+                // 解析结果不符合要求（如正文为空、列表为空）时立即淘汰磁盘缓存，避免异常页或空壳长期毒化缓存。
                 transport.invalidateCache(for: attempt.request, cookieOwnerKey: cookieOwnerKey)
-                throw ReaderError.sourceAccessDenied(failure)
+                if let failure = Self.detectAccessFailure(attempt: attempt, source: source) {
+                    throw ReaderError.sourceAccessDenied(failure)
+                }
+                // 命中历史脏缓存导致校验失败且允许联网时，清缓存后自动绕过读取重拉一次完成自愈。
+                if allowsStaleCacheRecovery,
+                   attempt.fetched.isFromCache,
+                   attempt.request.cachePolicy != .cacheOnly {
+                    return try await XBSRequestCacheContext.withBypassRead {
+                        try await self.runOutcome(
+                            config: config,
+                            source: source,
+                            params: params,
+                            js: js,
+                            pageLimit: pageLimit,
+                            usesKeywordPrefilter: usesKeywordPrefilter,
+                            allowsStaleCacheRecovery: false
+                        )
+                    }
+                }
             }
             if case .invalidResponse(let reason) = error {
                 return XBSActionOutcome(output: nil, diagnostics: snapshot, invalidResponseReason: reason)
@@ -236,8 +274,11 @@ struct XBSActionPipeline {
                     response = try XBSResponseProcessor.process(fetched.data, request: decoding, fileRoot: fileRoot)
                     anonymousSession?.received(fetched, request: request, output: response)
                 } catch {
-                    if let failure = Self.detectAccessFailure(attempt: attempt, source: source) {
+                    let failure = Self.detectAccessFailure(attempt: attempt, source: source)
+                    if fetched.isFromCache || failure != nil {
                         transport.invalidateCache(for: attempt.request, cookieOwnerKey: cookieOwnerKey)
+                    }
+                    if let failure {
                         throw ReaderError.sourceAccessDenied(failure)
                     }
                     throw error
@@ -265,10 +306,14 @@ struct XBSActionPipeline {
             do {
                 parsed = try XBSResponseParser.parse(response, config: config, context: context)
             } catch {
-                if let attempt = lastAttempt,
-                   let failure = Self.detectAccessFailure(attempt: attempt, source: source) {
-                    transport.invalidateCache(for: attempt.request, cookieOwnerKey: cookieOwnerKey)
-                    throw ReaderError.sourceAccessDenied(failure)
+                if let attempt = lastAttempt {
+                    let failure = Self.detectAccessFailure(attempt: attempt, source: source)
+                    if attempt.fetched.isFromCache || error is XBSActionError || failure != nil {
+                        transport.invalidateCache(for: attempt.request, cookieOwnerKey: cookieOwnerKey)
+                    }
+                    if let failure {
+                        throw ReaderError.sourceAccessDenied(failure)
+                    }
                 }
                 throw error
             }

@@ -815,6 +815,457 @@ final class SourceReadingWorkflowTests: XCTestCase {
         }
     }
 
+    private func makeXBSCacheFixture(
+        name: String = "缓存测试源",
+        host: String = "https://stale-cache.example",
+        sourceType: String = "text",
+        chapterContentExtra: [String: Any] = [:]
+    ) throws -> (source: XBSSource, config: XBSActionConfig, normalized: NormalizedBookSource, owner: String, payload: String) {
+        var chapterContent: [String: Any] = [
+            "actionID": "chapterContent", "parserID": "DOM", "responseFormatType": "html",
+            "requestInfo": "%@result", "content": "//div[@class='body']", "validConfig": ""
+        ]
+        for (k, v) in chapterContentExtra { chapterContent[k] = v }
+        let object: [String: Any] = [
+            "sourceName": name, "sourceUrl": host, "sourceType": sourceType, "enable": 1,
+            "searchBook": ["actionID": "searchBook", "parserID": "DOM"],
+            "bookDetail": ["actionID": "bookDetail", "parserID": "DOM"],
+            "chapterList": ["actionID": "chapterList", "parserID": "DOM"],
+            "chapterContent": chapterContent
+        ]
+        let rawJSON = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        let payload = String(decoding: try JSONSerialization.data(withJSONObject: [name: object]), as: UTF8.self)
+        let source = try XCTUnwrap(XBSSource(rawJSON: rawJSON))
+        let config = try XCTUnwrap(source.action(.chapterContent))
+        let book = try LegadoSourceAdapter.decodeBookSource(from: XBSImportCompatibility.decodableCopy(of: object))
+        let normalized = SourceNormalizer().normalize(alias: name, source: book)
+        let owner = XBSSourcePartition.cookieKey(sourceUrl: normalized.sourceUrl, alias: normalized.alias)
+        return (source, config, normalized, owner, payload)
+    }
+
+    func testXBSRequestDefaultCacheTimeDisablesLongCacheForAudioAndVideoChapterContent() throws {
+        XCTAssertEqual(XBSRequest.defaultCacheTime(for: .chapterContent, sourceType: "audio"), 0)
+        XCTAssertEqual(XBSRequest.defaultCacheTime(for: .chapterContent, sourceType: "video"), 0)
+        XCTAssertEqual(XBSRequest.defaultCacheTime(for: .chapterContent, sourceType: "text"), 86_400_000)
+        XCTAssertEqual(XBSRequest.defaultCacheTime(for: .chapterContent, sourceType: "comic"), 86_400_000)
+        XCTAssertEqual(XBSRequest.defaultCacheTime(for: .chapterContent), 86_400_000)
+
+        let audio = try makeXBSCacheFixture(name: "音频缓存源", host: "https://audio-cache.example", sourceType: "audio")
+        guard case .fetch(let defaultRequest) = try XBSRequest.prepare(.url("/ep/1.html"), config: audio.config, source: audio.source),
+              case .fetch(let explicitRequest) = try XBSRequest.prepare(.dictionary(["url": "/ep/1.html", "cacheTime": 120]), config: audio.config, source: audio.source) else {
+            return XCTFail("expected fetch requests")
+        }
+        XCTAssertEqual(defaultRequest.cacheTime, 0)
+        XCTAssertEqual(explicitRequest.cacheTime, 120)
+    }
+
+    func testXBSActionPipelineInvalidatesAndRecoversStalePoisonedChapterCache() async throws {
+        let fixture = try makeXBSCacheFixture()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let loader = ScriptedXBSHTTP(bodies: [
+            "<html><body></body></html>",
+            "<html><body><div class='body'>恢复后的有效正文</div></body></html>",
+            "<html><body></body></html>",
+            "<html><body><div class='body'>二次网络正文</div></body></html>"
+        ])
+        let transport = XBSTransport(loader: loader, cache: XBSResponseCache(directory: root))
+        let kernel = XBSKernelService(transport: transport, fileRoot: root)
+
+        // 1. 预埋一条空壳 HTML 到磁盘缓存，命中后应自动清缓存并重拉一次网络自愈，再读命中新缓存。
+        let chapter1 = "https://stale-cache.example/c/1.html"
+        guard case .fetch(let seedReq) = try XBSRequest.prepare(.url(chapter1), config: fixture.config, source: fixture.source) else {
+            return XCTFail("expected fetch request")
+        }
+        let seeded = try await transport.fetch(seedReq, cookieOwnerKey: fixture.owner)
+        XCTAssertFalse(seeded.isFromCache)
+
+        let recovered = try await kernel.chapterContent(
+            source: fixture.source, normalized: fixture.normalized, inputURL: chapter1,
+            chapterTitle: "第一章", maxPageCount: 1, book: [:], chapterVariables: [:]
+        ).0
+        XCTAssertEqual(recovered.rawContent, "恢复后的有效正文")
+        var calls = await loader.callCount
+        XCTAssertEqual(calls, 2)
+
+        let cachedGood = try await kernel.chapterContent(
+            source: fixture.source, normalized: fixture.normalized, inputURL: chapter1,
+            chapterTitle: "第一章", maxPageCount: 1, book: [:], chapterVariables: [:]
+        ).0
+        XCTAssertEqual(cachedGood.rawContent, "恢复后的有效正文")
+        calls = await loader.callCount
+        XCTAssertEqual(calls, 2)
+
+        // 2. 新章首次拉网为空时报错且不留脏缓存，下次打开继续拉网并成功。
+        let chapter2 = "https://stale-cache.example/c/2.html"
+        do {
+            _ = try await kernel.chapterContent(
+                source: fixture.source, normalized: fixture.normalized, inputURL: chapter2,
+                chapterTitle: "第二章", maxPageCount: 1, book: [:], chapterVariables: [:]
+            )
+            XCTFail("expected invalidResponse")
+        } catch let error as XBSActionError {
+            XCTAssertEqual(error, .invalidResponse("正文为空"))
+        }
+        let chapter2Recovered = try await kernel.chapterContent(
+            source: fixture.source, normalized: fixture.normalized, inputURL: chapter2,
+            chapterTitle: "第二章", maxPageCount: 1, book: [:], chapterVariables: [:]
+        ).0
+        XCTAssertEqual(chapter2Recovered.rawContent, "二次网络正文")
+        calls = await loader.callCount
+        XCTAssertEqual(calls, 4)
+
+        // 3. cachePolicy == .cacheOnly 命中脏缓存：只清缓存并报错，绝不越权发网。
+        let cacheOnly = try makeXBSCacheFixture(chapterContentExtra: ["cachePolicy": 3])
+        let chapter3 = "https://stale-cache.example/c/3.html"
+        await loader.enqueue("<html><body></body></html>")
+        guard case .fetch(let seedCacheOnly) = try XBSRequest.prepare(.url(chapter3), config: fixture.config, source: fixture.source) else {
+            return XCTFail("expected fetch request")
+        }
+        _ = try await transport.fetch(seedCacheOnly, cookieOwnerKey: fixture.owner)
+        let beforeCacheOnly = await loader.callCount
+        do {
+            _ = try await kernel.chapterContent(
+                source: cacheOnly.source, normalized: fixture.normalized, inputURL: chapter3,
+                chapterTitle: "第三章", maxPageCount: 1, book: [:], chapterVariables: [:]
+            )
+            XCTFail("expected invalidResponse for cacheOnly")
+        } catch let error as XBSActionError {
+            XCTAssertEqual(error, .invalidResponse("正文为空"))
+        }
+        calls = await loader.callCount
+        XCTAssertEqual(calls, beforeCacheOnly)
+    }
+
+    @MainActor
+    func testXBSTransportSkipsCachingProvisionalFailureWebViewFallback() async throws {
+        let fixture = try makeXBSCacheFixture(name: "WebView兜底源", host: "https://wv-fallback.example")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let url = "https://wv-fallback.example/c/1.html"
+        let webView = ScriptedXBSWebView(responses: [
+            XBSWebViewResponse(data: Data("<html><body></body></html>".utf8), finalURL: url, isProvisionalFailureFallback: true),
+            XBSWebViewResponse(data: Data("<html><body><div class='body'>正常页</div></body></html>".utf8), finalURL: url)
+        ])
+        let transport = XBSTransport(loader: ScriptedXBSHTTP(bodies: []), cache: XBSResponseCache(directory: root), webView: webView)
+        guard case .fetch(let request) = try XBSRequest.prepare(.dictionary(["url": url, "webView": ""]), config: fixture.config, source: fixture.source) else {
+            return XCTFail("expected webView request")
+        }
+
+        let first = try await transport.fetch(request, cookieOwnerKey: "wv-owner")
+        XCTAssertFalse(first.isFromCache)
+        XCTAssertEqual(webView.callCount, 1)
+        let second = try await transport.fetch(request, cookieOwnerKey: "wv-owner")
+        XCTAssertFalse(second.isFromCache)
+        XCTAssertEqual(webView.callCount, 2)
+        let third = try await transport.fetch(request, cookieOwnerKey: "wv-owner")
+        XCTAssertTrue(third.isFromCache)
+        XCTAssertEqual(webView.callCount, 2)
+    }
+
+    func testXBSWebViewContentRulesAndDOMReadyTimingPolicies() {
+        // 普通页（sniff=false）启用黑名单 skipURLs 子资源拦截，忽略白名单 skipURLsUnless 以免误拦页面自身脚本。
+        let pageBlacklist = XBSWebViewOptions(
+            script: nil, scriptDelay: 2, sourceRegex: nil, sniff: false,
+            skipURLs: ["sdk.51.la", "hm.baidu.com"], skipURLsUnless: [], contentRules: XBSWebViewOptions.defaultContentRules
+        )
+        let pageBlacklistRules = XBSWebViewContentRules.compiledRules(for: pageBlacklist)
+        XCTAssertEqual(pageBlacklistRules.count, 2)
+        XCTAssertTrue(pageBlacklistRules[1].contains(#"sdk\\.51\\.la"#))
+
+        let pageWhitelist = XBSWebViewOptions(
+            script: nil, scriptDelay: 2, sourceRegex: nil, sniff: false,
+            skipURLs: [], skipURLsUnless: ["cdn.example"], contentRules: XBSWebViewOptions.defaultContentRules
+        )
+        XCTAssertEqual(XBSWebViewContentRules.compiledRules(for: pageWhitelist).count, 1)
+
+        let sniffWhitelist = XBSWebViewOptions(
+            script: nil, scriptDelay: 2, sourceRegex: "\\.m3u8", sniff: true,
+            skipURLs: [], skipURLsUnless: ["cdn.example"], contentRules: nil
+        )
+        let sniffRules = XBSWebViewContentRules.compiledRules(for: sniffWhitelist)
+        XCTAssertEqual(sniffRules.count, 1)
+        XCTAssertTrue(sniffRules[0].contains("ignore-previous-rules"))
+
+        XCTAssertEqual(XBSWebViewTiming.domReadyFallbackDelay(scriptDelay: 2), XBSWebViewTiming.afterDOMContentLoaded + 2)
+        XCTAssertEqual(XBSWebViewTiming.domReadyFallbackDelay(scriptDelay: -1), XBSWebViewTiming.afterDOMContentLoaded)
+        XCTAssertEqual(XBSWebViewTiming.domReadyFallbackDelay(scriptDelay: .nan), XBSWebViewTiming.afterDOMContentLoaded)
+        XCTAssertTrue(XBSWebViewScripts.domReadyReporter(handler: "xbsMsg1").contains(#"messageHandlers["xbsMsg1"].postMessage(1)"#))
+    }
+
+    func testXBSRuleEvaluatorPreservesExplicitScriptCDATAButStripsInlineAdScriptInChapterContent() throws {
+        let html = """
+        <html><body>
+          <div id="content"><p>第一段</p><script>ad();</script><p>第二段</p></div>
+          <script>self.__next_f.push([1,"{\\"audioUrl\\":\\"https://api.example/audio?kw=1\\u0026t=2\\"}"])</script>
+        </body></html>
+        """
+        guard let document = XBSHTMLDocument(html: html) else {
+            return XCTFail("expected XBSHTMLDocument")
+        }
+        let context = XBSRuleContext(
+            actionID: XBSActionID.chapterContent.rawValue,
+            config: [:],
+            params: [:],
+            removeHtmlRegex: nil,
+            js: XBSJavaScriptCoreRunner()
+        )
+
+        // 1. 显式选中 <script> 或 <script>/text() 不被 libxml2 CDATA + <[^>]*> 清空。
+        let scriptText = try XBSRuleEvaluator.value(
+            of: "//script[contains(.,'audioUrl')]",
+            in: document,
+            ruleKey: "content",
+            removeHtml: true,
+            context: context
+        ) as? String
+        XCTAssertTrue(scriptText?.contains("https://api.example/audio?kw=1") == true)
+
+        let scriptChildText = try XBSRuleEvaluator.value(
+            of: "//script[contains(text(),'audioUrl')]/text()",
+            in: document,
+            ruleKey: "content",
+            removeHtml: true,
+            context: context
+        ) as? String
+        XCTAssertTrue(scriptChildText?.contains("https://api.example/audio?kw=1") == true)
+
+        let extractedURL = try XBSRuleEvaluator.value(
+            of: #"//audio/@src || //script[contains(.,'audioUrl')] ||@js:var m = String(result||'').match(/https?:\/\/[^"\s<>]+/); return m ? m[0].replace(/\\u0026/g, '&').replace(/\\+$/, '') : '';"#,
+            in: document,
+            ruleKey: "content",
+            removeHtml: true,
+            context: context
+        ) as? String
+        XCTAssertEqual(extractedURL, "https://api.example/audio?kw=1&t=2")
+
+        // 2. 普通小说容器规则（div、div//text()、div/*）继续屏蔽内嵌 <script> 广告，保留段落换行。
+        for novelRule in ["//div[@id='content']", "//div[@id='content']//text()", "//div[@id='content']/*"] {
+            let novelText = try XBSRuleEvaluator.value(
+                of: novelRule,
+                in: document,
+                ruleKey: "content",
+                removeHtml: true,
+                context: context
+            ) as? String
+            XCTAssertTrue(novelText?.contains("第一段") == true, "rule=\(novelRule)")
+            XCTAssertTrue(novelText?.contains("第二段") == true, "rule=\(novelRule)")
+            XCTAssertFalse(novelText?.contains("ad()") == true, "rule=\(novelRule)")
+        }
+
+        // 3. XPath 谓词内含 URL 斜杠或 self::script 时判定准确。
+        XCTAssertTrue(XBSRuleEvaluator.explicitlyTargetsRawTextElement("//script[contains(.,'https://a.example')]/text()"))
+        XCTAssertTrue(XBSRuleEvaluator.explicitlyTargetsRawTextElement("(//script[contains(.,'audioUrl')])[1]"))
+        XCTAssertFalse(XBSRuleEvaluator.explicitlyTargetsRawTextElement("//div[@id='content']/node()[not(self::script)]"))
+        XCTAssertFalse(XBSRuleEvaluator.explicitlyTargetsRawTextElement("//div[@class='script']//text()"))
+    }
+
+    @MainActor
+    func testFetchChapterContentForceRefreshBypassesXBSResponseCache() async throws {
+        let fixture = try makeXBSCacheFixture(name: "强制刷新测试源", host: "https://force-refresh-xbs.example")
+        try await withSource(payload: fixture.payload) { container, source in
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let loader = ScriptedXBSHTTP(bodies: [
+                "<html><body><div class='body'>第一版正文</div></body></html>",
+                "<html><body><div class='body'>刷新后新正文</div></body></html>"
+            ])
+            let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+            let runner = XBSSourceActionRunner(
+                base: WorkflowRunner(), rollout: .current,
+                registry: XBSSourceRegistry(lookup: XBSRepositorySourceLookup(repository: container.sourceRepository)),
+                kernel: kernel, logger: nil
+            )
+            let useCase = FetchChapterContentUseCase(
+                environment: .current, sourceRepository: container.sourceRepository,
+                cacheRepository: container.cacheRepository, runner: runner, contentCleaner: ContentCleaner()
+            )
+            let url = "https://force-refresh-xbs.example/c/1.html"
+
+            let first = try await useCase.execute(sourceID: source.alias, chapterURL: url, forceRefresh: false, cachePolicy: .ephemeralMedia, prepareDisplayRichText: false).0
+            XCTAssertEqual(first.rawContent, "第一版正文")
+            let cached = try await useCase.execute(sourceID: source.alias, chapterURL: url, forceRefresh: false, cachePolicy: .ephemeralMedia, prepareDisplayRichText: false).0
+            XCTAssertEqual(cached.rawContent, "第一版正文")
+            var calls = await loader.callCount
+            XCTAssertEqual(calls, 1)
+
+            let refreshed = try await useCase.execute(sourceID: source.alias, chapterURL: url, forceRefresh: true, cachePolicy: .ephemeralMedia, prepareDisplayRichText: false).0
+            XCTAssertEqual(refreshed.rawContent, "刷新后新正文")
+            calls = await loader.callCount
+            XCTAssertEqual(calls, 2)
+        }
+    }
+
+    @MainActor
+    func testSourceMutationAndClearCacheInvalidateXBSResponseCache() async throws {
+        let fixture = try makeXBSCacheFixture(name: "清理联动源", host: "https://cleanup-xbs.example", sourceType: "audio")
+        try await withSource(payload: fixture.payload) { container, source in
+            var mutatedAliases: [String] = []
+            let importer = ImportSourcesUseCase(
+                validator: SourceValidator(environment: .current), normalizer: SourceNormalizer(),
+                repository: container.sourceRepository, logger: container.logger,
+                xbsDecoder: XBSDecoder(), onSourceMutated: { mutatedAliases.append($0.alias) }
+            )
+            _ = try await importer.execute(rawJSON: fixture.payload)
+            XCTAssertTrue(mutatedAliases.isEmpty)
+
+            let updated = try makeXBSCacheFixture(name: "清理联动源", host: "https://cleanup-xbs.example", sourceType: "audio", chapterContentExtra: ["content": "//audio/@src"])
+            _ = try await importer.execute(rawJSON: updated.payload)
+            XCTAssertEqual(mutatedAliases, [source.alias])
+
+            var deletedAliases: [String] = []
+            let libraryVM = SourceLibraryViewModel(
+                importSourcesUseCase: importer, sourceRepository: container.sourceRepository, logger: container.logger,
+                fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
+                replaySourceWorkflowUseCase: container.replaySourceWorkflowUseCase,
+                discoverEntryResolver: container.discoverEntryResolver,
+                sourceCheckService: container.sourceCheckService, checkCoordinator: container.sourceCheckCoordinator,
+                onInvalidateXBSResponseCache: { deletedAliases.append(contentsOf: $0.map(\.alias)) }
+            )
+            await libraryVM.deleteSource(source)
+            XCTAssertEqual(deletedAliases, [source.alias])
+
+            var clearCount = 0
+            let meVM = MeViewModel(
+                sourceRepository: container.sourceRepository, cacheRepository: container.cacheRepository,
+                progressRepository: container.progressRepository, coverStore: container.coverStore,
+                fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase, saveSearchHistoryUseCase: container.saveSearchHistoryUseCase,
+                fetchBookDetailUseCase: container.fetchBookDetailUseCase, fetchChapterListUseCase: container.fetchChapterListUseCase,
+                fetchChapterContentUseCase: container.fetchChapterContentUseCase, onClearXBSResponseCache: { clearCount += 1 }
+            )
+            await meVM.clearChapterCache()
+            await meVM.clearAllCache()
+            XCTAssertEqual(clearCount, 2)
+        }
+    }
+
+    @MainActor
+    func testInFlightStaleResponseDoesNotRepopulateClearedOrReimportedXBSResponseCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cache = XBSResponseCache(directory: root)
+        let loader = GatedXBSHTTP()
+        let transport = XBSTransport(loader: loader, cache: cache)
+
+        let fixtureA = try makeXBSCacheFixture(name: "在途源A", host: "https://inflight-a.example")
+        let ownerA = fixtureA.owner
+        let ownerB = XBSSourcePartition.cookieKey(sourceUrl: "https://inflight-b.example", alias: "inflight-b")
+        func makeRequest(url: String, cachePolicy: XBSCachePolicy = .normal, cacheTime: TimeInterval = 3600) -> XBSRequest {
+            XBSRequest(
+                url: url,
+                isPOST: false,
+                httpParams: nil,
+                headers: [:],
+                requestParamsEncode: 0,
+                responseEncode: 0,
+                responseFormatType: "html",
+                responseDecryptType: nil,
+                forbidCookie: false,
+                requestDelay: 0,
+                tryCount: 1,
+                cacheTime: cacheTime,
+                cacheKey: XBSDigest.md5(url),
+                cachePolicy: cachePolicy,
+                sendsRawBody: false,
+                webView: nil
+            )
+        }
+        let reqA = makeRequest(url: "https://inflight-a.example/c/1.html")
+        let reqB1 = makeRequest(url: "https://inflight-b.example/c/1.html")
+        let reqB2 = makeRequest(url: "https://inflight-b.example/c/2.html")
+
+        func assertCacheMiss(url: String, owner: String, file: StaticString = #filePath, line: UInt = #line) async {
+            do {
+                _ = try await transport.fetch(
+                    makeRequest(url: url, cachePolicy: .cacheOnly),
+                    cookieOwnerKey: owner
+                )
+                XCTFail("期望盘缓存未重建，但命中了旧条目: \(url)", file: file, line: line)
+            } catch let error as XBSTransportError {
+                XCTAssertEqual(error, .cacheMiss, file: file, line: line)
+            } catch {
+                XCTFail("期望 cacheMiss，实际错误: \(error)", file: file, line: line)
+            }
+        }
+
+        try await withSource(payload: fixtureA.payload) { container, _ in
+            var mutatedOwners: [String] = []
+            let importer = ImportSourcesUseCase(
+                validator: SourceValidator(environment: .current), normalizer: SourceNormalizer(),
+                repository: container.sourceRepository, logger: container.logger,
+                xbsDecoder: XBSDecoder(),
+                onSourceMutated: { stored in
+                    mutatedOwners.append(stored.cookiePartitionKey)
+                    cache.removeAll(forOwnerKey: stored.cookiePartitionKey)
+                }
+            )
+
+            // 1. 启动 A 与 B 两个分区的在途请求并挂起在 loader。
+            let taskA1 = Task { try await transport.fetch(reqA, cookieOwnerKey: ownerA) }
+            let taskB1 = Task { try await transport.fetch(reqB1, cookieOwnerKey: ownerB) }
+            await loader.waitUntilSuspended(url: reqA.url)
+            await loader.waitUntilSuspended(url: reqB1.url)
+
+            // 2. 期间覆盖重导源 A（正文规则变化），触发 A 分区失效（含代际递增）。
+            let updatedA = try makeXBSCacheFixture(
+                name: "在途源A", host: "https://inflight-a.example",
+                chapterContentExtra: ["content": "//div[@class='article']"]
+            )
+            _ = try await importer.execute(rawJSON: updatedA.payload)
+            XCTAssertEqual(mutatedOwners, [ownerA])
+
+            // 3. 放行 A 与 B 的旧响应：A 不得重新落盘，B（不同分区）应正常落盘。
+            await loader.release(url: reqA.url, body: "旧响应A")
+            await loader.release(url: reqB1.url, body: "正常响应B1")
+            let resA1 = try await taskA1.value
+            let resB1 = try await taskB1.value
+            XCTAssertEqual(String(data: resA1.data, encoding: .utf8), "旧响应A")
+            XCTAssertFalse(resA1.isFromCache)
+            XCTAssertEqual(String(data: resB1.data, encoding: .utf8), "正常响应B1")
+
+            await assertCacheMiss(url: reqA.url, owner: ownerA)
+
+            // 分区 B 未受影响，二次读取应直接命中盘缓存。
+            let resB1Cached = try await transport.fetch(reqB1, cookieOwnerKey: ownerB)
+            XCTAssertTrue(resB1Cached.isFromCache)
+            XCTAssertEqual(String(data: resB1Cached.data, encoding: .utf8), "正常响应B1")
+
+            // 4. 分区 A 清理后发起的新请求应正常写入并命中盘缓存。
+            await loader.enqueueImmediate(url: reqA.url, body: "新响应A")
+            let resA2 = try await transport.fetch(reqA, cookieOwnerKey: ownerA)
+            XCTAssertFalse(resA2.isFromCache)
+            XCTAssertEqual(String(data: resA2.data, encoding: .utf8), "新响应A")
+            let resA3 = try await transport.fetch(reqA, cookieOwnerKey: ownerA)
+            XCTAssertTrue(resA3.isFromCache)
+            XCTAssertEqual(String(data: resA3.data, encoding: .utf8), "新响应A")
+
+            // 5. 全量清理（removeAll）同样拦截在途旧响应，但清理后的新请求仍正常落盘。
+            let taskB2 = Task { try await transport.fetch(reqB2, cookieOwnerKey: ownerB) }
+            await loader.waitUntilSuspended(url: reqB2.url)
+            cache.removeAll()
+            await loader.release(url: reqB2.url, body: "全量清理前旧响应B2")
+            let resB2Old = try await taskB2.value
+            XCTAssertEqual(String(data: resB2Old.data, encoding: .utf8), "全量清理前旧响应B2")
+            await assertCacheMiss(url: reqB2.url, owner: ownerB)
+
+            await loader.enqueueImmediate(url: reqB2.url, body: "全量清理后新响应B2")
+            let resB2Fresh = try await transport.fetch(reqB2, cookieOwnerKey: ownerB)
+            XCTAssertFalse(resB2Fresh.isFromCache)
+            XCTAssertEqual(String(data: resB2Fresh.data, encoding: .utf8), "全量清理后新响应B2")
+            let resB2Cached = try await transport.fetch(reqB2, cookieOwnerKey: ownerB)
+            XCTAssertTrue(resB2Cached.isFromCache)
+            XCTAssertEqual(String(data: resB2Cached.data, encoding: .utf8), "全量清理后新响应B2")
+        }
+    }
+
 }
 
 private actor FailingCoverSaveBookExtraRepository: BookExtraRepositoryProtocol {
@@ -1004,5 +1455,95 @@ private actor WorkflowRunner: SourceActionRunning, LegadoChapterRuleVariableCarr
     func runChapterReviews(source: NormalizedBookSource, chapterURL: String, title: String?,
                            nextChapterURL: String?) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
         throw ReaderError.storageFailure("unexpected review")
+    }
+}
+
+private actor ScriptedXBSHTTP: XBSHTTPLoading {
+    private var bodies: [String]
+    private(set) var callCount = 0
+
+    init(bodies: [String]) {
+        self.bodies = bodies
+    }
+
+    func enqueue(_ body: String) {
+        bodies.append(body)
+    }
+
+    func load(_ request: RequestDescriptor) async throws -> LoadedResponse {
+        callCount += 1
+        let body = bodies.isEmpty ? "" : bodies.removeFirst()
+        return LoadedResponse(
+            finalURL: request.url,
+            statusCode: 200,
+            headers: ["Content-Type": "text/html; charset=utf-8"],
+            rawData: Data(body.utf8),
+            text: body,
+            runtimeEngine: .http
+        )
+    }
+}
+
+@MainActor
+private final class ScriptedXBSWebView: XBSWebViewLoading {
+    private var responses: [XBSWebViewResponse]
+    private(set) var callCount = 0
+
+    init(responses: [XBSWebViewResponse]) {
+        self.responses = responses
+    }
+
+    func load(_ request: XBSWebViewRequest) async throws -> XBSWebViewResponse {
+        callCount += 1
+        if responses.isEmpty {
+            return XBSWebViewResponse(data: Data(), finalURL: request.url)
+        }
+        return responses.removeFirst()
+    }
+}
+
+private actor GatedXBSHTTP: XBSHTTPLoading {
+    private var pendingByURL: [String: CheckedContinuation<String, Never>] = [:]
+    private var suspendedWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var immediateBodies: [String: [String]] = [:]
+
+    func enqueueImmediate(url: String, body: String) {
+        immediateBodies[url, default: []].append(body)
+    }
+
+    func waitUntilSuspended(url: String) async {
+        if pendingByURL[url] != nil { return }
+        await withCheckedContinuation { continuation in
+            suspendedWaiters[url] = continuation
+        }
+    }
+
+    func release(url: String, body: String) {
+        if let continuation = pendingByURL.removeValue(forKey: url) {
+            continuation.resume(returning: body)
+        }
+    }
+
+    func load(_ request: RequestDescriptor) async throws -> LoadedResponse {
+        let body: String
+        if var queued = immediateBodies[request.url], !queued.isEmpty {
+            body = queued.removeFirst()
+            immediateBodies[request.url] = queued
+        } else {
+            body = await withCheckedContinuation { continuation in
+                pendingByURL[request.url] = continuation
+                if let waiter = suspendedWaiters.removeValue(forKey: request.url) {
+                    waiter.resume()
+                }
+            }
+        }
+        return LoadedResponse(
+            finalURL: request.url,
+            statusCode: 200,
+            headers: ["Content-Type": "text/html; charset=utf-8"],
+            rawData: Data(body.utf8),
+            text: body,
+            runtimeEngine: .http
+        )
     }
 }

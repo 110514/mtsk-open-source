@@ -191,6 +191,36 @@ private final class SystemSpeechGate: @unchecked Sendable {
     }
 }
 
+#if DEBUG
+/// 可注入的系统语音合成器抽象（仅 Debug）：测试用替身隔离真实发声与自然 delegate 回调时序，
+/// 只复用控制器的范围代际处理；Release 构建仍直接使用 AVSpeechSynthesizer。
+@MainActor
+protocol SystemSpeechSynthesizing: AnyObject {
+    var delegate: (any AVSpeechSynthesizerDelegate)? { get set }
+    var isSpeaking: Bool { get }
+    var isPaused: Bool { get }
+    func speak(_ utterance: AVSpeechUtterance)
+    @discardableResult func continueSpeaking() -> Bool
+    @discardableResult func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool
+    @discardableResult func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool
+}
+
+@MainActor
+final class SystemSpeechSynthesizerAdapter: SystemSpeechSynthesizing {
+    private let synthesizer = AVSpeechSynthesizer()
+    var delegate: (any AVSpeechSynthesizerDelegate)? {
+        get { synthesizer.delegate }
+        set { synthesizer.delegate = newValue }
+    }
+    var isSpeaking: Bool { synthesizer.isSpeaking }
+    var isPaused: Bool { synthesizer.isPaused }
+    func speak(_ utterance: AVSpeechUtterance) { synthesizer.speak(utterance) }
+    @discardableResult func continueSpeaking() -> Bool { synthesizer.continueSpeaking() }
+    @discardableResult func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool { synthesizer.pauseSpeaking(at: boundary) }
+    @discardableResult func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool { synthesizer.stopSpeaking(at: boundary) }
+}
+#endif
+
 @MainActor
 final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
 
@@ -225,11 +255,15 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     private var queueRecoveryConfirmationGeneration = 0
     /// 观察节奏：生产用策略默认值，测试可注入更短的间隔与预算。
     var queueRecoveryTiming = QueueRecoveryConfirmationPolicy.Timing()
+#if DEBUG
+    private let speechSynthesizer: any SystemSpeechSynthesizing
+#else
     private lazy var speechSynthesizer: AVSpeechSynthesizer = {
         let synth = AVSpeechSynthesizer()
         synth.delegate = self
         return synth
     }()
+#endif
 
     private var isSystemSpeechActive = false
     private var systemSpeechStartTime: Date?
@@ -298,10 +332,26 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     // MARK: - Init & Observers
 
     override init() {
+#if DEBUG
+        self.speechSynthesizer = SystemSpeechSynthesizerAdapter()
+#endif
         super.init()
+#if DEBUG
+        self.speechSynthesizer.delegate = self
+#endif
         // 懒激活音频会话（审计 P1）：构造时不再 setActive，避免未开始听书就抢占系统音频
         setupInterruptionAndRouteObservers()
     }
+
+#if DEBUG
+    /// 测试专用：注入可控合成器事件源，隔离真实发声与自然 delegate 回调。
+    init(speechSynthesizer: any SystemSpeechSynthesizing) {
+        self.speechSynthesizer = speechSynthesizer
+        super.init()
+        self.speechSynthesizer.delegate = self
+        setupInterruptionAndRouteObservers()
+    }
+#endif
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -483,6 +533,19 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         }
     }
 
+    /// 队列速率配置统一入口（iOS 16+ `defaultRate` 决定续播/恢复默认速率；旧系统由 playImmediately/rate 决定）。
+    private func configureQueueRate(_ rate: Float, on player: AVQueuePlayer) {
+        if #available(iOS 16.0, *) {
+            player.defaultRate = rate
+        }
+    }
+
+    /// 以指定速率立即起播队列；`isPlaying` 与恢复确认观察仍由各调用点按原时序处理。
+    private func startQueuePlayback(_ player: AVQueuePlayer, rate: Float) {
+        configureQueueRate(rate, on: player)
+        player.playImmediately(atRate: rate)
+    }
+
     private func playQueuedFile(at url: URL, rate: Float) throws {
         let duration = try readAudioFileDuration(at: url)
         let item = AVPlayerItem(url: url)
@@ -491,9 +554,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
 
         let player = AVQueuePlayer(items: [item])
         player.automaticallyWaitsToMinimizeStalling = false
-        if #available(iOS 16.0, *) {
-            player.defaultRate = rate
-        }
+        configureQueueRate(rate, on: player)
 
         self.queuePlayer = player
         self.currentQueueItem = item
@@ -660,10 +721,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             .warning
         )
         ensureAudioSessionActive()
-        if #available(iOS 16.0, *) {
-            queue.defaultRate = currentRate
-        }
-        queue.playImmediately(atRate: currentRate)
+        startQueuePlayback(queue, rate: currentRate)
         scheduleQueueRecoveryConfirmation()
     }
 
@@ -676,10 +734,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
               queue.timeControlStatus == .paused else { return }
         onDiagnosticEvent?("queueReadyResume", .warning)
         ensureAudioSessionActive()
-        if #available(iOS 16.0, *) {
-            queue.defaultRate = currentRate
-        }
-        queue.playImmediately(atRate: currentRate)
+        startQueuePlayback(queue, rate: currentRate)
         scheduleQueueRecoveryConfirmation()
     }
 
@@ -891,12 +946,10 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             upcomingQueueEntries.removeFirst()
             currentQueueItem = next.item
             currentQueueDuration = next.duration
-            if #available(iOS 16.0, *) {
-                player.defaultRate = currentRate
-            }
+            configureQueueRate(currentRate, on: player)
             if isPlaying, player.currentItem != nil {
                 if player.timeControlStatus == .paused {
-                    player.playImmediately(atRate: currentRate)
+                    startQueuePlayback(player, rate: currentRate)
                     scheduleQueueRecoveryConfirmation()
                 } else {
                     player.rate = currentRate
@@ -988,10 +1041,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
                 isPlaying = false
                 return
             }
-            if #available(iOS 16.0, *) {
-                player.defaultRate = currentRate
-            }
-            player.playImmediately(atRate: currentRate)
+            startQueuePlayback(player, rate: currentRate)
             isPlaying = true
             scheduleQueueRecoveryConfirmation()
         } else if let player = audioPlayer, !player.isPlaying {
@@ -1076,9 +1126,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         self.currentRate = rate
         audioPlayer?.rate = rate
         if let player = queuePlayer {
-            if #available(iOS 16.0, *) {
-                player.defaultRate = rate
-            }
+            configureQueueRate(rate, on: player)
             if isPlaying {
                 player.rate = rate
             }
@@ -1183,6 +1231,20 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             self.onSystemSpeechRange?(NSRange(location: snap.baseOffset + characterRange.location, length: characterRange.length))
         }
     }
+
+#if DEBUG
+    /// 测试专用：用当前活跃 utterance 走真实的 `willSpeakRange` delegate 入口。
+    /// CI 的 iOS 模拟器可能没有系统语音输出信号，测试可借此确定性验证
+    /// 基址换算、暂停/恢复代际门与停止后迟到回调过滤，不依赖真实音频回调时序。
+    func simulateSystemSpeechRangeForTesting(_ characterRange: NSRange) {
+        guard let utterance = activeUtterance else { return }
+        speechSynthesizer(
+            AVSpeechSynthesizer(),
+            willSpeakRangeOfSpeechString: characterRange,
+            utterance: utterance
+        )
+    }
+#endif
 
     // MARK: - Remote Lockscreen Commands & Now Playing
 

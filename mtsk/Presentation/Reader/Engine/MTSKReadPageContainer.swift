@@ -263,6 +263,16 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var idlePageVCPool: [MTSKReadPageViewController] = []
     private var idleBgVCPool: [MTSKReadPageContainerBg] = []
 
+    var frameCache = MTSKReaderTextFrameCache() {
+        didSet {
+            guard oldValue !== frameCache else { return }
+            forEachKnownPageVC { vc in
+                vc.textViewL.frameCache = frameCache
+                vc.textViewR.frameCache = frameCache
+            }
+        }
+    }
+
     public var currentVisiblePageVC: MTSKReadPageViewController? {
         if let first = viewControllers?.first as? MTSKReadPageViewController {
             return first
@@ -1479,6 +1489,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         if turnPageType == Self.lightWipeTurnPageType {
             if safeAnimated {
+                preparePageVCForPresentation(pageVC)
                 lightWipeCoordinator.programmaticDirection = direction
                 lightWipeCoordinator.programmaticTargetVCView = pageVC.view
             } else {
@@ -1590,7 +1601,18 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         vc.applyAnnotations(left: resolved.left, right: resolved.right)
     }
 
+    private func preparePageVCForPresentation(_ vc: MTSKReadPageViewController) {
+        guard isViewLoaded, view.bounds.width > 1, view.bounds.height > 1 else { return }
+        if vc.view.superview == nil, vc.view.frame != view.bounds {
+            vc.view.frame = view.bounds
+            vc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        }
+        vc.view.layoutIfNeeded()
+    }
+
     private func configurePageVC(_ vc: MTSKReadPageViewController, with model: MTSKPageViewModel) {
+        vc.textViewL.frameCache = frameCache
+        vc.textViewR.frameCache = frameCache
         vc.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
         vc.inlineMediaViewFactory = { [weak self] attachment, frame, chapterURL in
             self?.inlineMediaViewFactory?(attachment, frame, chapterURL)
@@ -1749,6 +1771,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             guard let prevModel = model(at: prevIdx, inChapter: prevChap) else { return nil }
             let prevVC = dequeueIdlePageVC(excluding: viewController)
             configurePageVC(prevVC, with: prevModel)
+            if turnPageType == Self.lightWipeTurnPageType {
+                preparePageVCForPresentation(prevVC)
+            }
             return prevVC
         }
     }
@@ -1809,6 +1834,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             guard let nextModel = model(at: nextIdx, inChapter: nextChap) else { return nil }
             let nextVC = dequeueIdlePageVC(excluding: viewController)
             configurePageVC(nextVC, with: nextModel)
+            if turnPageType == Self.lightWipeTurnPageType {
+                preparePageVCForPresentation(nextVC)
+            }
             return nextVC
         }
     }
@@ -1820,6 +1848,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
         currentVisiblePageVC?.clearSelection()
+        if turnPageType == Self.lightWipeTurnPageType, let scrollView = horizontalScrollView {
+            applyScrollEffect(in: scrollView)
+        }
         guard !programmaticTransition else { return }
         isAnimatingTransition = true
         slideLoad.pending = nil

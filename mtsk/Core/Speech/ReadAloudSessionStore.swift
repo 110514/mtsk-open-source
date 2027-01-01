@@ -127,7 +127,11 @@ final class ReadAloudSessionStore: ObservableObject {
     // MARK: - Published State
 
     @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentSegment: SpeechSegment?
+    /// 当前正在朗读的段：唯一事实来源是 `segments[currentSegmentIndex]`，这里只是只读投影，
+    /// 随 `segments` / `currentSegmentIndex` 的发布自动刷新，不再单独存副本。
+    var currentSegment: SpeechSegment? {
+        segments.indices.contains(currentSegmentIndex) ? segments[currentSegmentIndex] : nil
+    }
     @Published private(set) var currentSegmentIndex: Int = 0
     @Published private(set) var segments: [SpeechSegment] = []
     @Published private(set) var currentChapterTitle: String = ""
@@ -151,6 +155,8 @@ final class ReadAloudSessionStore: ObservableObject {
             guard playbackRate != oldValue else { return }
             UserDefaults.standard.set(playbackRate, forKey: StoreKey.playbackRate)
             playbackController.setRate(playbackRate)
+            // 设置页完整提交会紧接着做唯一一次强制切换：此时先只保存/同步速率，不重建旧配置的系统语音。
+            guard !suppressPlaybackRateApplyForSettingsCommit else { return }
             applyPlaybackRateToSystemSpeechIfNeeded()
             if phase == .playing, currentSpeechProfile.kind != .system {
                 startProgressTicker()
@@ -161,6 +167,47 @@ final class ReadAloudSessionStore: ObservableObject {
                 updateNowPlaying()
             }
         }
+    }
+
+    /// 设置页完整提交（倍速 + 配置/策略）协调期间，抑制倍速 didSet 的中间重建/起播。
+    private var suppressPlaybackRateApplyForSettingsCommit = false
+
+    /// 倍速唯一设置入口：设置页、阅读页/本地朗读语速面板、听书控制条与 CarPlay 都改调这里。
+    /// 同值设置短路，不写盘、不重建系统语音；实际保存与应用仍由上方 `playbackRate.didSet` 单一路径完成。
+    func setPlaybackRate(_ rate: Float) {
+        guard playbackRate != rate else { return }
+        playbackRate = rate
+    }
+
+    /// 应用一次配置快照：可选迁移倍速按各自条件交付，再把最终有效配置、可用列表与强制刷新标记
+    /// 交给唯一 `switchProfile` 入口。由装配层在绑定 `TTSProfileStore.bindSessionSync` 时调用。
+    func applyProfileSnapshot(_ snapshot: TTSProfileStore.SessionSyncSnapshot) {
+        if let rate = snapshot.migratedPlaybackRate,
+           snapshot.migratedPlaybackRateOverridesExisting || abs(playbackRate - 1.0) < 0.001 {
+            setPlaybackRate(rate)
+        }
+        switchProfile(
+            snapshot.profile,
+            forceReconfigure: snapshot.forceReconfigure,
+            availableProfiles: snapshot.availableProfiles
+        )
+    }
+
+    /// 一次完整设置提交的会话出口：把可选倍速与最终配置快照协调应用。
+    /// - 需要强制重配时：倍速先静默保存/同步到播放器，由随后的唯一一次强制 `switchProfile` 统一重置、
+    ///   重建并使用新倍速起播，不先重建旧配置/旧系统语音（避免中间 `.play` 与重复重置）。
+    /// - 不需要强制重配时：倍速按独立入口即时生效，快照仍走同一 `applyProfileSnapshot` 发布路径。
+    func applySettingsCommit(_ snapshot: TTSProfileStore.SessionSyncSnapshot, playbackRate: Float?) {
+        if let playbackRate, playbackRate != self.playbackRate {
+            if snapshot.forceReconfigure {
+                suppressPlaybackRateApplyForSettingsCommit = true
+                defer { suppressPlaybackRateApplyForSettingsCommit = false }
+                self.playbackRate = playbackRate
+            } else {
+                setPlaybackRate(playbackRate)
+            }
+        }
+        applyProfileSnapshot(snapshot)
     }
 
     /// 系统语音改语速热切换（审计 P1）：AVSpeech 当前 utterance rate 已固定，
@@ -379,8 +426,6 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// 已落盘的本地音频文件（按 segment.id 索引，同时绑定合成计划 cacheKey，供 AVQueuePlayer 连续入队前校验）。
     private var readySegmentFiles: [String: ReadySegmentAudio] = [:]
-    /// 预取中的下一章分段（用于缓存 LRU 钉住，避免后台被清）。
-    private var nextChapterPrefetchedSegments: [SpeechSegment] = []
     /// 下一章预取音频的 canonical cache keys，用于跨段/跨章升代保留，避免误杀预取。
     private var nextChapterPinnedCacheKeys: Set<String> = []
 
@@ -444,7 +489,8 @@ final class ReadAloudSessionStore: ObservableObject {
         // 换了来源（换源、测试替换）后，旧来源预取的下一章不能再用。
         didSet { discardNextChapterPrefetch() }
     }
-    @Published private(set) var isChapterTransitioning: Bool = false
+    /// 是否有在途的切章/跳章请求（首章异步加载不算切章）：由 `chapterRequest` 派生的只读视图。
+    var isChapterTransitioning: Bool { chapterRequest?.isTransition == true }
 
     // MARK: - Core Components
 
@@ -647,7 +693,6 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private var progressTicker: ReadAloudTimerHandle?
     private var sleepTimer: ReadAloudTimerHandle?
-    private var initialChapterIndex: Int = 0
 
     // MARK: - Resume Persistence (speech-resume)
 
@@ -975,8 +1020,14 @@ final class ReadAloudSessionStore: ObservableObject {
     private var synthesisTask: Task<Void, Never>?
     private var synthesisRequestID: UUID?
     private var chapterTransitionTask: Task<Void, Never>?
-    /// 章节请求独立于合成代际；旧请求的结果和 defer 都不能修改新会话。
-    private var chapterRequestID: UUID?
+    /// 章节请求（首章加载 / 切章 / 跳章）的唯一在途状态：`id` 供异步回调校验，`isTransition`
+    /// 区分是否为切章请求；不再另存 `chapterRequestID` 与 `isChapterTransitioning` 两份副本。
+    private struct ChapterRequest {
+        let id: UUID
+        let isTransition: Bool
+    }
+    private var chapterRequest: ChapterRequest?
+    private var chapterRequestID: UUID? { chapterRequest?.id }
     /// 下一章的预取：chapterTask 只负责拉取下一章正文（切章时不被音频预取阻塞），
     /// audioTask 在拿到正文后异步分析角色并预合成前几段音频。
     private var nextChapterPrefetch: (
@@ -1578,7 +1629,6 @@ final class ReadAloudSessionStore: ObservableObject {
                         pinnedKeys.insert(plan.cacheKey)
                     }
                 }
-                self.nextChapterPrefetchedSegments = upcomingHead
                 self.nextChapterPinnedCacheKeys = pinnedKeys
                 self.refreshPinnedCacheKeys()
                 return (self.generation, resolvedProviders)
@@ -1623,7 +1673,6 @@ final class ReadAloudSessionStore: ObservableObject {
         nextChapterPrefetch?.chapterTask.cancel()
         nextChapterPrefetch?.audioTask?.cancel()
         nextChapterPrefetch = nil
-        nextChapterPrefetchedSegments.removeAll()
         nextChapterPinnedCacheKeys.removeAll()
         if refreshingPins {
             refreshPinnedCacheKeys()
@@ -1774,12 +1823,11 @@ final class ReadAloudSessionStore: ObservableObject {
             }
         }
         voicesUsingFallbackOnFailure.removeAll()
-        chapterRequestID = nil
+        chapterRequest = nil
         chapterLoadTask?.cancel()
         chapterLoadTask = nil
         chapterTransitionTask?.cancel()
         chapterTransitionTask = nil
-        isChapterTransitioning = false
         endStatsSessionIfNeeded()
         playbackController.resetPlayback()
         stopProgressTicker()
@@ -1824,7 +1872,6 @@ final class ReadAloudSessionStore: ObservableObject {
         var cues = segments[currentSegmentIndex].cues
         SpeechCueTiming.assignTimings(cues: &cues, totalDuration: max(totalDuration, 0.5))
         segments[currentSegmentIndex].cues = cues
-        currentSegment = segments[currentSegmentIndex]
     }
 
     /// 系统语音 delegate 位置（整章绝对 UTF-16）→ 当前 Cue，精确到句。
@@ -1985,7 +2032,6 @@ final class ReadAloudSessionStore: ObservableObject {
         pendingCueSeekID = nil
         needsResynthesisOnResume = false
         currentSegmentIndex = segmentIndex
-        currentSegment = segment
         errorMessage = nil
         systemSpeechRangeInUtterance = nil
         currentCue = cue
@@ -2187,7 +2233,6 @@ final class ReadAloudSessionStore: ObservableObject {
             )
             if let index = locateSegmentIndex(forUTF16Offset: offset) {
                 currentSegmentIndex = index
-                currentSegment = segments[index]
                 currentCue = segments[index].cues.first { NSLocationInRange(offset, $0.sourceUTF16Range) } ?? segments[index].cues.first
             }
         }
@@ -2327,7 +2372,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentCue = nil
         resetContentState()
         currentChapterIndex = startChapterIndex
-        initialChapterIndex = startChapterIndex
         loadInitialChapterFromSource(
             index: startChapterIndex, startUTF16Offset: startUTF16Offset,
             resumeAnchor: resumeAnchor, resumeAnchorPrefix: resumeAnchorPrefix, resumeChapterLength: resumeChapterLength
@@ -2358,9 +2402,6 @@ final class ReadAloudSessionStore: ObservableObject {
         self.currentChapterSourceID = sourceID
         self.currentChapterID = chapterID
         self.currentChapterURL = chapterURL
-        if isNewBook {
-            self.initialChapterIndex = index
-        }
         self.errorMessage = nil
         self.chapterUTF16Length = (text as NSString).length
         self.systemSpeechRangeInUtterance = nil
@@ -2638,7 +2679,8 @@ final class ReadAloudSessionStore: ObservableObject {
         if let bookID = readAloudBookID {
             try? roleStore.selectSingleVoice(fallback, for: bookID)
         }
-        TTSProfileStore.shared.selectProfile(fallback)
+        // 全局配置只静默写回（不发布到别的会话），强制切换由目标会话实例自己执行一次。
+        TTSProfileStore.shared.selectProfile(fallback, publishSessionSync: false)
         switchProfile(fallback, forceReconfigure: true)
         if phase != .playing {
             resume()
@@ -2676,7 +2718,7 @@ final class ReadAloudSessionStore: ObservableObject {
         isMiniPillVisible = true
         setPhase(.preparing)
         let requestID = UUID()
-        chapterRequestID = requestID
+        chapterRequest = ChapterRequest(id: requestID, isTransition: false)
         chapterLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.finishChapterRequest(requestID) }
@@ -2723,7 +2765,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentChapterDigest = ""
         roleConfiguration = SpeechRoleConfiguration()
         segments = []
-        currentSegment = nil
         currentSegmentIndex = 0
         currentCue = nil
         currentTime = 0
@@ -2764,13 +2805,22 @@ final class ReadAloudSessionStore: ObservableObject {
         haltPlayback(clearingContent: true)
     }
 
+    /// 释放朗读播放器时按当前播放方校验：只有朗读仍是当前持有者（或无人占用）才关闭共享音频会话；
+    /// 已被有声书/视频/内嵌媒体接管时只重置自己的播放器，不撤销新持有者的音频会话与展示。
+    private func teardownPlaybackControllerRespectingOwnership() {
+        if playbackOwnership.current == playbackClaim || playbackOwnership.current == nil {
+            playbackController.stop()
+        } else {
+            playbackController.resetPlayback()
+        }
+    }
+
     /// 播放 halt：停播放器、取消异步工作、回到 idle。
     /// stop() 与 abandonResume() 共用；halt 本身不产生任何保存（快照由调用方先行入队）。
     /// 仅删除已删书籍时清空内容（clearingContent），stop 保留 segments 历史契约。
     private func haltPlayback(clearingContent: Bool = false) {
         voicesUsingFallbackOnFailure.removeAll()
-        chapterRequestID = nil
-        isChapterTransitioning = false
+        chapterRequest = nil
         resumeSaveTask?.cancel()
         resumeSaveTask = nil
         lastReadAloudSaveEnqueuedUptime = nil
@@ -2782,7 +2832,7 @@ final class ReadAloudSessionStore: ObservableObject {
         initialResumeChapterLength = nil
         // 位置失效：Cue 即将清空，残留 segments 不得再生成快照（P1 倒退）。
         resumePositionValid = false
-        playbackController.stop()
+        teardownPlaybackControllerRespectingOwnership()
         invalidateInFlightWork()
         hasPendingTranscriptRoles = false
         readySegmentFiles.removeAll()
@@ -2914,10 +2964,9 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 请求完成只能释放自己的占用；取消的旧请求不得清除新请求的切章标记。
     private func finishChapterRequest(_ requestID: UUID) {
         guard chapterRequestID == requestID else { return }
-        chapterRequestID = nil
+        chapterRequest = nil
         chapterLoadTask = nil
         chapterTransitionTask = nil
-        isChapterTransitioning = false
     }
 
     /// 跳到指定章节（目录点选）：经 source 独立加载，不碰阅读器状态。
@@ -2964,8 +3013,7 @@ final class ReadAloudSessionStore: ObservableObject {
         chapterLoadTask = nil
         chapterTransitionTask?.cancel()
         let requestID = UUID()
-        chapterRequestID = requestID
-        isChapterTransitioning = true
+        chapterRequest = ChapterRequest(id: requestID, isTransition: true)
         return requestID
     }
 
@@ -3086,7 +3134,7 @@ final class ReadAloudSessionStore: ObservableObject {
         logDiagnostic("bookEnded", detail: "chapter=\(currentChapterIndex) seg=\(currentSegmentIndex)/\(segments.count)")
         let resumeEntry = makeResumeEntry()
         // 整本书播完：释放 AVAudioSession 避免 8 分钟后被系统强杀，同时保留 `.ended` 展示态与末尾进度。
-        playbackController.stop()
+        teardownPlaybackControllerRespectingOwnership()
         if playbackOwnership.current == playbackClaim || playbackOwnership.current == nil {
             playbackController.clearNowPlaying()
         }
@@ -3114,7 +3162,6 @@ final class ReadAloudSessionStore: ObservableObject {
         let cue = segment.cues.first(where: { $0.id == pendingCueSeekID }) ?? segment.cues.first
         if let cue, applyPendingTranscriptRoles(at: cue, autoPlay: !pauseAfterLoad) { return }
         submittedSystemCueID = nil
-        self.currentSegment = segment
         self.errorMessage = nil
         self.systemSpeechRangeInUtterance = nil
         // Keep the requested position while synthesis is pending. The first
@@ -3383,7 +3430,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentSegmentIndex = nextIndex
         let segment = segments[nextIndex]
         segments[nextIndex].state = .playing
-        currentSegment = segment
         currentTime = 0
 
         let normalizedDuration = max(realDuration, 0.5)

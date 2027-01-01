@@ -630,4 +630,44 @@ struct ReadAloudSessionBaselineTests {
         #expect(harness.session.currentCue?.sourceUTF16Range == rangeBefore)
         #expect(harness.session.phase == .playing)
     }
+
+    @MainActor
+    @Test func unifiedSetPlaybackRateShortCircuitsSameValueAndRebuildsSystemSpeech() async throws {
+        let defaults = UserDefaults.standard
+        let rateKey = TTSRefactorFixtures.playbackRateDefaultsKey
+        let previousRateObject = defaults.object(forKey: rateKey)
+        defaults.set(Float(1.0), forKey: rateKey)
+        defer {
+            if let previousRateObject {
+                defaults.set(previousRateObject, forKey: rateKey)
+            } else {
+                defaults.removeObject(forKey: rateKey)
+            }
+        }
+
+        let provider = makeProvider()
+        let harness = try Harness(profile: .defaultSystem, provider: provider)
+        defer { harness.cleanup() }
+
+        startSession(harness, chapterIndex: 2, voiceProfile: .defaultSystem)
+        await waitUntil("系统语音起播完成") { harness.session.phase == .playing }
+        #expect(playedSources(harness.controller).filter { self.isSystemPlay($0) }.count == 1)
+
+        // 统一入口同值短路：不写盘、不 setRate、不重建系统语音。
+        harness.controller.resetRecording()
+        harness.session.setPlaybackRate(1.0)
+        #expect(harness.controller.events.isEmpty)
+        #expect(harness.session.phase == .playing)
+        #expect(harness.session.playbackRate == 1.0)
+
+        // 统一入口真实改值：仍走 playbackRate.didSet 的唯一保存/应用路径。
+        let rangeBefore = try #require(harness.session.currentCue?.sourceUTF16Range)
+        harness.session.setPlaybackRate(1.5)
+        #expect(harness.controller.events.contains(.setRate(1.5)))
+        #expect(harness.session.playbackRate == 1.5)
+        #expect(defaults.float(forKey: rateKey) == 1.5)
+        #expect(playedSources(harness.controller).filter { self.isSystemPlay($0) }.count == 1)
+        #expect(harness.session.currentCue?.sourceUTF16Range == rangeBefore)
+        #expect(harness.session.phase == .playing)
+    }
 }

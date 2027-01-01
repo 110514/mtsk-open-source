@@ -1228,6 +1228,9 @@ private struct ReaderScreen: View {
                                                         to: ReaderBookAppearanceScope.onlineBookID(newBookID))
             }
             readAloudTrackedBookID = newBookID
+            bookmarks = []
+            bookmarksLoaded = false
+            syncBookmarkState()
             container.downloadManagement.setReader(downloadPresenceToken, bookID: newBookID, kind: .novel)
             migrateReadAloudAfterBookChange(from: oldBookID, to: newBookID)
             // 阅读统计 PR2：同一页面内换到另一本书（非换源），由协调器收尾旧书并按新书就绪状态重新计时。
@@ -2841,10 +2844,7 @@ private struct ReaderScreen: View {
                 }
             },
             onSpeedChange: { rate in
-                let newRate = Float(rate)
-                if readAloudSession.playbackRate != newRate {
-                    readAloudSession.playbackRate = newRate
-                }
+                readAloudSession.setPlaybackRate(Float(rate))
             },
             onOpenListeningSetup: { chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() } },
             onOpenTTSConfig: { isShowingTTSConfigSheet = true },
@@ -3288,10 +3288,48 @@ private struct ReaderScreen: View {
 
     /// 当前章分页坐标的快照（为空表示还没分页）；书签跳转与回填都靠它换算。
     private var currentBookmarkPageRanges: [ReaderPageRange] {
-        guard currentBookmarkPageRangeSnapshot.chapterURL == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) else {
+        let context = currentVisibleChapterContext
+        let snapshotKey = currentBookmarkPageRangeSnapshot.chapterURL
+        let visibleKey = normalizedChapterURLMatchText(context.chapterURL)
+        let canonicalKey = normalizedChapterURLMatchText(canonicalBookmarkChapterURL(for: context))
+        guard !snapshotKey.isEmpty, snapshotKey == visibleKey || snapshotKey == canonicalKey else {
             return []
         }
         return currentBookmarkPageRangeSnapshot.pageRanges
+    }
+
+    private func visibleCatalogChapter(for context: ReaderVisibleChapterContext) -> ChapterItem? {
+        if context.chapterID == viewModel.currentChapter.id {
+            return viewModel.currentChapter
+        }
+        if let offset = viewModel.catalogSnapshot.firstOffsetByID[context.chapterID],
+           viewModel.catalogSnapshot.chapters.indices.contains(offset) {
+            return viewModel.catalogSnapshot.chapters[offset]
+        }
+        return nil
+    }
+
+    private func canonicalBookmarkChapterURL(for context: ReaderVisibleChapterContext) -> String {
+        visibleCatalogChapter(for: context)?.url ?? context.chapterURL
+    }
+
+    private func visibleBookmarkAddPayload(for context: ReaderVisibleChapterContext) -> (range: ReaderPageRange, text: String)? {
+        if context.chapterID == viewModel.currentChapter.id,
+           readerDisplayKey == readerTextUpdateKey,
+           !readerDisplayText.isEmpty {
+            let ranges = currentBookmarkPageRanges
+            if ranges.indices.contains(currentPage),
+               ranges[currentPage].length > 0,
+               ranges[currentPage].location < readerDisplayText.utf16.count {
+                return (ranges[currentPage], readerDisplayText)
+            }
+        }
+        return viewportReader.host?.bookmarkPageSnapshot(
+            forChapterID: context.chapterID,
+            sourceID: context.sourceID,
+            chapterIndex: context.chapterIndex,
+            pageIndex: currentPage
+        )
     }
 
     private func bookmarkDestination(_ bookmark: BookmarkEntry) -> ReaderBookmarkController.Destination? {
@@ -6903,15 +6941,25 @@ private struct ReaderScreen: View {
 
     private var currentBookmarkPageRange: ReaderPageRange? {
         let ranges = currentBookmarkPageRanges
-        guard ranges.indices.contains(currentPage), ranges[currentPage].length > 0 else { return nil }
-        return ranges[currentPage]
+        if ranges.indices.contains(currentPage), ranges[currentPage].length > 0 {
+            return ranges[currentPage]
+        }
+        let context = currentVisibleChapterContext
+        return viewportReader.host?.bookmarkPageRange(
+            forChapterID: context.chapterID,
+            chapterIndex: context.chapterIndex,
+            pageIndex: currentPage
+        )
     }
 
     private var currentPageBookmark: BookmarkEntry? {
-        ReaderBookmarkController.entry(
-            in: bookmarks, chapterURL: currentVisibleChapterContext.chapterURL,
-            pageIndex: currentPage, pageRange: currentBookmarkPageRange,
-            currentChapterURL: viewModel.currentChapter.url
+        let context = currentVisibleChapterContext
+        return ReaderBookmarkController.visibleEntry(
+            in: bookmarks,
+            canonicalChapterURL: canonicalBookmarkChapterURL(for: context),
+            alternateChapterURL: context.chapterURL,
+            pageIndex: currentPage,
+            pageRange: currentBookmarkPageRange
         )
     }
 
@@ -6919,22 +6967,37 @@ private struct ReaderScreen: View {
 
     private func toggleBookmark() {
         guard !bookmarkWriteInProgress else { return }
-        let context = currentVisibleChapterContext
-        guard bookmarksLoaded, let range = currentBookmarkPageRange,
-              normalizedChapterURLMatchText(context.chapterURL) == normalizedChapterURLMatchText(viewModel.currentChapter.url),
-              readerDisplayKey == readerTextUpdateKey, range.location < readerDisplayText.utf16.count else {
+        guard bookmarksLoaded, let range = currentBookmarkPageRange else {
             syncBookmarkState()
             Task { await showToast("书签或分页加载中，请稍后重试") }
             return
         }
+        let context = currentVisibleChapterContext
+        let canonicalURL = canonicalBookmarkChapterURL(for: context)
         // 在点击时固定目标，避免写库前翻页导致页码、正文和偏移来自不同页面。
-        let existing = currentPageBookmark
-        let entry = existing ?? ReaderBookmarkController.makeEntry(
-            bookID: viewModel.bookID, bookTitle: viewModel.bookTitle,
-            chapterURL: context.chapterURL, chapterTitle: context.chapterTitle,
+        let existing = ReaderBookmarkController.visibleEntry(
+            in: bookmarks,
+            canonicalChapterURL: canonicalURL,
+            alternateChapterURL: context.chapterURL,
             pageIndex: currentPage,
-            anchor: BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: range.location)
+            pageRange: range
         )
+        let entry: BookmarkEntry
+        if let existing {
+            entry = existing
+        } else {
+            guard let payload = visibleBookmarkAddPayload(for: context) else {
+                syncBookmarkState()
+                Task { await showToast("书签或分页加载中，请稍后重试") }
+                return
+            }
+            entry = ReaderBookmarkController.makeEntry(
+                bookID: viewModel.bookID, bookTitle: viewModel.bookTitle,
+                chapterURL: canonicalURL, chapterTitle: context.chapterTitle,
+                pageIndex: currentPage,
+                anchor: BookmarkAnchorResolver.capture(in: payload.text, utf16Offset: payload.range.location)
+            )
+        }
         bookmarkWriteInProgress = true
         Task { @MainActor in
             defer { bookmarkWriteInProgress = false }

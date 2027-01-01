@@ -149,16 +149,12 @@ final class DiscoverPageMirrorCoordinator {
         await store.removeAll(sourceAlias: sourceAlias)
     }
 
-    /// 后台校验强制走网络：iOS 17+ 跳过香色盘缓存的旧响应（网络成功后写回新结果）；
-    /// iOS 16.0–16.3 的 TaskLocal.withValue 会崩，老系统按默认缓存策略校验。
+    /// 后台校验强制走网络：跳过香色盘缓存的旧响应（网络成功后写回新结果）。
     private func fetchFreshOutput(_ request: RevalidationRequest) async throws -> FetchSourceBookWorldOutput {
         let provider = freshOutputProvider
-        if #available(iOS 17.0, *) {
-            return try await XBSRequestCacheContext.$bypassRead.withValue(true) {
-                try await provider(request)
-            }
+        return try await XBSRequestCacheContext.withBypassRead {
+            try await provider(request)
         }
-        return try await provider(request)
     }
 
     private func finish(

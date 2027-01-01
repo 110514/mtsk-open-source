@@ -184,13 +184,16 @@ enum XBSRuleEvaluator {
             }
             guard !elements.isEmpty else { return nil }
             if ruleKey == "list" { return elements }
-            let isAttribute = path.components(separatedBy: "/").last?.hasPrefix("@") ?? false
+            let targetsRawText = isChapterContent && Self.explicitlyTargetsRawTextElement(path)
             let pieces = elements.compactMap { element -> String? in
                 let piece: String
-                if isChapterContent && !isAttribute {
+                if isChapterContent && !element.isAttribute && !(targetsRawText && element.isRawTextNode) {
                     // 正文：取原始 HTML 再去标签，<br> / <p> 才会变成换行；直接取 content 会挤成一团。
                     // `raw` 是 libxml2 序列化出来的，正文里的 `&` 一律写成 `&amp;`；去完标签还原，
                     // 否则嗅探到的媒体地址（`|` 规则直接交出整段文本）里的查询参数会被破坏。
+                    // 仅当 XPath 显式指向 `<script>` / `<style>`（或其 `/text()`）时跳过 HTML 清洗，
+                    // 避免 `xmlNodeDump` 产出的 `<![CDATA[...]]>` 被 `<[^>]*>` 清零，同时保留
+                    // `//div//text()` / `//div/*` 屏蔽正文内嵌广告脚本的既有行为。
                     piece = XBSHTMLStripper.removeHtml(element.raw, regex: context.removeHtmlRegex)
                         .replacingOccurrences(of: "&amp;", with: "&")
                 } else {
@@ -203,6 +206,50 @@ enum XBSRuleEvaluator {
 
         if path.isEmpty { return node }
         return XBSJSONPath.value(path, in: node)
+    }
+
+    /// 判断 XPath 是否显式选中 `<script>` / `<style>` 元素（或其 `/text()` 节点）。
+    /// 剥离 `[...]` 谓词（尊重引号与嵌套括号）后再检查各 `|` 分支的最终节点名，
+    /// 既避免谓词里的 `self::script` 或 URL `/` 误判，也不影响 `//div//text()` / `//div/*` 过滤内嵌脚本。
+    static func explicitlyTargetsRawTextElement(_ path: String) -> Bool {
+        var stripped = ""
+        stripped.reserveCapacity(path.count)
+        var quote: Character?
+        var bracketDepth = 0
+        for ch in path {
+            if let activeQuote = quote {
+                if ch == activeQuote { quote = nil }
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                continue
+            }
+            if ch == "[" {
+                bracketDepth += 1
+                continue
+            }
+            if ch == "]" {
+                if bracketDepth > 0 { bracketDepth -= 1 }
+                continue
+            }
+            if bracketDepth == 0 {
+                stripped.append(ch)
+            }
+        }
+        let parens = CharacterSet(charactersIn: "()")
+        return stripped.split(separator: "|").contains { branch in
+            var steps = branch.split(separator: "/")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.trimmingCharacters(in: parens).isEmpty }
+            if let last = steps.last, last.hasPrefix("text()"),
+               last.dropFirst(6).allSatisfy({ $0 == ")" }) {
+                steps.removeLast()
+            }
+            guard let last = steps.last?.trimmingCharacters(in: parens), !last.isEmpty else { return false }
+            let nodeName = last.split(separator: ":").last.map(String.init) ?? last
+            return nodeName == "script" || nodeName == "style"
+        }
     }
 
     // MARK: - @replace

@@ -209,6 +209,7 @@ final class SourceLibraryViewModel: ObservableObject {
     private let checkCoordinator: SourceCheckCoordinator
     private let healthStore: SourceSearchHealthStore
     private let mirrorStore: SourceMirrorStore
+    private let onInvalidateXBSResponseCache: (([SourceSummary]) -> Void)?
     private var cancellables = Set<AnyCancellable>()
     private var pendingImportPayloads: [PendingImportPayload] = []
     private var activeRuleTraceRecorder: SourceRuleDebugTraceRecorder?
@@ -239,7 +240,8 @@ final class SourceLibraryViewModel: ObservableObject {
         sourceCheckService: SourceCheckService,
         checkCoordinator: SourceCheckCoordinator,
         healthStore: SourceSearchHealthStore = .shared,
-        mirrorStore: SourceMirrorStore = .shared
+        mirrorStore: SourceMirrorStore = .shared,
+        onInvalidateXBSResponseCache: (([SourceSummary]) -> Void)? = nil
     ) {
         self.importSourcesUseCase = importSourcesUseCase
         self.sourceRepository = sourceRepository
@@ -251,6 +253,7 @@ final class SourceLibraryViewModel: ObservableObject {
         self.checkCoordinator = checkCoordinator
         self.healthStore = healthStore
         self.mirrorStore = mirrorStore
+        self.onInvalidateXBSResponseCache = onInvalidateXBSResponseCache
         self.autoDisableOnFail = UserDefaults.standard.bool(forKey: Self.autoDisableDefaultsKey)
         self.customEmptyGroups = UserDefaults.standard.stringArray(forKey: Self.customGroupsDefaultsKey) ?? []
         checkCoordinator.$results
@@ -532,6 +535,7 @@ final class SourceLibraryViewModel: ObservableObject {
         intelligenceRevision &+= 1
         do {
             try await sourceRepository.deleteSources(targets.map(\.alias))
+            onInvalidateXBSResponseCache?(targets)
             presentSuccess(targets.count == 1
                 ? "已删除书源：\(targets[0].name)"
                 : "已删除 \(targets.count) 个书源")

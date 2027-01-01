@@ -1405,10 +1405,7 @@ struct LocalBookReaderView: View {
                 }
             },
             onSpeedChange: { rate in
-                let newRate = Float(rate)
-                if speechSession.playbackRate != newRate {
-                    speechSession.playbackRate = newRate
-                }
+                speechSession.setPlaybackRate(Float(rate))
             },
             onOpenListeningSetup: {
                 let source = localSpeechSource
