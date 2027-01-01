@@ -58,12 +58,17 @@ struct AudioPlaybackControllerCommandSequenceTests {
         return url
     }
 
-    /// 当前是否 CI 运行环境（GitHub Actions 设置 CI=true / GITHUB_ACTIONS=true）。
-    /// CI 的 iOS 模拟器不提供系统语音输出，可能收不到 `willSpeakRange` 逐字回调；
-    /// 真机已验证通过，这属于测试环境限制而非产品回归。
-    private var isCI: Bool {
+    /// 当前环境是否无法观测真实系统语音的 `willSpeakRange` 逐字回调。
+    /// 模拟器不提供系统语音输出，可能整场收不到回调；真机已验证通过，属于测试环境限制而非产品回归。
+    /// 判据取编译期模拟器条件而不是 `CI` 环境变量：`xcodebuild test` 不把 `SIMCTL_CHILD_*`
+    /// 透传给测试宿主进程，工作流的 `SIMCTL_CHILD_CI` 从未生效（run 53124246088 即落在非 CI 分支）。
+    private var cannotObserveSystemSpeechCallbacks: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
         let env = ProcessInfo.processInfo.environment
         return env["CI"] == "true" || env["GITHUB_ACTIONS"] == "true"
+        #endif
     }
 
     @discardableResult
@@ -204,7 +209,7 @@ struct AudioPlaybackControllerCommandSequenceTests {
         if firstRangeObserved {
             #expect(!ranges.isEmpty)
             #expect(ranges.allSatisfy { $0.location >= 42 })
-        } else if isCI {
+        } else if cannotObserveSystemSpeechCallbacks {
             withKnownIssue("CI 模拟器无系统语音逐字回调（真机已验证通过）", isIntermittent: true) {
                 #expect(!ranges.isEmpty)
             }
@@ -237,7 +242,7 @@ struct AudioPlaybackControllerCommandSequenceTests {
             ) { ranges.count > rangesAtPause }
             if resumedWithRanges {
                 #expect(ranges.count > rangesAtPause)
-            } else if isCI {
+            } else if cannotObserveSystemSpeechCallbacks {
                 withKnownIssue(
                     "CI 模拟器无法验证真实系统语音暂停恢复续报（覆盖缺口，需当前签名候选真机验证）",
                     isIntermittent: true
@@ -248,7 +253,7 @@ struct AudioPlaybackControllerCommandSequenceTests {
                 Issue.record("等待超时：恢复后继续收到后续范围")
                 #expect(ranges.count > rangesAtPause)
             }
-        } else if isCI {
+        } else if cannotObserveSystemSpeechCallbacks {
             withKnownIssue("CI 模拟器全程无系统语音逐字回调（覆盖缺口，基线 run 52989920070；需真机验证）", isIntermittent: true) {
                 #expect(ranges.count > rangesAtPause)
             }
