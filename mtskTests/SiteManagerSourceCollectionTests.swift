@@ -239,7 +239,20 @@ final class SiteManagerSourceCollectionTests: XCTestCase {
 
         let scores: [String: SourceIntelligenceScorer.EffectiveSourceScore] = [
             "fast": SourceIntelligenceScorer.effectiveScore(
-                credInput: .init(alias: "fast", rawWeight: 0, searchSuccessCount: 8, searchFailureCount: 0, contentSuccess: 4, contentFailure: 0, latencyMs: 180)
+                credInput: .init(
+                    alias: "fast",
+                    rawWeight: 0,
+                    staticMetadataScore: 8,
+                    searchSuccessCount: 8,
+                    searchFailureCount: 0,
+                    detailSuccess: 4,
+                    detailFailure: 0,
+                    catalogSuccess: 4,
+                    catalogFailure: 0,
+                    contentSuccess: 6,
+                    contentFailure: 0,
+                    latencyMs: 180
+                )
             )
         ]
 

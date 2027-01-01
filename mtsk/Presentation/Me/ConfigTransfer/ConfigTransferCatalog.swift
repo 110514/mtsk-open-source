@@ -482,6 +482,8 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("discover.displayMode", .string, "发现页展示模式", .interface,
                              validator: stringIn(["followTheme", "list", "curated"])),
         ConfigTransferSwitch("dengxia.discover.listGrid", .bool, "发现页列表/网格", .interface),
+        ConfigTransferSwitch(SiteManagerSortMode.storageKey, .string, "书源管理排序方式", .interface,
+                             validator: stringIn(Set(SiteManagerSortMode.allCases.map(\.rawValue)))),
         ConfigTransferSwitch(DrawerMenuConfiguration.storageKey, .string, "侧滑菜单配置", .interface,
                              validator: { value in
                                  guard case .string(let json) = value else { return false }
