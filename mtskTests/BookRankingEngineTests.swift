@@ -781,4 +781,34 @@ final class BookRankingEngineTests: XCTestCase {
         XCTAssertEqual(RecommendationExplorationPreset.balanced.quota, .default)
         XCTAssertEqual(RecommendationExplorationPreset.adventurous.quota.explore, 0.5, accuracy: 0.001)
     }
+
+    func testOrientationMatchingBoostsPreferredAndDampsUnrelatedNicheOrientation() {
+        let regular = makeItem(0, category: "现代言情", bookName: "普通现言", author: "甲")
+        let pureLove = makeItem(1, category: "纯爱 近代现代", bookName: "纯爱双男主", author: "乙")
+
+        var romanceProfile = UserTasteProfile()
+        romanceProfile.genreWeights = ["言情": 5.0]
+        romanceProfile.channelWeights = [ContentChannel.female.rawValue: 5.0]
+        let forRomanceReader = BookRankingEngine.rank(
+            candidates: [pureLove, regular],
+            profile: romanceProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10
+        )
+        XCTAssertEqual(forRomanceReader.first?.item.bookName, "普通现言")
+
+        var blProfile = romanceProfile
+        blProfile.orientationWeights = [ContentOrientation.pureLove.rawValue: 5.0]
+        let forBLReader = BookRankingEngine.rank(
+            candidates: [regular, pureLove],
+            profile: blProfile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            seed: 0,
+            limit: 10
+        )
+        XCTAssertEqual(forBLReader.first?.item.bookName, "纯爱双男主")
+    }
 }

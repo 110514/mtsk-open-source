@@ -265,6 +265,18 @@ enum BookRankingEngine {
                 taste += bestSubtagScore * weights.subtag
             }
 
+            // 性向 / CP 隔离：命中用户偏好取向时加权；未读过纯爱/百合/女尊时轻度降权避免串推。
+            if !taxonomy.orientations.isEmpty {
+                let orientationWeights = profile.orientationWeights ?? [:]
+                let maxOrientation = max(orientationWeights.values.max() ?? 0, 0.0001)
+                let matchedOrientationWeight = taxonomy.orientations.compactMap { orientationWeights[$0.rawValue] }.max()
+                if let matchedOrientationWeight {
+                    taste += (matchedOrientationWeight / maxOrientation) * weights.channel
+                } else if taxonomy.orientations.contains(where: \.requiresExplicitPreference) {
+                    taste -= 0.35
+                }
+            }
+
             var authorHit = 0.0
             if let author = item.author, let weight = profile.authorWeights[author] {
                 authorHit = weight / maxAuthor

@@ -208,6 +208,8 @@ struct UserTasteProfile: Codable, Equatable, Sendable {
     var channelWeights: [String: Double]? = nil
     /// 三级细分流派权重（可选字段兼容旧 JSON）。
     var subtagWeights: [String: Double]? = nil
+    /// 独立性向 / CP 取向权重（可选字段兼容旧 JSON，防纯爱/百合/女尊与普通言情串推）。
+    var orientationWeights: [String: Double]? = nil
     var authorWeights: [String: Double] = [:]
     var mediaWeights: [String: Double] = [:]
     /// 用于生成「因为你常读《X》」这类可解释理由，最多 6 本。

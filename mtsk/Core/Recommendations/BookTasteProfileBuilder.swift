@@ -96,6 +96,7 @@ enum BookTasteProfileBuilder {
 
         var channelWeights: [String: Double] = [:]
         var subtagWeights: [String: Double] = [:]
+        var orientationWeights: [String: Double] = [:]
         let ranked = books.values.sorted { $0.weight > $1.weight }
         for entry in ranked {
             guard entry.weight > 0.01 else { continue }
@@ -123,6 +124,9 @@ enum BookTasteProfileBuilder {
             for tag in taxonomy.subtags {
                 subtagWeights[tag, default: 0] += entry.weight * 0.7
             }
+            for orientation in taxonomy.orientations {
+                orientationWeights[orientation.rawValue, default: 0] += entry.weight
+            }
             if !entry.author.isEmpty {
                 profile.authorWeights[entry.author, default: 0] += entry.weight * 0.8
             }
@@ -139,6 +143,9 @@ enum BookTasteProfileBuilder {
         }
         if !subtagWeights.isEmpty {
             profile.subtagWeights = Dictionary(uniqueKeysWithValues: subtagWeights.sorted { $0.value > $1.value }.prefix(16).map { ($0.key, $0.value) })
+        }
+        if !orientationWeights.isEmpty {
+            profile.orientationWeights = Dictionary(uniqueKeysWithValues: orientationWeights.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) })
         }
         profile.authorWeights = Dictionary(uniqueKeysWithValues: profile.authorWeights.sorted { $0.value > $1.value }.prefix(12).map { ($0.key, $0.value) })
         profile.mediaWeights = Dictionary(uniqueKeysWithValues: profile.mediaWeights.sorted { $0.value > $1.value }.prefix(5).map { ($0.key, $0.value) })

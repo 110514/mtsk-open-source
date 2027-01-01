@@ -102,4 +102,46 @@ final class ContentTaxonomyTests: XCTestCase {
         primary.clearAll()
         XCTAssertTrue(peer.allProfiles().isEmpty)
     }
+
+    func testElevenSiteGenresOrientationsAndShortASCIIWordBoundary() {
+        // 起点/多站补齐大类：武侠、体育、现实、短篇、幻想言情、浪漫青春
+        let wuxia = ContentTaxonomy.classify(category: "传统武侠", description: "少年持剑入江湖，快意恩仇。")
+        XCTAssertEqual(wuxia.genres.first?.genre, .wuxia)
+        XCTAssertEqual(wuxia.genres.first?.genre.legacyBucket, "仙侠")
+
+        let sports = ContentTaxonomy.classify(category: "篮球运动", description: "从 NBA 替补一路打成总决赛 MVP。")
+        XCTAssertEqual(sports.genres.first?.genre, .sports)
+        XCTAssertEqual(sports.genres.first?.genre.legacyBucket, "游戏")
+
+        let youth = ContentTaxonomy.classify(category: "青春校园", description: "高中同桌暗恋与成长故事。")
+        XCTAssertEqual(youth.genres.first?.genre, .youthRomance)
+        XCTAssertNotNil(youth.channels[.female])
+        XCTAssertNil(youth.channels[.male])
+
+        let xianxiaRomance = ContentTaxonomy.classify(category: "仙侠奇缘", description: "师徒携手历劫飞升。")
+        XCTAssertEqual(xianxiaRomance.genres.first?.genre, .fantasyRomance)
+        XCTAssertNotNil(xianxiaRomance.channels[.female])
+
+        let shortStory = ContentTaxonomy.classify(category: "短篇", description: "都市脑洞短故事。")
+        XCTAssertEqual(shortStory.genres.first?.genre, .shortStory)
+
+        // 晋江/长佩/番茄：独立性向维度 + 时空分类
+        let jjwxcBL = ContentTaxonomy.classify(category: "纯爱 近代现代", description: "双男主豪门强强联手。")
+        XCTAssertTrue(jjwxcBL.orientations.contains(.pureLove))
+        XCTAssertEqual(jjwxcBL.genres.first?.genre, .romance)
+        XCTAssertNotNil(jjwxcBL.channels[.female])
+
+        let yuri = ContentTaxonomy.classify(category: "双女主", description: "现代都市百合甜宠。")
+        XCTAssertTrue(yuri.orientations.contains(.yuri))
+
+        // 飞卢/七猫/刺猬猫复合类名拆解
+        let composite = ContentTaxonomy.classify(category: "历史军事", description: "抗战烽火谍战特工。")
+        XCTAssertTrue(composite.genres.contains { $0.genre == .history })
+        XCTAssertTrue(composite.genres.contains { $0.genre == .military })
+
+        // 短纯 ASCII 词边界保护：public/global/before 不得误触发 bl/gl/be
+        let englishDesc = ContentTaxonomy.classify(category: "科幻", description: "A public global table before dawn.")
+        XCTAssertTrue(englishDesc.orientations.isEmpty)
+        XCTAssertFalse(englishDesc.subtags.contains("虐恋情深"))
+    }
 }
