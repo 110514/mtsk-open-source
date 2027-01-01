@@ -882,6 +882,8 @@ final class BookRankingEngineTests: XCTestCase {
         var profile = UserTasteProfile()
         profile.genreWeights = ["仙侠": 10.0]
         profile.authorWeights = [
+            "本地导入": 30.0,
+            "未知": 25.0,
             "游美有声-笔记说书,沐小微,相缘,猫不理UU,小妖OMEN": 20.0,
             "爱潜水的乌贼": 8.0
         ]
@@ -892,9 +894,40 @@ final class BookRankingEngineTests: XCTestCase {
             rotation: 0
         )
         let keywords = routes.map(\.keyword)
+        XCTAssertFalse(keywords.contains("本地导入"))
+        XCTAssertFalse(keywords.contains("未知"))
         XCTAssertFalse(keywords.contains { $0.contains("游美有声") })
         XCTAssertTrue(keywords.contains("爱潜水的乌贼"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isMeaningfulAuthor("本地导入"))
+        XCTAssertFalse(RecommendationKeywordPlanner.isMeaningfulAuthor("佚名"))
         XCTAssertFalse(RecommendationKeywordPlanner.isSearchableAuthorKeyword("甲,乙"))
         XCTAssertTrue(RecommendationKeywordPlanner.isSearchableAuthorKeyword("爱潜水的乌贼"))
+    }
+
+    func testExploreReasonAvoidsRedundancyAndContradictionWithFamiliarGenre() {
+        var profile = UserTasteProfile()
+        profile.genreWeights = ["玄幻": 10.0]
+        profile.representativeTitles = ["夜无疆"]
+
+        let exploreFamiliar = makeItem(0, category: "玄幻", sourceID: "src-e1", bookName: "魔法科学家", author: "曲予")
+        let exploreNew = makeItem(1, category: "都市", sourceID: "src-e2", bookName: "下山即无敌", author: "冯一病")
+        let lanes: [String: RecommendationLane] = [
+            exploreFamiliar.id: .explore,
+            exploreNew.id: .explore
+        ]
+        let ranked = BookRankingEngine.rank(
+            candidates: [exploreFamiliar, exploreNew],
+            profile: profile,
+            excludedTitles: [],
+            dismissedIDs: [],
+            limit: 10,
+            lanes: lanes
+        )
+        XCTAssertEqual(ranked.count, 2)
+        for entry in ranked {
+            XCTAssertTrue(entry.reason.hasPrefix("换个口味"))
+            XCTAssertFalse(entry.reason.contains("探索新题材"))
+            XCTAssertFalse(entry.reason.contains("与你常读的"))
+        }
     }
 }

@@ -559,7 +559,7 @@ enum BookRankingEngine {
                 if lane == .explore, !entry.reason.hasPrefix("换个口味") {
                     entry = RecommendedBook(
                         item: entry.item, score: entry.score,
-                        reason: String(localized: "换个口味 · \(entry.reason)"),
+                        reason: exploreReason(for: entry),
                         genre: entry.genre, mediaKind: entry.mediaKind,
                         scoreBreakdown: entry.scoreBreakdown
                     )
@@ -579,6 +579,17 @@ enum BookRankingEngine {
             }
         }
         return result
+    }
+
+    /// 探索通道统一生成简洁、无重复词且不自相矛盾的理由（始终以「换个口味」开头）。
+    private static func exploreReason(for entry: RecommendedBook) -> String {
+        if let genre = entry.genre?.trimmingCharacters(in: .whitespacesAndNewlines), !genre.isEmpty {
+            return String(localized: "换个口味 · \(genre)")
+        }
+        if let rank = entry.scoreBreakdown?.listRank, rank > 0 {
+            return String(localized: "换个口味 · 书源榜单 Top \(rank)")
+        }
+        return String(localized: "换个口味 · 热门探索")
     }
 
     static func normalized(_ title: String) -> String {

@@ -85,7 +85,7 @@ enum BookTasteProfileBuilder {
         var candidateByAuthor: [String: SearchBookItem] = [:]
         for item in candidates {
             candidateByTitle[normalizeTitle(item.bookName)] = item
-            if let author = item.author, !author.isEmpty {
+            if let author = item.author, RecommendationKeywordPlanner.isMeaningfulAuthor(author) {
                 candidateByAuthor[author.lowercased()] = item
             }
         }
@@ -109,7 +109,7 @@ enum BookTasteProfileBuilder {
                 taxonomy = ContentTaxonomy.classify(category: localCategory)
             } else {
                 var matched = candidateByTitle[normalizeTitle(entry.title)]
-                if matched == nil, !entry.author.isEmpty {
+                if matched == nil, RecommendationKeywordPlanner.isMeaningfulAuthor(entry.author) {
                     matched = candidateByAuthor[entry.author.lowercased()]
                 }
                 taxonomy = ContentTaxonomy.classify(category: matched?.category, description: matched?.desc, sourceType: matched?.sourceType)
@@ -127,7 +127,7 @@ enum BookTasteProfileBuilder {
             for orientation in taxonomy.orientations {
                 orientationWeights[orientation.rawValue, default: 0] += entry.weight
             }
-            if !entry.author.isEmpty {
+            if RecommendationKeywordPlanner.isMeaningfulAuthor(entry.author) {
                 profile.authorWeights[entry.author, default: 0] += entry.weight * 0.8
             }
             for media in entry.mediaTypes {

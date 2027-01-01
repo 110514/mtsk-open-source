@@ -297,6 +297,8 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 空闲预取管线受其门控（Wi-Fi/间隔）不在此取消。已展示 feed 保留，
     /// 返回时 onAppear 按新鲜期决定是否补刷。
     func pageDidDisappear() {
+        // 离页前立刻刷出缓冲中的曝光批次，避免丢失本次浏览反馈。
+        flushPendingExposures()
         // 新鲜校验未完成就离页：取消校验，返回时重新校验，不在后台补刷。
         freshnessValidationTask?.cancel()
         freshnessValidationTask = nil
@@ -496,6 +498,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         BookRecommendationPreference.isEnabled = false
         hasSeenConsent = true
         enabled = false
+        discardPendingExposures()
         reload(advanceKeyword: false)
     }
 
@@ -516,6 +519,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         showingSnapshot = false
         keywordRotation = 0
         cachedFeedback = nil
+        discardPendingExposures()
         exposedKeysThisSession = []
         rankingRanks = [:]
         pendingDetailSession = nil
@@ -641,14 +645,39 @@ final class RecommendationFeedViewModel: ObservableObject {
 
     /// 本次会话已计曝光的书，避免流式重排反复计数；换一批 / 刷新后重新计。
     private var exposedKeysThisSession: Set<String> = []
+    /// 待合并落盘的曝光键缓冲与防抖任务：滚动期间每 1.5s 批量写一次 UserDefaults，避免逐行同步编解码导致滑动卡顿。
+    private var pendingExposureKeys: [String] = []
+    private var exposureFlushTask: Task<Void, Never>?
 
     /// 单条视口停留曝光回流（可见停留 ≥ 0.8s 且前台激活时调用）：
-    /// 仅授权个性化时记录，不触发 `@Published feed` 重算或隐式动画。
+    /// 仅授权个性化时记录，批处理落盘，不触发 `@Published feed` 重算或主线程高频 I/O。
     func recordExposure(_ entry: RecommendedBook) {
         guard enabled else { return }
         let key = BookRankingEngine.feedbackKey(for: entry.item)
         guard exposedKeysThisSession.insert(key).inserted else { return }
-        RecommendationFeedbackStore.recordExposures(keys: [key])
+        pendingExposureKeys.append(key)
+        guard exposureFlushTask == nil else { return }
+        exposureFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingExposures()
+        }
+    }
+
+    private func flushPendingExposures() {
+        exposureFlushTask?.cancel()
+        exposureFlushTask = nil
+        guard !pendingExposureKeys.isEmpty else { return }
+        let keys = pendingExposureKeys
+        pendingExposureKeys = []
+        guard enabled else { return }
+        RecommendationFeedbackStore.recordExposures(keys: keys)
+    }
+
+    private func discardPendingExposures() {
+        exposureFlushTask?.cancel()
+        exposureFlushTask = nil
+        pendingExposureKeys = []
     }
 
     /// 点击回流：点过的书不再受曝光衰减惩罚，并记录纯内存详情会话用于秒退检测（不碰阅读进度）。
@@ -716,6 +745,7 @@ final class RecommendationFeedViewModel: ObservableObject {
         pipelineOrigin = origin
         // 换一批/刷新/授权变化都回到首屏分页；流式发布本身不重置已放行页数。
         paging.reset()
+        flushPendingExposures()
         exposedKeysThisSession = []
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
