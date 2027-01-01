@@ -453,16 +453,25 @@ enum ContentTaxonomy {
         var genreScores: [StandardGenre: Double] = [:]
         var channelBoosts: [ContentChannel: Double] = [:]
 
-        // 1. 跨站复合大类直接拆解（仅匹配分类字段）
+        // 1. 跨站复合大类直接拆解（仅匹配分类字段）；记录主类与被主类显式归属的副类，
+        // 避免第 2 步宽泛子串（如「仙侠奇缘」里的「仙侠」）将副类强抬到 1.0 覆盖主类优先级。
+        var compositePrimaryGenres: Set<StandardGenre> = []
+        var compositeSecondaryGenres: Set<StandardGenre> = []
         for rule in compositeCategoryRules where categoryText.contains(rule.pattern) {
             for (offset, genre) in rule.genres.enumerated() {
-                let weight = offset == 0 ? 1.0 : 0.75
-                genreScores[genre] = max(genreScores[genre] ?? 0, weight)
+                if offset == 0 {
+                    compositePrimaryGenres.insert(genre)
+                    genreScores[genre] = max(genreScores[genre] ?? 0, 1.0)
+                } else {
+                    compositeSecondaryGenres.insert(genre)
+                    genreScores[genre] = max(genreScores[genre] ?? 0, 0.75)
+                }
             }
             if let boost = rule.channelBoost {
                 channelBoosts[boost] = max(channelBoosts[boost] ?? 0, 1.0)
             }
         }
+        compositeSecondaryGenres.subtract(compositePrimaryGenres)
 
         // 2. 21 类标准题材规则匹配
         for rule in genreRules {
@@ -477,7 +486,8 @@ enum ContentTaxonomy {
                 }
             }
             if score >= 0.3 {
-                genreScores[rule.genre] = max(genreScores[rule.genre] ?? 0, min(1.0, score))
+                let capped = compositeSecondaryGenres.contains(rule.genre) ? min(0.75, score) : min(1.0, score)
+                genreScores[rule.genre] = max(genreScores[rule.genre] ?? 0, capped)
             }
         }
 
@@ -491,19 +501,22 @@ enum ContentTaxonomy {
 
         // 4. 晋江 / 长佩时空分类补齐（如「近代现代」「古色古香」「幻想未来」）
         if categoryText.contains("近代现代") || categoryText.contains("现代/") {
+            let isExplicitRomance = hasRomanticOrientation || categoryText.contains("言情")
             let target: StandardGenre = (categoryText.contains("青春") || descText.contains("校园"))
                 ? .youthRomance
-                : ((hasRomanticOrientation || categoryText.contains("言情")) ? .romance : .urban)
-            genreScores[target] = max(genreScores[target] ?? 0, 0.85)
+                : (isExplicitRomance ? .romance : .urban)
+            genreScores[target] = max(genreScores[target] ?? 0, isExplicitRomance ? 1.0 : 0.85)
         }
         if categoryText.contains("古色古香") || categoryText.contains("古代/") {
-            let target: StandardGenre = (hasRomanticOrientation || categoryText.contains("言情") || descText.contains("宫斗"))
+            let isExplicitRomance = hasRomanticOrientation || categoryText.contains("言情")
+            let target: StandardGenre = (isExplicitRomance || descText.contains("宫斗"))
                 ? .ancientRomance : .history
-            genreScores[target] = max(genreScores[target] ?? 0, 0.85)
+            genreScores[target] = max(genreScores[target] ?? 0, isExplicitRomance ? 1.0 : 0.85)
         }
         if categoryText.contains("幻想未来") || categoryText.contains("幻想/") {
-            let target: StandardGenre = (hasRomanticOrientation || categoryText.contains("言情")) ? .fantasyRomance : .scifi
-            genreScores[target] = max(genreScores[target] ?? 0, 0.85)
+            let isExplicitRomance = hasRomanticOrientation || categoryText.contains("言情")
+            let target: StandardGenre = isExplicitRomance ? .fantasyRomance : .scifi
+            genreScores[target] = max(genreScores[target] ?? 0, isExplicitRomance ? 1.0 : 0.85)
         }
 
         // 5. 中性母题消歧：仅当出现「穿越/重生」且存在明确协同词时补强对应题材，不强塞玄幻。
@@ -539,6 +552,9 @@ enum ContentTaxonomy {
             }
             .sorted {
                 if $0.confidence != $1.confidence { return $0.confidence > $1.confidence }
+                let leftPrimary = compositePrimaryGenres.contains($0.genre)
+                let rightPrimary = compositePrimaryGenres.contains($1.genre)
+                if leftPrimary != rightPrimary { return leftPrimary }
                 return (standardGenreRank[$0.genre] ?? .max) < (standardGenreRank[$1.genre] ?? .max)
             }
 

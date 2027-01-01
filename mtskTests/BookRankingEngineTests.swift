@@ -783,8 +783,12 @@ final class BookRankingEngineTests: XCTestCase {
     }
 
     func testOrientationMatchingBoostsPreferredAndDampsUnrelatedNicheOrientation() {
-        let regular = makeItem(0, category: "现代言情", bookName: "普通现言", author: "甲")
-        let pureLove = makeItem(1, category: "纯爱 近代现代", bookName: "纯爱双男主", author: "乙")
+        var deterministicWeights = BookRankingWeights.default
+        deterministicWeights.jitterPersonalized = 0
+        deterministicWeights.jitterPlain = 0
+
+        let regular = makeItem(0, category: "现代言情", sourceID: "src-regular", bookName: "普通现言", author: "甲")
+        let pureLove = makeItem(1, category: "纯爱 近代现代", sourceID: "src-purelove", bookName: "纯爱双男主", author: "乙")
 
         var romanceProfile = UserTasteProfile()
         romanceProfile.genreWeights = ["言情": 5.0]
@@ -795,9 +799,15 @@ final class BookRankingEngineTests: XCTestCase {
             excludedTitles: [],
             dismissedIDs: [],
             seed: 0,
-            limit: 10
+            limit: 10,
+            weights: deterministicWeights
         )
         XCTAssertEqual(forRomanceReader.first?.item.bookName, "普通现言")
+        XCTAssertEqual(
+            (forRomanceReader[0].scoreBreakdown?.taste ?? 0) - (forRomanceReader[1].scoreBreakdown?.taste ?? 0),
+            0.35,
+            accuracy: 0.0001
+        )
 
         var blProfile = romanceProfile
         blProfile.orientationWeights = [ContentOrientation.pureLove.rawValue: 5.0]
@@ -807,26 +817,43 @@ final class BookRankingEngineTests: XCTestCase {
             excludedTitles: [],
             dismissedIDs: [],
             seed: 0,
-            limit: 10
+            limit: 10,
+            weights: deterministicWeights
         )
         XCTAssertEqual(forBLReader.first?.item.bookName, "纯爱双男主")
+        XCTAssertEqual(
+            (forBLReader[0].scoreBreakdown?.taste ?? 0) - (forBLReader[1].scoreBreakdown?.taste ?? 0),
+            deterministicWeights.channel,
+            accuracy: 0.0001
+        )
 
-        // 简介里的普通词义「百合花」不得误触 .yuri 降权（对比普通科幻书分差仅来自稳定微扰，不出现 -0.35 断层）。
-        let scifiLily = makeItem(2, category: "科幻", bookName: "星海植物学", author: "丙", desc: "研究员在实验室培育百合花。")
-        let scifiPlain = makeItem(3, category: "科幻", bookName: "星海天文学", author: "丁", desc: "研究员在实验室观测星云。")
+        // 独立 sourceID + 零微扰隔离同源衰减与随机项：验证「百合花」普通词义不触发 CP 阻尼，
+        // 而明确带「百合」分类标签的对照项确实被降权。
+        let scifiLily = makeItem(2, category: "科幻", sourceID: "src-scifi-a", bookName: "星海植物学", author: "丙", desc: "研究员在实验室培育百合花。")
+        let scifiPlain = makeItem(3, category: "科幻", sourceID: "src-scifi-b", bookName: "星海天文学", author: "丁", desc: "研究员在实验室观测星云。")
+        let scifiExplicitYuri = makeItem(4, category: "科幻 百合", sourceID: "src-scifi-c", bookName: "星海双星", author: "戊", desc: "研究员在实验室观测星云。")
         var scifiProfile = UserTasteProfile()
         scifiProfile.genreWeights = ["科幻": 5.0]
         scifiProfile.channelWeights = [ContentChannel.male.rawValue: 5.0]
         let scifiRanked = BookRankingEngine.rank(
-            candidates: [scifiLily, scifiPlain],
+            candidates: [scifiLily, scifiPlain, scifiExplicitYuri],
             profile: scifiProfile,
             excludedTitles: [],
             dismissedIDs: [],
             seed: 0,
-            limit: 10
+            limit: 10,
+            weights: deterministicWeights
         )
-        XCTAssertEqual(scifiRanked.count, 2)
-        XCTAssertLessThan(abs(scifiRanked[0].score - scifiRanked[1].score), 0.1)
+        XCTAssertEqual(scifiRanked.count, 3)
+        let lilyEntry = scifiRanked.first { $0.item.bookName == "星海植物学" }
+        let plainEntry = scifiRanked.first { $0.item.bookName == "星海天文学" }
+        let yuriEntry = scifiRanked.first { $0.item.bookName == "星海双星" }
+        XCTAssertNotNil(lilyEntry)
+        XCTAssertNotNil(plainEntry)
+        XCTAssertNotNil(yuriEntry)
+        XCTAssertEqual(lilyEntry?.scoreBreakdown?.taste ?? -1, plainEntry?.scoreBreakdown?.taste ?? -2, accuracy: 0.0001)
+        XCTAssertEqual(lilyEntry?.score ?? -1, plainEntry?.score ?? -2, accuracy: 0.0001)
+        XCTAssertGreaterThan((lilyEntry?.scoreBreakdown?.taste ?? 0) - (yuriEntry?.scoreBreakdown?.taste ?? 0), 0.34)
     }
 
     func testHeroAndListPartitionHasNoOverlapAndHandlesSmallFeed() {

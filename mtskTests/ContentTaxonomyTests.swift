@@ -120,7 +120,16 @@ final class ContentTaxonomyTests: XCTestCase {
 
         let xianxiaRomance = ContentTaxonomy.classify(category: "仙侠奇缘", description: "师徒携手历劫飞升。")
         XCTAssertEqual(xianxiaRomance.genres.first?.genre, .fantasyRomance)
+        XCTAssertTrue(xianxiaRomance.genres.contains { $0.genre == .xianxia })
         XCTAssertNotNil(xianxiaRomance.channels[.female])
+
+        let xuanhuanRomance = ContentTaxonomy.classify(category: "玄幻言情", description: "异世大陆女强升级。")
+        XCTAssertEqual(xuanhuanRomance.genres.first?.genre, .fantasyRomance)
+        XCTAssertNotNil(xuanhuanRomance.channels[.female])
+
+        let scifiRomance = ContentTaxonomy.classify(category: "科幻空间", description: "末世空间种田甜宠。")
+        XCTAssertEqual(scifiRomance.genres.first?.genre, .fantasyRomance)
+        XCTAssertNotNil(scifiRomance.channels[.female])
 
         let shortStory = ContentTaxonomy.classify(category: "短篇", description: "都市脑洞短故事。")
         XCTAssertEqual(shortStory.genres.first?.genre, .shortStory)
